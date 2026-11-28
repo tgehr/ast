@@ -255,7 +255,11 @@ Expression ttTransitionIte(IteExp ite,MapSX!(Id,Expression) subst,TypeTransition
 	}
 	auto r=new IteExp(ncond,nthen,nothw);
 	r.loc=ite.loc;
-	static if(language==silq) r.neverTaken=ite.neverTaken;
+	static if(language==silq){
+		r.neverTaken=ite.neverTaken;
+		r.mergeWitnessNames=ite.mergeWitnessNames;
+		r.mergeWitnessVars=ite.mergeWitnessVars;
+	}
 	if(ite.isSemError()) r.sstate=SemState.error;
 	else if(ite.isSemCompleted()){
 		r.type=ite.type?ite.type.substitute(subst,tt):null;
@@ -648,6 +652,12 @@ private VarDecl getVarDeclTwin(VarDecl orig,Identifier nname,Expression nvtype){
 	return twin;
 }
 
+private W[] remapWitnesses(W)(W[] ws,MapSX!(Declaration,Declaration)* declMap){ // (see `Scope.mergeWitnesses`)
+	if(!declMap||!(*declMap).length) return ws;
+	auto r=ws.dup;
+	foreach(ref w;r) if(auto p=(*declMap).getPtr(w[0])) if(auto vd=cast(VarDecl)*p) w[0]=vd;
+	return r;
+}
 private Declaration[] remapDecls(Declaration[] decls,MapSX!(Declaration,Declaration)* declMap,ref bool remapped){
 	if(!declMap||!(*declMap).length||!decls.length) return decls;
 	bool c=false;
@@ -1137,6 +1147,7 @@ CompoundExp substituteBlockCompound(CompoundExp ce,ref BlockSubst ctx){
 		if(!fv.length) fv=boundVars();
 		ts.forgottenVars=remapDecls(fv,ctx.declMap,remapped);
 		ts.forgottenVarsOnEntry=remapDecls(filter(ce.blscope_.forgottenVarsOnEntry),ctx.declMap,remapped);
+		static if(language==silq) if(auto bs=cast(BlockScope)ce.blscope_) ts.mergeWitnesses=remapWitnesses(bs.mergeWitnesses,ctx.declMap);
 		r.blscope_=ts;
 	}else if(ce.blscope_&&ctx.declMap&&(*ctx.declMap).length){
 		bool remapped=false;
@@ -1154,6 +1165,7 @@ CompoundExp substituteBlockCompound(CompoundExp ce,ref BlockSubst ctx){
 				nsc.forgottenVars=nfv;
 				nsc.forgottenVarsOnEntry=nfve;
 				nsc.mergedVars=nmv;
+				static if(language==silq) if(auto bs=cast(BlockScope)ce.blscope_) nsc.mergeWitnesses=remapWitnesses(bs.mergeWitnesses,ctx.declMap);
 				nsc.substitutedFrom=ce.blscope_.substitutedFrom?ce.blscope_.substitutedFrom:ce.blscope_;
 				r.blscope_=nsc;
 			}
@@ -1395,6 +1407,13 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			if(se.replacements.length)
 				dr.replacements=se.replacements.map!(x=>AAssignExp.Replacement(mapDecl(x.previous),mapDecl(x.new_))).array;
 		}
+		static if(language==silq){ // (the witnesses that it declares, which the types of the code after it mention)
+			VarDecl[] twins(VarDecl[] ws){ return ws.map!((w){ auto m=cast(VarDecl)mapDecl(w); return m?m:w; }).array; }
+			Expression[] types(Expression[] ts){ return ts.map!(t=>shareTy(t)).array; }
+			if(auto se=cast(DefineExp)e) if(se.witnesses.length){ auto sr=cast(DefineExp)r; sr.witnesses=twins(se.witnesses); sr.opened=types(se.opened); }
+			if(auto se=cast(AssignExp)e) if(se.witnesses.length){ auto sr=cast(AssignExp)r; sr.witnesses=twins(se.witnesses); sr.opened=types(se.opened); }
+			if(auto se=cast(OpenExp)e) if(se.witnesses.length){ auto sr=cast(OpenExp)r; sr.witnesses=twins(se.witnesses); sr.opened=types(se.opened); }
+		}
 	}
 	rescopeCopy=(Expression e){ return e?e.copy(cargs):null; };
 	shareTy=(Expression e){
@@ -1580,6 +1599,7 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			ns.mergedVars~=nd;
 		}
 		foreach(d;bs.forgottenVars) if(auto nd=mapDecl(d)) ns.forgottenVars~=nd;
+		static if(language==silq) foreach(w;bs.mergeWitnesses) if(auto nd=cast(VarDecl)mapDecl(w[0])){ auto nw=w; nw[0]=nd; ns.mergeWitnesses~=nw; } // (which the types of the merged versions mention)
 		foreach(d;bs.forgottenVarsOnEntry) if(auto nd=mapDecl(d)) ns.forgottenVarsOnEntry~=nd;
 	}
 	void fillNesting(BlockScope bs,BlockScope ns){ // (once all twins exist, as a twin is nested into its parent when it is created)

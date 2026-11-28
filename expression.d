@@ -938,6 +938,7 @@ struct Id {
 struct EqualityContext{
 	private MapSX!(Declaration,Declaration) mapL, mapR;
 	bool syntactic=false; // (without the known values of variables, as for `==`, see `knownValuesEqual`)
+	bool byName=false; // (free variables with the same canonical source are equal only if they have the same names, as for the code generator, which finds variables by name, see `hqir.Writer.exprInfoImpl`)
 	private static Declaration source(Declaration d){
 		return d?d.canonicalSource:d;
 	}
@@ -949,6 +950,7 @@ struct EqualityContext{
 		r.mapL=mapR;
 		r.mapR=mapL;
 		r.syntactic=syntactic;
+		r.byName=byName;
 		return r;
 	}
 	bool lookup(Declaration l,Declaration r){
@@ -1402,7 +1404,9 @@ class Identifier: Expression{
 				// descend from a common canonical source): they are equal
 				// iff their meanings are paired up (alpha-equivalence)
 				if(!ctx.lookup(meaning,r.meaning)) return false;
-				return ctx.isBound(meaning)||ctx.isBound(r.meaning)||isEqual(valueType,r.valueType,&ctx); // (the types of bound variables are determined by their definitions, e.g., more precisely in a substituted copy that is analyzed again)
+				if(ctx.isBound(meaning)||ctx.isBound(r.meaning)) return true; // (the types of bound variables are determined by their definitions, e.g., more precisely in a substituted copy that is analyzed again)
+				if(ctx.byName&&meaning.getId!=r.meaning.getId) return false;
+				return isEqual(valueType,r.valueType,&ctx);
 			}
 			if(id==r.id && isClassical(this)==isClassical(r) && meaning==r.meaning) {
 				if(meaning) {
