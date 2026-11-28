@@ -6035,12 +6035,25 @@ private Expression[] arithmeticOperands(Expression e){ // (of an operator on num
 	}
 	return null;
 }
+static if(language==silq)
+private bool inLetBody(Scope sc){ // (not in a loop body within it, which a lowering moves into a function, see `DefineExp.constLocal`)
+	for(auto bs=cast(BlockScope)sc;bs;bs=cast(BlockScope)bs.parent){
+		if(bs.isLoopBody) return false;
+		if(bs.isLetBody) return true;
+	}
+	return false;
+}
 Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetConst=true){
 	static if(language==silq){
 		be.e1=unwrapLhsMoves(be.e1,sc);
 		Identifier[] constIds,checkLiftedIds;
 		CallExp[] initializers;
 		unwrapConstLocals(be.e1,&be.e2,constIds,checkLiftedIds,initializers);
+		if(constIds.length==1&&initializers[0]&&inLetBody(sc)){ // (see `DefineExp.constLocal`)
+			auto lhs=be.e1;
+			if(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
+			if(lhs is constIds[0]) be.constLocal=true;
+		}
 		if(constIds.length){
 			auto previous=new Declaration[](constIds.length); // (without a closure, which `defineSemantic` would allocate on each call)
 			foreach(i,id;constIds) previous[i]=sc.peekSymtab(id.id,false);

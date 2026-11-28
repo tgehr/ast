@@ -2331,6 +2331,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		Id[] witnessNames; // (of the definition that this one is a copy of, which its analysis reuses, so that the copies of the analyzed code that mention them refer to its own, e.g., `size[n₍₁₎+1](x)` in a lowered loop)
 		bool openedArray; // (the definition that this one is a copy of opened an array, see `ast.semantic_.openedAsArray`)
 		static if(op==Tok!":=") bool decays; // (the variable that it defines has the value of a version that a decay defines, see `VarDecl.decayed`, e.g., after a `do`-`while` loop that `--remove-loops` lowers)
+		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
 		static if(op==Tok!":=") bool[] carriedWitnesses; // (the witnesses of `witnessNames` that are variables of the program that a lowered loop carries, not `const` temporaries)
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
 		static if(op==Tok!":=") bool[] exitWitnessesCarried; // (the variables of `exitWitnesses` that the loop carries)
@@ -2357,7 +2358,18 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 				r.witnessNames=witnesses.length?witnesses.map!(w=>w.getId).array:witnessNames;
 				r.openedArray=witnesses.length?!!cast(ArrayTy)opened[witnesses.length-1]:openedArray;
 			}
+			static if(language==silq) static if(op==Tok!":=") if(constLocal&&!args.preserveSemantic) if(auto ce=cast(CallExp)r.e2) if(!ce.isSquare){ // (see `constLocal`)
+				auto f=ce.e;
+				if(auto sq=cast(CallExp)f) if(sq.isSquare) f=sq.e;
+				if(auto id=cast(Identifier)f) if(id.id==Id.s!"dup"){
+					Expression constant(Expression x){ auto c=new UnaryExp!(Tok!"const")(x); c.loc=x.loc; return c; }
+					r.e2=ce.arg;
+					if(auto tae=cast(TypeAnnotationExp)r.e1) tae.e=constant(tae.e);
+					else r.e1=constant(r.e1);
+				}
+			}
 			static if(language==silq) static if(op==Tok!":="){
+				r.constLocal=constLocal;
 				r.decays=decays;
 				r.carriedWitnesses=carriedWitnesses;
 				r.exitWitnesses=exitWitnesses;

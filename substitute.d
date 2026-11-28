@@ -652,10 +652,12 @@ private VarDecl getVarDeclTwin(VarDecl orig,Identifier nname,Expression nvtype){
 	return twin;
 }
 
-private W[] remapWitnesses(W)(W[] ws,MapSX!(Declaration,Declaration)* declMap){ // (see `Scope.mergeWitnesses`)
-	if(!declMap||!(*declMap).length) return ws;
+private W[] remapWitnesses(W)(W[] ws,ref BlockSubst ctx){ // (with their values in the branch for the variables of the copy, see `Scope.mergeWitnesses`)
 	auto r=ws.dup;
-	foreach(ref w;r) if(auto p=(*declMap).getPtr(w[0])) if(auto vd=cast(VarDecl)*p) w[0]=vd;
+	foreach(ref w;r){
+		if(ctx.declMap) if(auto p=(*ctx.declMap).getPtr(w[0])) if(auto vd=cast(VarDecl)*p) w[0]=vd;
+		w[1]=useSubstitute(w[1],ctx);
+	}
 	return r;
 }
 private Declaration[] remapDecls(Declaration[] decls,MapSX!(Declaration,Declaration)* declMap,ref bool remapped){
@@ -1147,7 +1149,7 @@ CompoundExp substituteBlockCompound(CompoundExp ce,ref BlockSubst ctx){
 		if(!fv.length) fv=boundVars();
 		ts.forgottenVars=remapDecls(fv,ctx.declMap,remapped);
 		ts.forgottenVarsOnEntry=remapDecls(filter(ce.blscope_.forgottenVarsOnEntry),ctx.declMap,remapped);
-		static if(language==silq) if(auto bs=cast(BlockScope)ce.blscope_) ts.mergeWitnesses=remapWitnesses(bs.mergeWitnesses,ctx.declMap);
+		static if(language==silq) if(auto bs=cast(BlockScope)ce.blscope_) ts.mergeWitnesses=remapWitnesses(bs.mergeWitnesses,ctx);
 		r.blscope_=ts;
 	}else if(ce.blscope_&&ctx.declMap&&(*ctx.declMap).length){
 		bool remapped=false;
@@ -1165,7 +1167,7 @@ CompoundExp substituteBlockCompound(CompoundExp ce,ref BlockSubst ctx){
 				nsc.forgottenVars=nfv;
 				nsc.forgottenVarsOnEntry=nfve;
 				nsc.mergedVars=nmv;
-				static if(language==silq) if(auto bs=cast(BlockScope)ce.blscope_) nsc.mergeWitnesses=remapWitnesses(bs.mergeWitnesses,ctx.declMap);
+				static if(language==silq) if(auto bs=cast(BlockScope)ce.blscope_) nsc.mergeWitnesses=remapWitnesses(bs.mergeWitnesses,ctx);
 				nsc.substitutedFrom=ce.blscope_.substitutedFrom?ce.blscope_.substitutedFrom:ce.blscope_;
 				r.blscope_=nsc;
 			}
@@ -1599,7 +1601,12 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			ns.mergedVars~=nd;
 		}
 		foreach(d;bs.forgottenVars) if(auto nd=mapDecl(d)) ns.forgottenVars~=nd;
-		static if(language==silq) foreach(w;bs.mergeWitnesses) if(auto nd=cast(VarDecl)mapDecl(w[0])){ auto nw=w; nw[0]=nd; ns.mergeWitnesses~=nw; } // (which the types of the merged versions mention)
+		static if(language==silq) foreach(w;bs.mergeWitnesses) if(auto nd=cast(VarDecl)mapDecl(w[0])){ // (which the types of the merged versions mention, with their values for the variables of the twin)
+			auto nw=w;
+			nw[0]=nd;
+			nw[1]=w[1].isSemEvaluated()?shareTy(w[1]):rescopeCopy(useSubstitute(w[1],bctx));
+			ns.mergeWitnesses~=nw;
+		}
 		foreach(d;bs.forgottenVarsOnEntry) if(auto nd=mapDecl(d)) ns.forgottenVarsOnEntry~=nd;
 	}
 	void fillNesting(BlockScope bs,BlockScope ns){ // (once all twins exist, as a twin is nested into its parent when it is created)
