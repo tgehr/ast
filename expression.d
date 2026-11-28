@@ -991,7 +991,7 @@ struct EqualityContext{
 	private bool pairBound(Expression sa,Expression sb){
 		import ast.substitute: statementBoundVarsImpl;
 		Declaration[] da,db;
-		static void collect(Expression stmt,ref Declaration[] acc){
+		static void collect(Expression stmt,ref Declaration[] acc,bool merged){
 			statementBoundVarsImpl(stmt,(id){ if(id.meaning) acc~=id.meaning; return 0; });
 			// a function definition binds the definition itself (the name
 			// identifier may not carry a meaning)
@@ -1006,22 +1006,26 @@ struct EqualityContext{
 						if(auto de=cast(DefineExp)x) if(auto idx=cast(IndexExp)de.e1)
 							if(auto id=getIdFromIndex(idx)) if(id.meaning) acc~=id.meaning;
 				}
-				mergedVersions(stmt,acc);
+				if(merged) mergedVersions(stmt,acc);
 			}
 		}
-		collect(sa,da);
-		collect(sb,db);
-		static if(language==silq) if(auto wa=cast(WithExp)sa) if(auto wb=cast(WithExp)sb) if(!wa.isIndices&&!wb.isIndices&&wa.itrans&&wb.itrans){ // (the versions that the inverse transformations define, e.g., of `r` in `with { for i in 0..n { r+=i; } } do { } return r;`)
-			static void collectInverse(Expression[] ss,ref Declaration[] acc){
-				foreach(x;ss){
-					if(auto ce=cast(CompoundExp)x) if(!ce.blscope_){ collectInverse(ce.s,acc); continue; }
-					collect(x,acc);
+		bool collectAll(bool merged){
+			da=db=null;
+			collect(sa,da,merged);
+			collect(sb,db,merged);
+			static if(language==silq) if(auto wa=cast(WithExp)sa) if(auto wb=cast(WithExp)sb) if(!wa.isIndices&&!wb.isIndices&&wa.itrans&&wb.itrans){ // (the versions that the inverse transformations define, e.g., of `r` in `with { for i in 0..n { r+=i; } } do { } return r;`)
+				static void collectInverse(Expression[] ss,ref Declaration[] acc,bool merged){
+					foreach(x;ss){
+						if(auto ce=cast(CompoundExp)x) if(!ce.blscope_){ collectInverse(ce.s,acc,merged); continue; }
+						collect(x,acc,merged);
+					}
 				}
+				collectInverse(wa.itrans.s,da,merged);
+				collectInverse(wb.itrans.s,db,merged);
 			}
-			collectInverse(wa.itrans.s,da);
-			collectInverse(wb.itrans.s,db);
+			return da.length==db.length;
 		}
-		if(da.length!=db.length) return false;
+		if(!collectAll(true)&&(language!=silq||!collectAll(false))) return false; // (the copies declare different merged versions, e.g., where one of them forgets one that nothing uses at its merge: they are paired by the versions that they merge, see `pairedMerges`)
 		foreach(i;0..da.length) bind(da[i],db[i]);
 		return true;
 	}
@@ -1029,9 +1033,18 @@ struct EqualityContext{
 		Declaration[] da,db;
 		mergedVersions(sa,da);
 		mergedVersions(sb,db);
-		foreach(i;0..da.length){
-			auto fa=da[i].mergedFrom,fb=db[i].mergedFrom;
-			if(fa.length!=fb.length||iota(fa.length).any!(j=>!lookup(fa[j],fb[j]))) return false;
+		bool merges(Declaration a,Declaration b){
+			auto fa=a.mergedFrom,fb=b.mergedFrom;
+			return fa.length==fb.length&&iota(fa.length).all!(j=>lookup(fa[j],fb[j]));
+		}
+		if(da.length==db.length) return iota(da.length).all!(i=>merges(da[i],db[i]));
+		static Declaration[] unique(Declaration[] ds){ Declaration[] r; foreach(d;ds) if(!r.any!(x=>x is d)) r~=d; return r; } // (a merge lists its merged versions for each branch)
+		da=unique(da), db=unique(db);
+		auto used=new bool[](db.length);
+		foreach(a;da) foreach(j,b;db) if(!used[j]&&merges(a,b)){ // (a merged version that only one of the copies declares stays unbound, so that what uses it differs)
+			used[j]=true;
+			bind(a,b);
+			break;
 		}
 		return true;
 	}
