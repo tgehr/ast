@@ -486,12 +486,28 @@ private int stmtFreeVarsDefault(Expression stmt,scope int delegate(Identifier) d
 	return stmt.freeVarsImpl(dg);
 }
 
+static if(language==silq)
+void statementWitnessesImpl(Expression stmt,scope void delegate(Id) dg){ // (the witnesses that a statement declares in its block, see `blockFreeVarsImpl`)
+	void definition(VarDecl[] witnesses,Id[] witnessNames){
+		foreach(w;witnesses) dg(w.getId);
+		if(!witnesses.length) foreach(n;witnessNames) dg(n);
+	}
+	if(auto de=cast(DefineExp)stmt) return definition(de.witnesses,de.witnessNames);
+	if(auto ae=cast(AssignExp)stmt) return definition(ae.witnesses,ae.witnessNames);
+	if(auto ce=cast(CommaExp)stmt){ statementWitnessesImpl(ce.e1,dg); return statementWitnessesImpl(ce.e2,dg); }
+	if(auto ce=cast(CompoundExp)stmt){ if(!ce.blscope_) foreach(x;ce.s) statementWitnessesImpl(x,dg); return; }
+	if(auto ite=cast(IteExp)stmt){
+		foreach(b;[ite.then,ite.othw]) if(b) if(auto bs=cast(BlockScope)b.blscope_) foreach(w;bs.mergeWitnesses) dg(w[0].getId);
+		foreach(n;ite.mergeWitnessNames) dg(n);
+	}
+}
 int blockFreeVarsImpl(Expression[] stmts,Expression trailing,scope int delegate(Identifier) dg){
 	SetX!Id bound;
 	int filtered(Identifier id){ return id.id in bound?0:dg(id); }
 	foreach(stmt;stmts){
 		if(auto r=statementFreeVarsImpl(stmt,&filtered)) return r;
 		statementBoundVarsImpl(stmt,(id){ bound[id.id]=[]; return 0; });
+		static if(language==silq) statementWitnessesImpl(stmt,(Id w){ bound[w]=[]; });
 	}
 	if(trailing) return trailing.freeVarsImpl(&filtered);
 	return 0;

@@ -1000,6 +1000,8 @@ struct EqualityContext{
 			static if(language==silq){
 				if(auto ae=cast(AAssignExp)stmt) // (an assignment binds new versions of the assigned variables)
 					foreach(r;ae.replacements) if(r.new_) acc~=r.new_;
+				if(auto de=cast(DefineExp)stmt) foreach(w;de.witnesses) acc~=w; // (and the witnesses that it declares, e.g., the length of an array that it opens, see `ast.substitute.statementWitnessesImpl`)
+				if(auto ae=cast(AssignExp)stmt) foreach(w;ae.witnesses) acc~=w;
 				if(auto wi=cast(WithExp)stmt) if(wi.isIndices){ // (the inverse transformation writes back the components, redefining the aggregates)
 					import ast.semantic_:getIdFromIndex;
 					if(wi.itrans) foreach(x;wi.itrans.s)
