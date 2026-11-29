@@ -1917,7 +1917,11 @@ abstract class Scope{
 		if(auto fd=getFunction()) return fd.typeBoundary;
 		return null;
 	}
-	final bool checkConsumable(Identifier id,Declaration meaning=null,IndexExp consumedComponent=null,bool forget=false)in{
+	static if(language==silq) static bool isLetConstLocal(Declaration meaning){ // (see `DefineExp.constLocal`)
+		auto vd=cast(VarDecl)meaning;
+		return vd&&vd.definition&&vd.definition.constLocal;
+	}
+	final bool checkConsumable(Identifier id,Declaration meaning=null,IndexExp consumedComponent=null,bool forget=false,bool synthesized=false)in{
 		assert(id.isSemError||id.meaning||meaning);
 	}do{
 		if(!meaning) meaning=id.meaning;
@@ -1953,7 +1957,7 @@ abstract class Scope{
 			id.setSemForceError();
 			return false;
 		}
-		static if(language==silq) auto forgetsWitness=forget&&isUnionWitness(meaning); // (a `forget` that the analysis synthesized at its last use, which a later analysis of a copy of the analyzed code repeats, e.g., for the lowering of a loop, see `ast.lastuse.addForget`)
+		static if(language==silq) auto forgetsWitness=forget&&(isUnionWitness(meaning)||synthesized&&isLetConstLocal(meaning)); // (a `forget` that the analysis synthesized at its last use, which a later analysis of a copy of the analyzed code repeats, e.g., for the lowering of a loop, see `ast.lastuse.addForget`, also of a `const` local of a `let` expression, which the copy defines as `const` again, see `DefineExp.constLocal`)
 		else enum forgetsWitness=false;
 		if(meaning.isConst&&!forgetsWitness){
 			if(!meaning.isSemError()){

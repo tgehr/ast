@@ -1055,6 +1055,28 @@ struct EqualityContext{
 		}
 		return true;
 	}
+	static if(language==silq) private void pairedMergeWitnesses(Expression sa,Expression sb){ // (the witnesses that the merges of the copies of a conditional declare are equal if their values in the branches are, see `Scope.mergeWitnesses`, as for the merged versions, see `pairedMerges`)
+		auto ia=cast(IteExp)sa,ib=cast(IteExp)sb;
+		if(!ia||!ib) return;
+		static auto witnesses(CompoundExp ce){
+			auto bs=ce?cast(BlockScope)ce.blscope_:null;
+			return bs?bs.mergeWitnesses:null;
+		}
+		auto ta=witnesses(ia.then),tb=witnesses(ib.then),ea=witnesses(ia.othw),eb=witnesses(ib.othw);
+		Expression valueIn(typeof(ea) ws,VarDecl w){
+			foreach(x;ws) if(x[0] is w) return x[1];
+			return null;
+		}
+		auto used=new bool[](tb.length);
+		foreach(wa;ta) foreach(j,wb;tb){
+			if(used[j]||isBound(wa[0])||isBound(wb[0])||!isEqual(wa[1],wb[1],&this)) continue;
+			auto va=valueIn(ea,wa[0]),vb=valueIn(eb,wb[0]);
+			if((va is null)!=(vb is null)||va&&!isEqual(va,vb,&this)) continue;
+			used[j]=true;
+			bind(wa[0],wb[0]);
+			break;
+		}
+	}
 
 	private bool functionDefEquals(FunctionDef a,FunctionDef b){
 		if(a.isTuple!=b.isTuple||a.isSquare!=b.isSquare) return false;
@@ -1113,7 +1135,10 @@ struct EqualityContext{
 		foreach(i;0..fa.length){
 			if(!pairBound(fa[i],fb[i])) return false;
 			if(!stmtEquals(fa[i],fb[i])) return false;
-			static if(language==silq) if(!pairedMerges(fa[i],fb[i])) return false;
+			static if(language==silq){
+				if(!pairedMerges(fa[i],fb[i])) return false;
+				pairedMergeWitnesses(fa[i],fb[i]);
+			}
 		}
 		return true;
 	}

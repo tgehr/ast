@@ -9824,7 +9824,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 					id.setSemError();
 					return false;
 				}
-				if(!sc.checkConsumable(id,meaning,null,true)){
+				if(!sc.checkConsumable(id,meaning,null,true,!fe.written)){
 					id.setSemError();
 					return false;
 				}
