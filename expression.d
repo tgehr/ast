@@ -96,6 +96,7 @@ abstract class Expression: Node{
 			Id nid;
 		}
 		Rename* rename;
+		static if(language==silq) bool analyzedLambdas=false; // (analyzed lambdas are copied from their analyzed definitions, see `LambdaExp.copyImpl`)
 		// optional remapping of analyzed-tree references (see ast.substitute.rescopeTwin)
 		Declaration delegate(Declaration) mapDecl;
 		Scope delegate(Scope) mapScope;
@@ -3383,6 +3384,7 @@ class LambdaExp: Expression{
 	override LambdaExp copyImpl(CopyArgs args){
 		if(args.preserveSemantic&&isSemCompleted()) return new LambdaExp(orig,fd); // (the copy is not analyzed again, e.g., a hoisted read of an aliased component)
 		static if(language==silq) if(fd.readsReplacedComponent&&isSemCompleted()) return new LambdaExp(fd.copy(args)); // (the analyzed definition reads the temporary that holds the component)
+		static if(language==silq) if(args.analyzedLambdas&&isSemCompleted()) return new LambdaExp(fd.copy(args)); // (the copy is analyzed where the variables that the source mentions may not be available, e.g., after a lowered `do`-`while` loop, see `ast.looplowering.liftedExitDefinitions`)
 		return new LambdaExp(orig);
 	}
 	override string toString(){

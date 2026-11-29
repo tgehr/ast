@@ -5527,7 +5527,9 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				foreach(i,r;replays) if(!isEarly[i]&&iota(replays.length).any!(j=>isEarly[j]&&mentions(replays[j][1],r[0]))) isEarly[i]=grown=true;
 			}
 			foreach(i,r;replays){
-				auto value=r[1].copy(cargsDefault);
+				Expression.CopyArgs rargs=cargsDefault;
+				static if(language==silq) rargs.analyzedLambdas=true; // (the free variables of the analyzed definition are available after the loop, see `liftedExitDefinitions`, but those of the sources of its lambdas may not be, e.g., `x` for `g:=λ(y:!𝔹^(x.length)). y.length` before `forget(x)` with `x:!𝔹^n₍₂₎`)
+				auto value=r[1].copy(rargs);
 				static if(language==silq) foreach(x;value.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnessNames.length&&oe.witnessNames.all!(w=>exitLocals.any!(e=>e[0].id==w))) oe.declares=false; // (the call declares the witnesses of the values that the definition opens in the last iteration, with which the replay opens them, see `ast.semantic_.openWithKnownWitnesses`)
 				auto rdef=new DefineExp(new Identifier(r[0]),value);
 				rdef.loc=rdef.e1.loc=loop.loc;
@@ -5749,7 +5751,7 @@ Q!(Id,Expression)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id p
 		if(!ok) continue;
 		if(auto fd=cast(FunctionDef)value) if(!namesOnly){
 			import ast.reverse:functionValue;
-			value=functionValue(fd); // (`let { def fresh(…)…; } in fresh`)
+			value=functionValue(fd,true); // (`let { def fresh(…)…; } in fresh`, whose lambdas are copied from their analyzed definitions, as are those of the other definitions, see `lowerLoopImpl`)
 		}
 		r=q(name,value)~r;
 	}

@@ -4178,9 +4178,10 @@ Expression stripElaborationCoercions(Expression e){ // re-derive pattern coercio
 	return e;
 }
 
-LetExp functionValue(FunctionDef fd){ // (the value that a function definition defines, `let { def fresh(…)…; } in fresh`)
+LetExp functionValue(FunctionDef fd,bool analyzedLambdas=false){ // (the value that a function definition defines, `let { def fresh(…)…; } in fresh`; `analyzedLambdas`: see `Expression.CopyArgs.analyzedLambdas`)
 	auto fresh=freshName();
 	Expression.CopyArgs cargs={rename: new Expression.CopyArgs.Rename(fd, fresh) };
+	static if(language==silq) cargs.analyzedLambdas=analyzedLambdas;
 	auto nfd=fd.copy(cargs);
 	if(nfd.body_&&!nfd.params.any!(p=>p.name&&p.name.id==fd.name.id)){ // (the recursive references that the renaming misses: those of a definition that is not analyzed yet, and those within lambdas, which are copied from their original definitions)
 		foreach(id;nfd.body_.freeIdentifiers) if(id.id==fd.name.id) id.id=fresh;
