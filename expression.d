@@ -533,8 +533,13 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto oe=cast(OpenExp)rhs;
-		if(!oe||!witnesses.equal!((a,b)=>a is b)(oe.witnesses)) return false;
-		return isEqual(e,oe.e,&ctx);
+		if(!oe||witnesses.length!=oe.witnesses.length||!isEqual(e,oe.e,&ctx)) return false;
+		foreach(i;0..witnesses.length){
+			if(ctx.lookup(witnesses[i],oe.witnesses[i])) continue;
+			if(!declares||!oe.declares||scalar||oe.scalar||e.getAnnotation()<deterministic||ctx.isBound(witnesses[i])||ctx.isBound(oe.witnesses[i])) return false;
+			ctx.bind(witnesses[i],oe.witnesses[i]); // (the openings of equal values declare equal witnesses)
+		}
+		return true;
 	}
 	override Annotation getAnnotation(){
 		return e.getAnnotation();
@@ -2037,8 +2042,9 @@ class CallExp: Expression{
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto ce=cast(CallExp)rhs;
-		if(!ce) return false;
-		return isEqual(e,ce.e,&ctx)&&isEqual(arg,ce.arg,&ctx)&&isSquare==ce.isSquare&&isClassical_==ce.isClassical_;
+		if(!ce||isSquare!=ce.isSquare||isClassical_!=ce.isClassical_) return false;
+		static if(language==silq) if(argumentsFirst||ce.argumentsFirst) return isEqual(arg,ce.arg,&ctx)&&isEqual(e,ce.e,&ctx); // (as the evaluation, see `argumentsFirst`: the function reads the witnesses that the arguments declare)
+		return isEqual(e,ce.e,&ctx)&&isEqual(arg,ce.arg,&ctx);
 	}
 	override bool isSubtypeImpl(Expression rhs,EqualityContext* ctx){
 		if(isEqual(this,rhs,ctx)) return true;
@@ -3623,6 +3629,7 @@ class LetExp: Expression{
 			if(bad) return this;
 		}
 		MapSX!(Id,Expression) cur;
+		static if(language==silq) SetX!Id opened; // (the variables of the definitions that open values, and the witnesses that they declare, which are not the values of expressions, e.g., of `z:=lengths(m)` with a union type, see `OpenExp`: what depends on them keeps the `let` expression)
 		bool isLetDecl(Declaration d){
 			if(d in letDecls) return true;
 			if(d.splitFrom&&isLetDecl(d.splitFrom)) return true;
@@ -3632,6 +3639,7 @@ class LetExp: Expression{
 			bool ok=true;
 			x.freeVarsImpl((id){
 				if(id.id in cur&&!(id.meaning&&isLetDecl(id.meaning))){ ok=false; return 1; }
+				static if(language==silq) if(id.id in opened){ ok=false; return 1; }
 				return 0;
 			});
 			return ok;
@@ -3680,6 +3688,25 @@ class LetExp: Expression{
 					if(de.e2.getAnnotation()<pure_) return false;
 					if(!de.e2.isSemCompleted()||de.e2.isSemError()) return false;
 					if(!refersToLet(de.e2)||!substitutable(de.e2)) return false;
+					static if(language==silq){
+						bool opens=de.witnesses.length!=0;
+						foreach(y;de.e2.subexpressions) if(auto oe=cast(OpenExp)y) if(oe.declares&&oe.witnesses.length){
+							opens=true;
+							foreach(w;oe.witnesses) opened.insert(w.getId);
+						}
+						if(opens){ // (see `opened`)
+							bool open(Expression y){
+								if(auto tpl=cast(TupleExp)y) return tpl.e.all!open;
+								auto id=cast(Identifier)y;
+								if(!id) return false;
+								opened.insert(id.id);
+								return true;
+							}
+							if(!open(de.e1)) return false;
+							foreach(w;de.witnesses) opened.insert(w.getId);
+							continue;
+						}
+					}
 					auto rhs=read(cur.length?de.e2.substitute(cur):de.e2.eval());
 					if(auto id=cast(Identifier)de.e1){
 						cur[id.id]=rhs;

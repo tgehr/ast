@@ -487,6 +487,10 @@ private int stmtFreeVarsDefault(Expression stmt,scope int delegate(Identifier) d
 }
 
 static if(language==silq)
+void openedWitnessesImpl(Expression e,scope void delegate(Id) dg){ // (the witnesses that the opened values of a statement declare, which the statement itself may mention, e.g., `n₍₁₎` of `lengths(m)` in `z:=id[n₍₁₎+1](lengths(m))`, see `blockFreeVarsImpl`)
+	foreach(x;e.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares) foreach(w;oe.witnesses) dg(w.getId);
+}
+static if(language==silq)
 void statementWitnessesImpl(Expression stmt,scope void delegate(Id) dg){ // (the witnesses that a statement declares in its block, see `blockFreeVarsImpl`)
 	void definition(VarDecl[] witnesses,Id[] witnessNames){
 		foreach(w;witnesses) dg(w.getId);
@@ -505,11 +509,15 @@ int blockFreeVarsImpl(Expression[] stmts,Expression trailing,scope int delegate(
 	SetX!Id bound;
 	int filtered(Identifier id){ return id.id in bound?0:dg(id); }
 	foreach(stmt;stmts){
+		static if(language==silq) openedWitnessesImpl(stmt,(Id w){ bound[w]=[]; });
 		if(auto r=statementFreeVarsImpl(stmt,&filtered)) return r;
 		statementBoundVarsImpl(stmt,(id){ bound[id.id]=[]; return 0; });
 		static if(language==silq) statementWitnessesImpl(stmt,(Id w){ bound[w]=[]; });
 	}
-	if(trailing) return trailing.freeVarsImpl(&filtered);
+	if(trailing){
+		static if(language==silq) openedWitnessesImpl(trailing,(Id w){ bound[w]=[]; });
+		return trailing.freeVarsImpl(&filtered);
+	}
 	return 0;
 }
 
@@ -1366,7 +1374,7 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			if(let&&!inherited&&d.name) nid=let.rename(d);
 			if(!let&&d.name&&bctx.renames) if(auto q=bctx.renames.getPtr(d.getId)) nid=*q;
 			auto nd=new VarDecl(d.name?new Identifier(nid):null);
-			nd.copyAnalyzedFieldsFrom(d);
+			nd.copyAnalyzedFieldsFrom(vd);
 			dmap[d]=nd;
 			nd.scope_=mapScopeOfDecl(d.scope_);
 			nd.vtype=vd.vtype?(vd.vtype.isSemEvaluated()?shareTy(vd.vtype):rescopeCopy(useSubstitute(vd.vtype,bctx))):null;

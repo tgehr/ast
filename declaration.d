@@ -193,6 +193,7 @@ class VarDecl: Declaration{
 	alias copyAnalyzedFieldsFrom=Declaration.copyAnalyzedFieldsFrom;
 	void copyAnalyzedFieldsFrom(VarDecl d){
 		copyAnalyzedFieldsFrom(cast(Declaration)d);
+		isTemporary=d.isTemporary; // (e.g., a witness, see `ast.type.isUnionWitness`)
 		// dtype, vtype, initializer and definition are established per copy
 	}
 
