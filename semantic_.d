@@ -9785,6 +9785,14 @@ bool capturedByForget(Declaration meaning,Scope sc){ // (a classical variable of
 	return type&&type.isClassical();
 }
 
+static if(language==silq)
+bool undeclaredWitness(Expression var,Scope sc){ // (in a `forget` that the analysis synthesized, which the analysis of a copy repeats: a witness that the copy looks up again by name and does not declare, e.g., of the merge of a variable that the original forgets in the branches only after the merge, see `ast.lastuse.LastUse.forget`, and the witness after a lowered loop, see `anchorLoopConstForgets`)
+	auto id=cast(Identifier)var;
+	if(!id||id.meaning||!id.name.canFind("₍")) return false; // (see `witnessName`)
+	auto probe=new Identifier(id.id);
+	probe.loc=id.loc;
+	return !sc.lookup(probe,false,true,Lookup.probing,null);
+}
 Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 	auto sc=context.sc, inType=context.inType;
 	if(!fe.val){
@@ -9882,6 +9890,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 				return false;
 			}
 		}
+		static if(language==silq) if(!fe.written) if(auto tpl=cast(TupleExp)fe.var) tpl.e=tpl.e.filter!(x=>!undeclaredWitness(x,sc)).array; // (see `undeclaredWitness`)
 		if(!checkImplicitForget(fe.var))
 			fe.setSemError();
 	}else{

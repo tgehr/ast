@@ -1439,6 +1439,21 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			if(auto se=cast(DefineExp)e) if(se.witnesses.length){ auto sr=cast(DefineExp)r; sr.witnesses=twins(se.witnesses); sr.opened=types(se.opened); }
 			if(auto se=cast(AssignExp)e) if(se.witnesses.length){ auto sr=cast(AssignExp)r; sr.witnesses=twins(se.witnesses); sr.opened=types(se.opened); }
 			if(auto se=cast(OpenExp)e) if(se.witnesses.length){ auto sr=cast(OpenExp)r; sr.witnesses=twins(se.witnesses); sr.opened=types(se.opened); }
+			if(auto se=cast(IteExp)e) if(se.mergeWitnessNames.length){ // (the witnesses that its merge declares and their merged variables, by the names of their twins, see `ast.semantic_.mergeBranches`)
+				BlockScope[] bss;
+				foreach(b;[se.then,se.othw]) if(b) if(auto bs=cast(BlockScope)b.blscope_) bss~=bs;
+				Id witnessTwin(Id n){
+					foreach(bs;bss) foreach(w;bs.mergeWitnesses) if(w[0].getId==n){ auto m=mapDecl(w[0]); return m?m.getId:n; }
+					return n;
+				}
+				Id varTwin(Id v){
+					if(v!=Id.init) foreach(bs;bss) foreach(d;bs.mergedVars) if(d.name&&d.name.id==v){ auto m=mapDecl(d); return m&&m.name?m.name.id:v; }
+					return v;
+				}
+				auto sr=cast(IteExp)r;
+				sr.mergeWitnessNames=se.mergeWitnessNames.map!(n=>witnessTwin(n)).array;
+				sr.mergeWitnessVars=se.mergeWitnessVars.map!(v=>varTwin(v)).array;
+			}
 		}
 	}
 	rescopeCopy=(Expression e){ return e?e.copy(cargs):null; };

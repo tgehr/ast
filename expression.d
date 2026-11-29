@@ -1332,8 +1332,10 @@ class Identifier: Expression{
 				r.meaning=args.mapDecl(r.meaning);
 				// a template use may deliberately display an id different
 				// from its meaning's name; preserve that relationship
-				if(r.meaning&&r.meaning.name&&oldmeaning&&oldmeaning.name&&(id==oldmeaning.name.id||id==oldmeaning.getId))
-					r.id=r.meaning.name.id;
+				if(r.meaning&&r.meaning.name&&oldmeaning&&oldmeaning.name&&(id==oldmeaning.name.id||id==oldmeaning.getId)){
+					static if(language==silq) r.id=id==oldmeaning.getId?r.meaning.getId:r.meaning.name.id; // (a renamed use stays renamed, which the type of a function binds by the renamed names of its parameters, see `ProductTy.freeVarsImpl`)
+					else r.id=r.meaning.name.id;
+				}
 			}
 			if(args.mapScope) r.scope_=args.mapScope(r.scope_);
 		}else{
