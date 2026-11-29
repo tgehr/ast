@@ -3765,6 +3765,7 @@ class LetExp: Expression{
 			return true;
 		}
 		if(!run(s.s)||!refersToLet(e)||!substitutable(e)) return this;
+		static if(language==silq) foreach(y;e.subexpressions) if(auto oe=cast(OpenExp)y) if(oe.declares&&oe.witnesses.length) return this; // (see `opened`)
 		auto r=cur.length?e.substitute(cur):e.eval();
 		if(type&&r.type&&!isSubtype(r.type,type)) return this;
 		return r;

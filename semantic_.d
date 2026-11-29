@@ -1431,8 +1431,13 @@ Expression declareWitnesses(Expression type,Location loc,ref VarDecl[] witnesses
 	return type;
 }
 static if(language==silq)
+private bool opensInType(Scope sc){ // (in the block of a `let` expression, whose result and types open values as its statements do, see `openOperand`)
+	for(auto bs=cast(BlockScope)sc;bs;bs=cast(BlockScope)bs.parent) if(bs.isLetBody) return true;
+	return false;
+}
+static if(language==silq)
 Expression openOperand(Expression e,ExpSemContext context,bool arrays=false){ // (an operand of a union type, or an array with `arrays`, is used as a value of its member, see `OpenExp`)
-	if(context.inType||!e.isSemCompleted()||!e.type||!cast(UnionTy)e.type&&!(arrays&&cast(ArrayTy)e.type)) return e;
+	if(context.inType&&!opensInType(context.sc)||!e.isSemCompleted()||!e.type||!cast(UnionTy)e.type&&!(arrays&&cast(ArrayTy)e.type)) return e;
 	auto oe=new OpenExp(e);
 	oe.loc=e.loc;
 	oe.declares=false; // (unless it is not a `const` parameter with witnesses)
@@ -1445,7 +1450,7 @@ Expression expressionSemanticImpl(OpenExp oe,ExpSemContext context){
 	propErr(oe.e,oe);
 	if(oe.isSemError()) return oe;
 	if(oe.scalar){
-		if(context.inType||!oe.e.type||!oe.e.type.isClassical()||!oe.witnessNames.length) return oe.e;
+		if(context.inType&&!opensInType(sc)||!oe.e.type||!oe.e.type.isClassical()||!oe.witnessNames.length) return oe.e;
 		if(!oe.declares){ // (a copy whose witness is known by name, as for the other values that are opened, see `openWithKnownWitnesses`)
 			auto vd=cast(VarDecl)sc.lookup(new Identifier(oe.witnessNames[0]),false,true,Lookup.probing,null);
 			if(vd&&vd.vtype&&vd.scope_&&vd.scope_.getFunction() is sc.getFunction()&&isSubtype(oe.e.type,vd.vtype)&&isSubtype(vd.vtype,oe.e.type)){
@@ -1464,13 +1469,13 @@ Expression expressionSemanticImpl(OpenExp oe,ExpSemContext context){
 		oe.type=oe.e.type;
 		return oe;
 	}
-	if(!context.inType){ // (a copy of the opening of an array whose operand has the type of a vector here, see `openedAsArray`)
+	if(!context.inType||opensInType(sc)){ // (a copy of the opening of an array whose operand has the type of a vector here, see `openedAsArray`)
 		oe.e=openedAsArray(oe.e,oe.openedArray,context);
 		propErr(oe.e,oe);
 		if(oe.isSemError()) return oe;
 	}
 	auto ut=cast(UnionTy)oe.e.type, at=cast(ArrayTy)oe.e.type;
-	if(context.inType||!ut&&!at) return oe.e; // (e.g., a copy whose operand does not have the type anymore)
+	if(context.inType&&!opensInType(sc)||!ut&&!at) return oe.e; // (e.g., a copy whose operand does not have the type anymore)
 	if(oe.declares||!openWithKnownWitnesses(oe,sc)){
 		oe.declares=true;
 		oe.witnesses=[];
