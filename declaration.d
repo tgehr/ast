@@ -777,6 +777,7 @@ class ConsumedDecl: DeadDecl{
 		return o&&typeid(o) is typeid(this)&&o.use is use;
 	}
 	Identifier use;
+	static if(language==silq) bool synthesized=false; // (by a forget that the analysis synthesized, which the analysis of a copy repeats, see `ast.semantic_.lengthWithoutUse`)
 	this(Declaration decl,Identifier use)in{
 		assert(!!use);
 	}do{

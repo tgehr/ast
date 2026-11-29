@@ -3428,6 +3428,11 @@ class LetExp: Expression{
 	CompoundExp s;
 	Expression e;
 	bool analyzed=false; // (a copy of an analyzed `let` expression renames its variables whose names are taken where it is analyzed again)
+	static if(language==silq) private static void scopeOpenings(Expression x,scope void delegate(OpenExp) dg){ // (the openings that declare witnesses where `x` is, see `evalImpl`, not those within nested `let` expressions and functions, whose blocks bind them)
+		if(cast(LetExp)x||cast(LambdaExp)x||cast(FunctionDef)x) return;
+		if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnesses.length) dg(oe);
+		foreach(c;x.components) scopeOpenings(c,dg);
+	}
 	static if(language==silq) Expression[] resultUncomputation; // (as `CompoundExp.exitUncomputation`, for the quantum variables of its block that its result forgets, if it is the right-hand side of an update whose reversal reverses its block, see `ast.reverse.resultForgets`)
 	this(CompoundExp s,Expression e){
 		this.s=s;
@@ -3717,10 +3722,10 @@ class LetExp: Expression{
 					if(!refersToLet(de.e2)||!substitutable(de.e2)) return false;
 					static if(language==silq){
 						bool opens=de.witnesses.length!=0;
-						foreach(y;de.e2.subexpressions) if(auto oe=cast(OpenExp)y) if(oe.declares&&oe.witnesses.length){
+						scopeOpenings(de.e2,(OpenExp oe){
 							opens=true;
 							foreach(w;oe.witnesses) opened.insert(w.getId);
-						}
+						});
 						if(opens){ // (see `opened`)
 							bool open(Expression y){
 								if(auto tpl=cast(TupleExp)y) return tpl.e.all!open;
@@ -3792,7 +3797,11 @@ class LetExp: Expression{
 			return true;
 		}
 		if(!run(s.s)||!refersToLet(e)||!substitutable(e)) return this;
-		static if(language==silq) foreach(y;e.subexpressions) if(auto oe=cast(OpenExp)y) if(oe.declares&&oe.witnesses.length) return this; // (see `opened`)
+		static if(language==silq){ // (see `opened`)
+			bool opens=false;
+			scopeOpenings(e,(OpenExp oe){ opens=true; });
+			if(opens) return this;
+		}
 		auto r=cur.length?e.substitute(cur):e.eval();
 		if(type&&r.type&&!isSubtype(r.type,type)) return this;
 		return r;

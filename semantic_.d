@@ -9837,6 +9837,12 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 					return false;
 				}
 				auto nmeaning=sc.consume(meaning,id); // (null if not available here, e.g., declared outside of an enclosing lambda)
+				static if(language==silq) if(!fe.written){ // (see `ConsumedDecl.synthesized`)
+					DeadDecl[] dead;
+					auto p=new Identifier(meaning.getId);
+					p.loc=id.loc;
+					if(!sc.lookup(p,false,true,Lookup.probing,&dead)) foreach(d;dead) if(auto cd=cast(ConsumedDecl)d) if(cd.use is id) cd.synthesized=true;
+				}
 				static if(language==silq) if(!nmeaning&&capturedByForget(meaning,sc)){
 					id.byRef=true;
 					nmeaning=sc.lookup(id,false,true,Lookup.consuming,&failures);
@@ -10128,7 +10134,12 @@ Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` f
 	if(!id||id.meaning||id.isSemStarted()) return null;
 	auto probe=new Identifier(id.id);
 	probe.loc=id.loc;
-	auto vd=cast(VarDecl)context.sc.lookup(probe,false,true,Lookup.probing,null);
+	DeadDecl[] failures;
+	auto vd=cast(VarDecl)context.sc.lookup(probe,false,true,Lookup.probing,&failures);
+	foreach(f;vd?[]:failures) if(auto cd=cast(ConsumedDecl)f) if(typeid(cd) is typeid(ConsumedDecl)&&cd.synthesized){ // (forgotten by a forget that the analysis of the original synthesized before `x.length`, which it did not count as a use, e.g., in a closure that a copy analyzes again from its source, see `LambdaExp.copyImpl`)
+		vd=cast(VarDecl)cd.use.meaning;
+		break;
+	}
 	auto ty=vd?typeForDecl(vd):null;
 	auto vt=ty?cast(VectorTy)unfoldTypeVariable(ty):null;
 	if(!vt||vt.num.freeIdentifiers.any!(x=>cast(VarDecl)x.meaning&&(cast(VarDecl)x.meaning).mergeWitness)) return null; // (see below)
