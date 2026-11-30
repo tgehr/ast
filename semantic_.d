@@ -3058,6 +3058,7 @@ bool shouldLowerLoop(Scope sc){
 	if(!astopt.removeLoops) return false;
 	if(auto fd=sc.getFunction()) if(fd.keepLoops) return false;
 	for(auto s=sc;s;s=s.parentScope()) if(s.droppedCodeAnalysis) return false; // (code that the lowering drops, e.g., a loop with a quantum-controlled `return` at its end, which has no continuation there, see `unreachableSemantic`)
+	static if(language==silq) for(auto s=sc;s;s=s.parentScope()) if(s.copiedLengthAnalysis) return false; // (see `lengthWithoutUse`)
 	if(sc.inUnreachableCode()) return false; // (code that does not run, which the code generator drops)
 	return !insideLoopBody(sc);
 }
@@ -10128,8 +10129,8 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 }
 
 static if(language==silq)
-Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` for a variable `x` of a vector type is the length in its type, which the analysis analyzes as if the program had written it there: it is not a use of `x`, e.g., `n` for `q.length` with `q:𝔹^n`, which then does not keep `q` alive)
-	if(fe.f.name!="length"||context.inType) return null;
+Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` for a variable `x` of a vector type is the length in its type, which the analysis analyzes as if the program had written it there: it is not a use of `x`, e.g., `n` for `q.length` with `q:𝔹^n`, which then does not keep `q` alive, also in a type, e.g., of a parameter of a closure, which then does not capture `q`)
+	if(fe.f.name!="length") return null;
 	auto id=cast(Identifier)fe.e;
 	if(!id||id.meaning||id.isSemStarted()) return null;
 	auto probe=new Identifier(id.id);
@@ -10146,6 +10147,10 @@ Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` f
 	Expression.CopyArgs cargs={ preserveMeanings: true }; // (as below)
 	auto len=vt.num.copy(cargs);
 	len.loc=fe.loc;
+	bool inLoopBody=false; // (also within a function that is nested in it, whose analysis lowers the loops of the copy, e.g., in a `let` expression, which the type of `x` keeps where the body is analyzed, whose lowering copies the function)
+	for(auto s=context.sc;s&&!inLoopBody;s=s.parentScope()) if(auto bs=cast(BlockScope)s) inLoopBody=bs.isLoopBody;
+	if(inLoopBody) context.sc.copiedLengthAnalysis++;
+	scope(exit) if(inLoopBody) context.sc.copiedLengthAnalysis--;
 	auto r=expressionSemantic(len,context);
 	if(!r.isSemError()) context.sc.captureTypeDependencies(r); // (the closures around the use capture the variables that the length mentions, as for the value of a type variable, see `expressionSemanticImpl(Identifier)`)
 	return r;

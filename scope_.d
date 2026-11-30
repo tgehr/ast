@@ -378,6 +378,7 @@ abstract class Scope{
 	import ast.looplowering:LoopContinuation;
 	LoopContinuation loopContinuation; // loop lowering: code after a loop that the lowering may absorb
 	int droppedCodeAnalysis; // loop lowering: the code after a loop that the lowering drops is being analyzed, without lowering its loops (see `unreachableSemantic`)
+	static if(language==silq) int copiedLengthAnalysis; // loop lowering: the copy of the length in the type of a variable is being analyzed within a function that is nested in the body of a loop, without lowering its loops (see `ast.semantic_.lengthWithoutUse`)
 	static if(language==silq) bool unreachableCode=false; // (the rest of the block follows a statement that does not complete, see `compoundExpSemantic`, e.g., `assert(false)`, also the one in a branch whose literal condition never takes it, see `statementSemanticImpl(IteExp)`)
 	final bool inUnreachableCode(){ // (code that never runs: the analysis checks its types, but not what it consumes, as it does not need to forget its variables; not the functions that it defines)
 		static if(language==silq) for(Scope s=this;s;s=s.parentScope()){
