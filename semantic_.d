@@ -6857,7 +6857,7 @@ private bool isLiveTypeDependent(Declaration d,Declaration decl){
 	if(!type||d.typeWithoutMentions is type) return false;
 	if(cast(DeadDecl)d) return false;
 	if(d.isSemError()) return false;
-	if(type.isSemEvaluated()&&!type.freeIdentifiers.any!(id=>!!id.meaning)){ // (e.g., `𝔹`: an analyzed type does not come to mention a variable, see `liveTypeDependent`)
+	if(type.isSemEvaluated()&&!type.freeIdentifiers.any!(id=>isVariableMention(id))){ // (e.g., `𝔹`: an analyzed type does not come to mention a variable, see `liveTypeDependent`)
 		d.typeWithoutMentions=type;
 		return false;
 	}

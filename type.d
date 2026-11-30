@@ -2169,6 +2169,11 @@ struct FreeIdentifiers{
 		return rec(self);
 	}
 }
+bool isVariableMention(Identifier id){ // (a mention of a variable: not of a top-level function or type, which is never consumed, redefined or made `const`, e.g., `int` in `int[n]`)
+	auto m=id.meaning;
+	if(!m) return false;
+	return !(m.isToplevelDeclaration()&&(cast(FunctionDef)m||cast(DatDecl)m));
+}
 auto freeIdentifiers(Expression self){
 	return FreeIdentifiers(self);
 }

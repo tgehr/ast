@@ -529,7 +529,7 @@ abstract class Scope{
 		import ast.semantic_: typeForDeclNoAnalyze;
 		auto type=typeForDeclNoAnalyze(decl);
 		if(!type) return cast(VarDecl)decl||cast(FunctionDef)decl; // (e.g., `addVariable` determines the type after the insertion)
-		return decl.typeWithoutMentions !is type&&!(type.isSemEvaluated()&&!type.freeIdentifiers.any!(id=>!!id.meaning));
+		return decl.typeWithoutMentions !is type&&!(type.isSemEvaluated()&&!type.freeIdentifiers.any!(id=>isVariableMention(id)));
 	}
 	final void noteType(Declaration decl){ // (its type changed: it may be in the tables of the nested scopes as well)
 		if(!mayMentionInType(decl)) return;
