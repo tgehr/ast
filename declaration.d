@@ -677,22 +677,19 @@ class DatDecl: Declaration{
 		auto fparams=params.map!((dparam){
 			auto name=new Identifier(dparam.getId);
 			name.loc=dparam.name.loc;
-			auto param=new Parameter(dparam.isConst, name, dparam.dtype);
-			param.loc=dparam.loc;
+			auto param=mk!Parameter(dparam.loc,dparam.isConst, name, dparam.dtype);
 			param.vtype=dparam.vtype;
 			assert(dparam.isSemCompleted());
 			param.sstate=dparam.sstate;
 			return param;
 		}).array;
-		auto id=new Identifier(getId);
-		id.loc=this.loc;
+		auto id=mk!Identifier(this.loc,getId);
 		id.meaning=this;
 		import ast.semantic_:typeForDecl;
 		id.type=typeForDecl(this);
 		id.setSemCompleted();
 		auto ids=fparams.map!((fparam){
-			auto id=new Identifier(fparam.getId);
-			id.loc=fparam.loc;
+			auto id=mk!Identifier(fparam.loc,fparam.getId);
 			id.meaning=fparam;
 			id.type=fparam.vtype;
 			id.setSemCompleted();
@@ -705,8 +702,7 @@ class DatDecl: Declaration{
 			arg.type=tupleTy(ids.map!(id=>id.type).array);
 			arg.setSemCompleted();
 		}
-		CallExp call=new CallExp(id,arg,true,false);
-		call.loc=id.loc.to(arg.loc);
+		CallExp call=mk!CallExp(id.loc.to(arg.loc),id,arg,true,false);
 		import ast.semantic_: ConstResult, InType, expSemContext, callSemantic; // TODO: get rid of this?
 		auto ncall=callSemantic(call,expSemContext(null,ConstResult.no,InType.no));
 		ncall.setSemCompleted();

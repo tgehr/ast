@@ -985,8 +985,7 @@ abstract class Scope{
 		if(decl.isToplevelDeclaration()||decl.isPinned()) return;
 		if(!type||type.isClassical()) return; // TODO: why needed?
 		if(auto prev=isConstHere(decl)) if(prev.meaning is decl&&prev.loc==loc) return;
-		auto cid=new Identifier(decl.getId);
-		cid.loc=loc;
+		auto cid=mk!Identifier(loc,decl.getId);
 		cid.scope_=this;
 		cid.meaning=decl;
 		cid.type=type;
@@ -3846,8 +3845,7 @@ abstract class Scope{
 		}
 		VarDecl declare(Id name,Expression dom,Id var,Expression[] ws){ // (with the values `ws` in the branches)
 			auto g=givenName(var);
-			auto vd=new VarDecl(temporaryIdentifier(g!=Id.init?g:witnessName(name),loc));
-			vd.loc=loc;
+			auto vd=mk!VarDecl(loc,temporaryIdentifier(g!=Id.init?g:witnessName(name),loc));
 			vd.setTemporary(true);
 			vd.vtype=dom;
 			vd.isConst_=true;
@@ -3986,10 +3984,8 @@ abstract class Scope{
 	final Declaration addVariable(Declaration decl,Expression type,bool isFirstDef=false)in{
 		assert(decl&&!cast(DeadDecl)decl);
 	}do{
-		auto id=new Identifier(decl.name.id);
-		id.loc=decl.name.loc;
-		auto var=new VarDecl(id);
-		var.loc=decl.loc;
+		auto id=mk!Identifier(decl.name.loc,decl.name.id);
+		auto var=mk!VarDecl(decl.loc,id);
 		if(decl.rename){
 			var.rename=new Identifier(decl.rename.id);
 			var.rename.loc=decl.rename.loc;
@@ -4148,8 +4144,7 @@ abstract class Scope{
 				cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
 					auto id=cast(Identifier)e;
 					if(!id||cast(const(void)*)id !in free||!id.meaning||!id.meaning.name||id.meaning.isToplevelDeclaration()) return null;
-					auto probe=new Identifier(id.meaning.name.id);
-					probe.loc=id.loc;
+					auto probe=mk!Identifier(id.loc,id.meaning.name.id);
 					auto cur=loopScope.lookup(probe,false,true,Lookup.probing,null);
 					if(!cur||cur.canonicalSource is id.meaning.canonicalSource) return null;
 					Expression.CopyArgs keep={preserveMeanings:true};
@@ -4948,8 +4943,7 @@ class CapturingScope(T): NestedScope{
 				Identifier[] recaptures;
 				foreach(capture;decl.capturedDecls){
 					if(capture.isSplitFrom(decl)) continue;
-					auto recapture=new Identifier(capture.getId);
-					recapture.loc=id.loc;
+					auto recapture=mk!Identifier(id.loc,capture.getId);
 					recapture.scope_=origin;
 					//imported!"util.io".writeln("RECAPTURING: ",capture," ",decl.isConsumedCapture(capture)," ",kind);
 					bool isConsuming=decl.isConsumedCapture(capture)&&kind==Lookup.consuming;

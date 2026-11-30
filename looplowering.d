@@ -603,10 +603,8 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					foreach(u;infos[i].consumed){
 						auto w=useVer[i][u];
 						if(defDead(w)||vers[w].stm<0&&!liveAtEnd(u)) continue;
-						auto fid=new Identifier(u);
-						fid.loc=s.loc;
-						auto fe=new ForgetExp(fid,null);
-						fe.loc=s.loc;
+						auto fid=mk!Identifier(s.loc,u);
+						auto fe=mk!ForgetExp(s.loc,fid,null);
 						StmInfo fi;
 						fi.isForget=true;
 						fi.defs.insert(u);
@@ -753,11 +751,9 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			});
 			if(!ok) return;
 			auto fresh=freshName();
-			auto fid=new Identifier(fresh);
-			fid.loc=ce.loc;
+			auto fid=mk!Identifier(ce.loc,fresh);
 			fid.constLookup=false;
-			auto w=new DefineExp(fid,ce);
-			w.loc=ce.loc;
+			auto w=mk!DefineExp(ce.loc,fid,ce);
 			bool b2=false;
 			auto wi=analyzeStm(w,b2);
 			wi.types[fresh]=ce.type;
@@ -875,8 +871,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		if(auto de=cast(DefineExp)e) if(splitTuple(de)){
 			auto lhs=cast(TupleExp)de.e1, rhs=cast(TupleExp)de.e2;
 			foreach(k;0..lhs.e.length){
-				auto w=new DefineExp(lhs.e[k],rhs.e[k]);
-				w.loc=de.loc;
+				auto w=mk!DefineExp(de.loc,lhs.e[k],rhs.e[k]);
 				atoms~=Atom(w,i,ctx,inElse,[lhs.e[k],rhs.e[k]],including(dv,e));
 			}
 			return;
@@ -1857,23 +1852,19 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	}
 	auto loc=loop.loc;
 	Identifier mkId(Id n){
-		auto r=new Identifier(n);
-		r.loc=loc;
+		auto r=mk!Identifier(loc,n);
 		return r;
 	}
 	Expression annot(Expression e,Expression t){
-		auto r=new TypeAnnotationExp(e,t,TypeAnnotationType.annotation);
-		r.loc=loc;
+		auto r=mk!TypeAnnotationExp(loc,e,t,TypeAnnotationType.annotation);
 		return r;
 	}
 	Expression define(Expression l,Expression r){
-		auto d=new DefineExp(l,r);
-		d.loc=loc;
+		auto d=mk!DefineExp(loc,l,r);
 		return d;
 	}
 	Expression dummyOf(Expression ty){
-		auto r=new CallExp(mkId(Id.s!"__dummy"),ty,false,false);
-		r.loc=loc;
+		auto r=mk!CallExp(loc,mkId(Id.s!"__dummy"),ty,false,false);
 		return r;
 	}
 	Expression defaultOf(Expression ty){ // (a value of type `ty` for a path that the original loop does not continue on)
@@ -1884,8 +1875,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(!e) return null;
 			auto args=new TupleExp([vt.num.copy(),e]);
 			args.loc=loc;
-			auto r=new CallExp(mkId(Id.s!"vector"),args,false,false);
-			r.loc=loc;
+			auto r=mk!CallExp(loc,mkId(Id.s!"vector"),args,false,false);
 			return r;
 		}
 		if(auto tpl=ty.isTupleTy()){
@@ -1895,8 +1885,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				if(!e) return null;
 				es~=e;
 			}
-			auto r=new TupleExp(es);
-			r.loc=loc;
+			auto r=mk!TupleExp(loc,es);
 			return r;
 		}
 		if(cast(ArrayTy)ty){
@@ -1908,8 +1897,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		return null;
 	}
 	Expression dupOf(Expression e){
-		auto r=new CallExp(mkId(Id.s!"dup"),e,false,false);
-		r.loc=loc;
+		auto r=mk!CallExp(loc,mkId(Id.s!"dup"),e,false,false);
 		return r;
 	}
 	Expression[] stmts;
@@ -1956,8 +1944,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		Expression appendOf(Log l,Expression e){
 			auto v=new VectorExp([e]);
 			v.loc=loc;
-			auto app=new CatAssignExp(mkId(l.name),v);
-			app.loc=loc;
+			auto app=mk!CatAssignExp(loc,mkId(l.name),v);
 			return app;
 		}
 		Expression[] appendLog(Log l,scope Expression delegate(Expression) cpCond){
@@ -1967,18 +1954,15 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			auto one=logEntry(l,cpCond);
 			Expression bound=vcopy(l.bound);
 			if(l.bound is l.access.e){
-				auto len=new Identifier(Id.s!"length");
-				len.loc=loc;
+				auto len=mk!Identifier(loc,Id.s!"length");
 				bound=new FieldExp(bound,len);
 				bound.loc=loc;
 			}
-			Expression cond=new LtExp(vcopy(l.access.a),bound);
-			cond.loc=loc;
+			Expression cond=mk!LtExp(loc,vcopy(l.access.a),bound);
 			if(!isSubtype(l.access.a.type,ℕt(true))){
 				auto zero=LiteralExp.makeInteger(0);
 				zero.loc=loc;
-				auto nonneg=new GeExp(vcopy(l.access.a),zero);
-				nonneg.loc=loc;
+				auto nonneg=mk!GeExp(loc,vcopy(l.access.a),zero);
 				cond=new AndThenExp(nonneg,cond);
 				cond.loc=loc;
 			}
@@ -1988,17 +1972,14 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			then.loc=loc;
 			auto othw=new CompoundExp([append(annot(none,arrayTy(l.type)))]);
 			othw.loc=loc;
-			auto ite=new IteExp(cond,then,othw);
-			ite.loc=loc;
+			auto ite=mk!IteExp(loc,cond,then,othw);
 			return [ite];
 		}
 		Expression[] readLog(Log l){
-			auto idx=new IndexExp(mkId(l.name),mkId(l.rLevel?l.ctr:counter));
-			idx.loc=loc;
+			auto idx=mk!IndexExp(loc,mkId(l.name),mkId(l.rLevel?l.ctr:counter));
 			Expression[] r=[define(mkId(l.tmp),dupOf(idx))];
 			if(l.rLevel){
-				auto inc=new AddAssignExp(mkId(l.ctr),LiteralExp.makeInteger(1));
-				inc.loc=loc;
+				auto inc=mk!AddAssignExp(loc,mkId(l.ctr),LiteralExp.makeInteger(1));
 				r~=inc;
 			}
 			return r;
@@ -2364,8 +2345,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						lb.loc=we.bdy.loc;
 						Expression wcopy=lb;
 						if(keepIn(ites[chain[d]].pseudo,X)){ // (the transformation runs in this loop)
-							auto nw=new WithExp(cast(CompoundExp)cp(we.trans),lb);
-							nw.loc=we.loc;
+							auto nw=mk!WithExp(we.loc,cast(CompoundExp)cp(we.trans),lb);
 							wcopy=nw;
 						}
 						emit(wcopy);
@@ -2393,8 +2373,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						Expression[] post,after;
 						foreach(l;logs) if(l.stm==i&&l.src==X&&l.primary&&l.count==chain[d]){
 							emit(define(mkId(l.cntVar),annot(LiteralExp.makeInteger(0),ℕt(true))));
-							auto inc=new AddAssignExp(mkId(l.cntVar),LiteralExp.makeInteger(1));
-							inc.loc=loc;
+							auto inc=mk!AddAssignExp(loc,mkId(l.cntVar),LiteralExp.makeInteger(1));
 							post~=inc;
 							after~=appendOf(l,mkId(l.cntVar));
 						}
@@ -2414,8 +2393,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					}
 					Expression cond=null;
 					foreach(l;logs) if(l.stm==i&&l.dst==X&&l.ite==chain[d]) cond=mkId(l.tmp);
-					auto cite=new IteExp(cond?cond:cp(ite.cond),then,othw);
-					cite.loc=ite.loc;
+					auto cite=mk!IteExp(ite.loc,cond?cond:cp(ite.cond),then,othw);
 					static if(language==silq){ // (which the copied code mentions, see `ast.scope_.Scope.mergeWitnesses`)
 						cite.mergeWitnessNames=ite.mergeWitnessNames;
 						cite.mergeWitnessVars=ite.mergeWitnessVars;
@@ -2454,8 +2432,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(l;logs) if(l.stm==i&&l.src==X&&l.consume&&l.wAt==a&&!keepAlive(a,l.var)){
 					alignTo(atoms[a].ites[0..l.level],atoms[a].inElse[0..l.level],a);
 					auto fid=mkId(l.var);
-					auto fe=new ForgetExp(fid,null);
-					fe.loc=loc;
+					auto fe=mk!ForgetExp(loc,fid,null);
 					emit(fe);
 				}
 				if(a in isPseudo||!keepIn(a,X)||dropped(a,X)) continue;
@@ -2480,8 +2457,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(u;ainfos[a].consumed) if(auto ci=u in extended){
 					auto ty=ainfos[a].types.get(u,null);
 					foreach(ref f;open) if(f.ite==ci.ite&&f.inElse==ci.inElse){
-						auto fe=new ForgetExp(mkId(u),dummyOf(ty));
-						fe.loc=loc;
+						auto fe=mk!ForgetExp(loc,mkId(u),dummyOf(ty));
 						if(f.inElse) f.thenPre~=fe;
 						else f.elsePre~=fe;
 					}
@@ -2491,8 +2467,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					if(d in capturedAway) continue; // (consumed by a closure, e.g., `n` for `g:=λ(){ n+=1; return n; }; n:=g();`)
 					auto ty=prevTypes[a].get(d,ainfos[a].types.get(d,null)); // (e.g., not `x:𝔹[]` in `y:=measure(x); x:=vector(0,…);`, whose type 𝔹^0 is classical)
 					if(!ty||!ty.isClassical()||d !in isCarried&&d !in bodyLocals&&d !in topLocals&&!open.any!(f=>d in f.locals)) continue;
-					auto fe=new ForgetExp(mkId(d),null);
-					fe.loc=loc;
+					auto fe=mk!ForgetExp(loc,mkId(d),null);
 					emit(fe);
 				}
 				foreach(dname;ainfos[a].defs){
@@ -2521,17 +2496,14 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(d;topLocals) bodyLocals.insert(d);
 		}
 		if(readsLogs&&!(bdy.length&&endsWithReturn(bdy[$-1]))){ // (otherwise, the increment would follow a `return`, e.g., in `repeat 2 { …; return x; }`)
-			auto inc=new AddAssignExp(mkId(counter),LiteralExp.makeInteger(1));
-			inc.loc=loc;
+			auto inc=mk!AddAssignExp(loc,mkId(counter),LiteralExp.makeInteger(1));
 			bdy~=inc;
 		}
 		static if(is(T==WhileExp)) if(X==counting){
-			auto inc=new AddAssignExp(mkId(num),LiteralExp.makeInteger(1));
-			inc.loc=loc;
+			auto inc=mk!AddAssignExp(loc,mkId(num),LiteralExp.makeInteger(1));
 			bdy~=inc;
 		}
-		auto nbdy=new CompoundExp(bdy);
-		nbdy.loc=loop.bdy.loc;
+		auto nbdy=mk!CompoundExp(loop.bdy.loc,bdy);
 		static if(is(T==ForExp)){
 			auto nrange=ForRange(range.leftExclusive,mkId(lo),range.step?mkId(st):null,range.rightExclusive,mkId(hi));
 			auto nl=new ForExp(mkId(loop.loopVar.name.id),null,ForAggregate(nrange),nbdy);
@@ -2552,15 +2524,13 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		stmts~=nl;
 	}
 	foreach(v,fv;fNames){
-		auto fe=new ForgetExp(mkId(fv),dupOf(mkId(v)));
-		fe.loc=loc;
+		auto fe=mk!ForgetExp(loc,mkId(fv),dupOf(mkId(v)));
 		stmts~=fe;
 	}
 	// the code after a loop with quantum-controlled returns follows the main loop, which is lowered with it as its continuation
 	auto cont=hasQuantumReturn&&!isEmpty(loop)?sc.loopContinuation.take(loop,true):null; // (not after a loop that does not exit normally, see `lowerLoop`)
 	stmts~=cont;
-	auto split=new CompoundExp(stmts);
-	split.loc=loc;
+	auto split=mk!CompoundExp(loc,stmts);
 	auto before=sc.rnsymtab.dup;
 	scope(success) linkLoweredVariables(sc,before);
 	restoreBeforeLoop(loop,state,sc);
@@ -2710,8 +2680,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			MapSX!(Id,Expression) subst;
 			foreach(id;type.freeIdentifiers){
 				if(!id.meaning||id.meaning !in definedBy&&!definedInLoop(id.meaning)||id.id in subst) continue;
-				auto fresh=new Identifier(freshName());
-				fresh.loc=id.loc;
+				auto fresh=mk!Identifier(id.loc,freshName());
 				fresh.type=id.type;
 				fresh.setSemCompleted();
 				subst[id.id]=fresh;
@@ -4321,8 +4290,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		if(type.freeIdentifiers.any!(id=>true)) // (the recomputation may express the type in terms of logged values)
 			stmts~=define(mkId(v),setLoc(new TypeAnnotationExp(mkId(v),cp(type,null),TypeAnnotationType.coercion)));
 	}
-	auto lowered=new CompoundExp(stmts);
-	lowered.loc=loc;
+	auto lowered=mk!CompoundExp(loc,stmts);
 	auto before=sc.rnsymtab.dup;
 	scope(success) linkLoweredVariables(sc,before);
 	restoreBeforeLoop(loop,state,sc);
@@ -4466,13 +4434,11 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	Expression.CopyArgs cargs;
 	cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
 		if(auto ie=cast(IndexExp)e) if(auto i=cast(const(void)*)ie in componentOf){
-			auto id=new Identifier(components[*i].name);
-			id.loc=ie.loc;
+			auto id=mk!Identifier(ie.loc,components[*i].name);
 			return cast(Expression)id;
 		}
 		if(auto we=cast(WithExp)e) if(cast(const(void)*)we in flattened){
-			auto r=new CompoundExp(chain(we.trans.s,we.bdy.s,we.itrans.s).map!(s=>s.copy(args)).array);
-			r.loc=we.loc;
+			auto r=mk!CompoundExp(we.loc,chain(we.trans.s,we.bdy.s,we.itrans.s).map!(s=>s.copy(args)).array);
 			return cast(Expression)r;
 		}
 		return null;
@@ -4545,10 +4511,8 @@ private void dropLoweringTemporaries(Expression r,Scope sc,ref StmFlags flags,in
 			if(!vd.vtype||!vd.vtype.isClassical()||vd.isSemError()||typeConstBlocked(vd,sc)) continue;
 			if(sc.lastUses.canForget(vd,true,false)) sc.lastUses.forget(vd,false); // (at its last use, as at the end of the scope, see `Scope.canForgetAppend`)
 			else{ // (after the lowered loop, as `forgetTransLocals` does at the end of an inverse)
-				auto v=new Identifier(id);
-				v.loc=ce.loc;
-				auto fe=new ForgetExp(v,null);
-				fe.loc=ce.loc;
+				auto v=mk!Identifier(ce.loc,id);
+				auto fe=mk!ForgetExp(ce.loc,v,null);
 				ce.s~=statementSemantic(fe,sc,flags);
 				propErr(ce.s[$-1],ce);
 			}
@@ -4706,11 +4670,9 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		weakenedParams.insert(p[0]);
 		if(weakeningAnnotation(type,w)==TypeAnnotationType.conversion) convertedParams.insert(p[0]);
 		Expression.CopyArgs cargs;
-		auto use=new Identifier(p[1].name.id);
-		use.loc=p[1].loc;
+		auto use=mk!Identifier(p[1].loc,p[1].name.id);
 		use.moved=true;
-		auto coerced=new TypeAnnotationExp(use,p[2].copy(cargs),TypeAnnotationType.coercion);
-		coerced.loc=p[1].loc;
+		auto coerced=mk!TypeAnnotationExp(p[1].loc,use,p[2].copy(cargs),TypeAnnotationType.coercion);
 		auto def=new DefineExp(new Identifier(p[1].name.id),coerced);
 		def.loc=def.e1.loc=p[1].loc;
 		entryCoercions~=def;
@@ -4722,8 +4684,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	}
 	// (the loop bounds are passed as `const` parameters as well)
 	Q!(Id,Declaration,Expression,bool) boundParam(Identifier name,Expression type){
-		auto decl=new VarDecl(name.copy());
-		decl.loc=name.loc;
+		auto decl=mk!VarDecl(name.loc,name.copy());
 		decl.vtype=type;
 		decl.sstate=SemState.completed;
 		Expression.CopyArgs cargs;
@@ -4768,10 +4729,8 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	}else static if(is(T==RepeatExp)){
 		auto loopVarId=freshName();
 		Expression loopVarType=ℕt(true);
-		auto loopVarDeclName=new Identifier(loopVarId);
-		loopVarDeclName.loc=loop.num.loc;
-		auto loopVarDecl=new VarDecl(loopVarDeclName);
-		loopVarDecl.loc=loop.num.loc;
+		auto loopVarDeclName=mk!Identifier(loop.num.loc,loopVarId);
+		auto loopVarDecl=mk!VarDecl(loop.num.loc,loopVarDeclName);
 		loopVarDecl.vtype=loop.num.type;
 		loopVarDecl.sstate=SemState.completed;
 		auto loopParams=[q(loopVarId,cast(Declaration)loopVarDecl,loopVarType,true)];
@@ -4780,8 +4739,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	//imported!"util.io".writeln(constParams,movedParams,nsbdy);
 	Identifier[] ids(Q!(Id,Declaration,Expression,bool)[] prms,bool checkDefined){
 		return prms.map!((p){
-			auto id=new Identifier(p[1].name.id);
-			id.loc=p[1].loc;
+			auto id=mk!Identifier(p[1].loc,p[1].name.id);
 			if(!checkDefined||!sc.canInsert(p[1].name.id)) return id;
 			return null;
 		}).filter!(id=>!!id).array;
@@ -4798,12 +4756,10 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	auto loopConstParams=loopParams~constParams;
 	auto constMovedParams=constParams~movedParams;
 	static if(returnOnlyMoved){
-		auto movedTpl=new TupleExp(cast(Expression[])ids(movedParams,true));
-		movedTpl.loc=loop.loc;
+		auto movedTpl=mk!TupleExp(loop.loc,cast(Expression[])ids(movedParams,true));
 		auto returnTpl=movedTpl;
 	}else{
-		auto returnTpl=new TupleExp(cast(Expression[])ids(constMovedParams.filter!(p=>p[3]&&p[0] !in unchangedConst).array,true));
-		returnTpl.loc=loop.loc;
+		auto returnTpl=mk!TupleExp(loop.loc,cast(Expression[])ids(constMovedParams.filter!(p=>p[3]&&p[0] !in unchangedConst).array,true));
 	}
 	SetX!Id replayedParams; // (carried variables whose values at the exit are computed again after the loop instead of being returned)
 	SetX!Id convertedCarried; // (names of carried variables that the body defines with a type that converts to the type of the parameter, see `strongerExits`)
@@ -4829,8 +4785,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				auto name=d.mergedInto.name;
 				if(!name||name.id in paramNames||replays.canFind!(r=>r[0]==name.id)) continue;
 				if(!d.derivedSequence.all!(x=>!x.scope_||x.scope_.isNestedIn(loop.bdy.blscope_))) continue; // (a variable from before the loop that the loop does not change, e.g., split into the body only to be forgotten by an early return)
-				auto id=new Identifier(name.id);
-				id.loc=d.loc;
+				auto id=mk!Identifier(d.loc,name.id);
 				auto type=typeForDecl(d.mergedInto);
 				auto rtype=type?weakenedExitType(type,changed):null;
 				exitLocals~=q(id,type,rtype?rtype:type);
@@ -4894,8 +4849,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			returnTpl.e~=r;
 		}
 	}
-	auto cee=new Identifier(fi);
-	cee.loc=loop.loc;
+	auto cee=mk!Identifier(loop.loc,fi);
 	Identifier[] constTmpNames;
 	Identifier[] resultConstTmpNames; // (the `const` parameters that the loop returns, see `unchangedConst`)
 	Parameter[] params;
@@ -4903,13 +4857,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		bool isConst=i<loopParams.length+constParams.length;
 		bool mayChange=p[3];
 		auto id=isConst&&mayChange?freshName:p[1].name.id;
-		auto pname=new Identifier(id);
-		pname.loc=p[1].loc;
+		auto pname=mk!Identifier(p[1].loc,id);
 		if(isConst&&mayChange) constTmpNames~=pname.copy(cargsDefault);
 		if(isConst&&mayChange&&i>=loopParams.length&&p[0] !in unchangedConst) resultConstTmpNames~=pname.copy(cargsDefault);
 		auto ptype=p[2];
-		auto param=new Parameter(isConst,pname,ptype);
-		param.loc=p[1].loc;
+		auto param=mk!Parameter(p[1].loc,isConst,pname,ptype);
 		params~=param;
 	}
 	auto paramTmpTpl=new TupleExp(cast(Expression[])chain(constTmpNames[loopParams.length..$].map!(id=>id.copy(cargsDefault)),ids(movedParams,false)).array);
@@ -4917,12 +4869,10 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	if(constTmpNames.length){
 		static if(is(T==ForExp)) auto tmpNames=constTmpNames[loopParams.length..$];
 		else auto tmpNames=constTmpNames;
-		auto constTmpTpl=new TupleExp(cast(Expression[])tmpNames);
-		constTmpTpl.loc=loop.loc;
+		auto constTmpTpl=mk!TupleExp(loop.loc,cast(Expression[])tmpNames);
 		static if(is(T==ForExp)) auto cParams=constParams;
 		else auto cParams=loopConstParams;
-		auto constTpl=new TupleExp(cast(Expression[])ids(cParams.filter!(p=>p[3]).array,false));
-		constTpl.loc=loop.loc;
+		auto constTpl=mk!TupleExp(loop.loc,cast(Expression[])ids(cParams.filter!(p=>p[3]).array,false));
 		constParamDef=new DefineExp(constTpl,constTmpTpl);
 		constParamDef.loc=loop.loc;
 	}
@@ -4957,12 +4907,10 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				if(range.leftExclusive==range.rightExclusive){
 					auto two=LiteralExp.makeInteger(2);
 					two.loc=range.step.loc;
-					auto add=new AddExp(leftName.copy(cargsDefault),rightName.copy(cargsDefault));
-					add.loc=range.step.loc;
+					auto add=mk!AddExp(range.step.loc,leftName.copy(cargsDefault),rightName.copy(cargsDefault));
 					modMatchName=new Identifier(freshName());
 					modMatchName.loc=range.step.loc;
-					auto modMatchInit=new IDivExp(add,two);
-					modMatchInit.loc=range.step.loc;
+					auto modMatchInit=mk!IDivExp(range.step.loc,add,two);
 					modMatchDef=new DefineExp(modMatchName,modMatchInit);
 					modMatchDef.loc=range.step.loc;
 				}else{
@@ -4987,10 +4935,8 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 					if(adjName){
 						auto zero=LiteralExp.makeInteger(0);
 						zero.loc=range.step.loc;
-						auto adjCond=new EqExp(adjName.copy(cargsDefault),zero);
-						adjCond.loc=range.step.loc;
-						auto setAdj=new AssignExp(adjName.copy(cargsDefault),stepName.copy(cargsDefault));
-						setAdj.loc=range.step.loc;
+						auto adjCond=mk!EqExp(range.step.loc,adjName.copy(cargsDefault),zero);
+						auto setAdj=mk!AssignExp(range.step.loc,adjName.copy(cargsDefault),stepName.copy(cargsDefault));
 						auto setAdjBdy=new CompoundExp([setAdj]);
 						setAdjBdy.loc=range.step.loc;
 						adjIte=new IteExp(adjCond,setAdjBdy,null);
@@ -5038,14 +4984,12 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				auto zero=LiteralExp.makeInteger(0);
 				zero.loc=range.loc;
 				assert(!!stepName);
-				auto stepPos=new GeExp(stepName.copy(cargsDefault),zero);
-				stepPos.loc=range.loc;
+				auto stepPos=mk!GeExp(range.loc,stepName.copy(cargsDefault),zero);
 				auto posBdy=new CompoundExp([makePositive()]);
 				posBdy.loc=range.loc;
 				auto negBdy=new CompoundExp([makeNegative()]);
 				negBdy.loc=range.loc;
-				auto ite=new IteExp(stepPos,posBdy,negBdy);
-				ite.loc=range.loc;
+				auto ite=mk!IteExp(range.loc,stepPos,posBdy,negBdy);
 				ite.brackets++;
 				return ite;
 			}
@@ -5055,18 +4999,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		}
 	}else static if(is(T==RepeatExp)){
 		auto numInit=loop.num; // (as for the bounds of a `for` loop)
-		auto numDef=new DefineExp(numName,numInit);
-		numDef.loc=loop.num.loc;
-		auto loopVarName=new Identifier(loopVarId);
-		loopVarName.loc=loop.num.loc;
-		auto ncond=new LtExp(loopVarName,numName.copy(cargsDefault));
-		ncond.loc=loop.loc;
+		auto numDef=mk!DefineExp(loop.num.loc,numName,numInit);
+		auto loopVarName=mk!Identifier(loop.num.loc,loopVarId);
+		auto ncond=mk!LtExp(loop.loc,loopVarName,numName.copy(cargsDefault));
 	}else static assert(0,"unsupported type of loop for lowering: ",T);
-	auto paramTpl=new TupleExp(cast(Expression[])ids(allParams,false));
-	paramTpl.loc=loop.loc;
+	auto paramTpl=mk!TupleExp(loop.loc,cast(Expression[])ids(allParams,false));
 	foreach(i,p;allParams) if(p[0] in convertedParams||p[1].name.id in convertedCarried){ // (the call does not convert its arguments, see `weakenings`)
-		auto conv=new TypeAnnotationExp(paramTpl.e[i],p[2].copy(cargsDefault),TypeAnnotationType.conversion);
-		conv.loc=paramTpl.e[i].loc;
+		auto conv=mk!TypeAnnotationExp(paramTpl.e[i].loc,paramTpl.e[i],p[2].copy(cargsDefault),TypeAnnotationType.conversion);
 		paramTpl.e[i]=conv;
 	}
 	static if(is(T==ForExp)){{
@@ -5082,11 +5021,9 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		auto addExp=new AddExp(loopVar,step);
 		paramTpl.e[0]=addExp;
 	}}
-	auto ce=new CallExp(cee,paramTpl,false,false);
-	ce.loc=loop.loc;
+	auto ce=mk!CallExp(loop.loc,cee,paramTpl,false,false);
 	//auto thene=new ReturnExp(ce); // avoid non-toplevel return
-	auto retName=new Identifier(freshName());
-	retName.loc=loop.loc;
+	auto retName=mk!Identifier(loop.loc,freshName());
 	auto nbdy=loop.bdy.copy(cargsDefault);
 	if(dropped.length) nbdy.s=withoutForgets(nbdy.s,dropped,false);
 	// (nested blocks used as statements share the enclosing scope, e.g., when the analysis wrapped a nested loop: flatten
@@ -5096,21 +5033,16 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	static if(is(T==ForExp)){
 		auto lhs=cast(Expression[])ids(loopParams,false);
 		if(loopParams[0][3]&&loopParams[0][2]!is loopVarType){
-			auto tae=new TypeAnnotationExp(lhs[0],loopVarType,TypeAnnotationType.coercion);
-			tae.loc=lhs[0].loc;
+			auto tae=mk!TypeAnnotationExp(lhs[0].loc,lhs[0],loopVarType,TypeAnnotationType.coercion);
 			lhs[0]=tae;
 		}
 		if(loopParams.length==1){
-			auto loopParamDef=new DefineExp(lhs[0],constTmpNames[0]);
-			loopParamDef.loc=loop.loc;
+			auto loopParamDef=mk!DefineExp(loop.loc,lhs[0],constTmpNames[0]);
 			nbdy.s=loopParamDef~nbdy.s;
 		}else if(loopParams.length>1){
-			auto loopTpl=new TupleExp(lhs);
-			loopTpl.loc=loop.var.loc;
-			auto loopTmpTpl=new TupleExp(cast(Expression[])constTmpNames[0..loopParams.length]);
-			loopTmpTpl.loc=loop.var.loc;
-			auto loopParamDef=new DefineExp(loopTpl,loopTmpTpl);
-			loopParamDef.loc=loop.loc;
+			auto loopTpl=mk!TupleExp(loop.var.loc,lhs);
+			auto loopTmpTpl=mk!TupleExp(loop.var.loc,cast(Expression[])constTmpNames[0..loopParams.length]);
+			auto loopParamDef=mk!DefineExp(loop.loc,loopTpl,loopTmpTpl);
 			nbdy.s=loopParamDef~nbdy.s;
 		}
 	}
@@ -5122,13 +5054,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		nrst.s=reachableStatements(nrst.s);
 	}else if(!isCertainReturn){
 		if(continuation){
-			auto thene=new ReturnExp(ce);
-			thene.loc=ce.loc;
+			auto thene=mk!ReturnExp(ce.loc,ce);
 			nbdy.s~=thene;
 			static if(language==silq) if(auto ns=erpTransform(nbdy.s,loopCaptures())) nbdy.s=ns;
 		}else{
-			auto thene=new DefineExp(retName,ce);
-			thene.loc=ce.loc;
+			auto thene=mk!DefineExp(ce.loc,retName,ce);
 			nbdy.s~=thene;
 		}
 	}
@@ -5138,8 +5068,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		}else static if(is(T==RepeatExp)){
 			stmts=[cast(Expression)numDef]~stmts;
 		}
-		auto lowered=new CompoundExp(stmts);
-		lowered.loc=loop.loc;
+		auto lowered=mk!CompoundExp(loop.loc,stmts);
 		auto before=sc.rnsymtab.dup;
 		scope(success) linkLoweredVariables(sc,before);
 		restoreBeforeLoop(loop,state,sc);
@@ -5169,13 +5098,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				static if(is(T==ForExp)) auto pos=constTmpNames[0].copy(cargsDefault);
 				else auto pos=new Identifier(loopVarId);
 				pos.loc=loop.loc;
-				auto posDef=new DefineExp(pos,init);
-				posDef.loc=loop.loc;
+				auto posDef=mk!DefineExp(loop.loc,pos,init);
 				stmts~=posDef;
 			}
 			static if(!isDoWhile){
-				auto ite=new IteExp(ncond,nbdy,null);
-				ite.loc=loop.loc;
+				auto ite=mk!IteExp(loop.loc,ncond,nbdy,null);
 				stmts~=ite;
 			}else assert(0);
 		}else stmts~=nbdy; // (the first iteration is reached)
@@ -5194,37 +5121,30 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	void match(ref Expression[] stmts,Expression e,Expression rlhs,CompoundExp ret,Expression olhs,CompoundExp other){
 		auto lhs=new TupleExp([new Identifier(freshName),new Identifier(freshName)]);
 		lhs.e.each!(id=>id.loc=e.loc);
-		auto mdef=new DefineExp(lhs,e);
-		mdef.loc=e.loc;
+		auto mdef=mk!DefineExp(e.loc,lhs,e);
 		stmts~=mdef;
 		auto zero=LiteralExp.makeInteger(0);
 		zero.loc=e.loc;
-		auto lenId=new Identifier("length");
-		lenId.loc=e.loc;
-		auto len=new FieldExp(lhs.e[0].copy(),lenId);
-		len.loc=e.loc;
-		auto isret=new BinaryExp!(Tok!"≠")(len,zero);
-		isret.loc=e.loc;
+		auto lenId=mk!Identifier(e.loc,"length");
+		auto len=mk!FieldExp(e.loc,lhs.e[0].copy(),lenId);
+		auto isret=mk!(BinaryExp!(Tok!"≠"))(e.loc,len,zero);
 		auto rwrap=new VectorExp([rlhs]);
 		rwrap.loc=rlhs.loc;
 		auto remp=new VectorExp([]);
 		remp.loc=rlhs.loc;
 		auto runpl=new TupleExp([rwrap,remp]);
 		runpl.loc=rlhs.loc;
-		Expression runp=new DefineExp(runpl,lhs.copy());
-		runp.loc=rlhs.loc;
+		Expression runp=mk!DefineExp(rlhs.loc,runpl,lhs.copy());
 		auto oemp=new VectorExp([]);
 		oemp.loc=olhs.loc;
 		auto owrap=new VectorExp([olhs]);
 		owrap.loc=olhs.loc;
 		auto ounpl=new TupleExp([oemp,owrap]);
 		ounpl.loc=olhs.loc;
-		Expression ounp=new DefineExp(ounpl,lhs.copy());
-		ounp.loc=olhs.loc;
+		Expression ounp=mk!DefineExp(olhs.loc,ounpl,lhs.copy());
 		ret.s=[runp]~ret.s;
 		other.s=[ounp]~other.s;
-		auto ite=new IteExp(isret,ret,other);
-		ite.loc=e.loc;
+		auto ite=mk!IteExp(e.loc,isret,ret,other);
 		stmts~=ite;
 	}
 	void adjustEarlyReturns(Expression e){
@@ -5255,8 +5175,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		// `B; if c{}else{ exit } R; return f(…);` (the code after the conditional continues the branch that does not exit and
 		// is interleaved with the exit, see `NestedScope.continuedLog`; loops in the reset continue with the next iteration)
 		if(!isCertainReturn){ // (otherwise, the condition and the reset are not reached)
-			auto contr=new ReturnExp(ce); // (the reset continues with the next iteration)
-			contr.loc=ce.loc;
+			auto contr=mk!ReturnExp(ce.loc,ce); // (the reset continues with the next iteration)
 			Expression[] next=definitelyReturns(loop.reset)?[]:[contr]; // (unless the reset does not exit)
 			if(isInfinite){
 				nbdy.s~=nrst.s~next;
@@ -5278,18 +5197,15 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		}
 		bdy=nbdy;
 	}}else if(continuation){
-		auto othw=new CompoundExp(continuation.map!(st=>st.copy(cargsDefault)).array);
-		othw.loc=loop.loc;
-		auto ite=new IteExp(ncond,nbdy,othw);
-		ite.loc=loop.loc;
+		auto othw=mk!CompoundExp(loop.loc,continuation.map!(st=>st.copy(cargsDefault)).array);
+		auto ite=mk!IteExp(loop.loc,ncond,nbdy,othw);
 		bdy=ite;
 	}else if(!isInfinite){
 		adjustEarlyReturns(nbdy);
 		//auto othwe=new ReturnExp(returnTpl) // avoid non-toplevel return
 		Expression retexp=returnTpl;
 		if(hasEarlyReturns) retexp=inj(retexp,false);
-		auto othwe=new DefineExp(retName.copy(cargsDefault),retexp);
-		othwe.loc=loop.loc;
+		auto othwe=mk!DefineExp(loop.loc,retName.copy(cargsDefault),retexp);
 		auto othw=new CompoundExp([othwe]);
 		othw.loc=othwe.loc;
 		if(unreached){ // (the condition is evaluated, e.g., it may consume variables)
@@ -5298,21 +5214,18 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			othw.s=cast(Expression)cdef~othw.s;
 			bdy=othw;
 		}else{
-			auto ite=new IteExp(ncond,nbdy,othw);
-			ite.loc=loop.loc;
+			auto ite=mk!IteExp(loop.loc,ncond,nbdy,othw);
 			bdy=ite;
 		}
 	}else bdy=nbdy;
-	auto fdn=new Identifier(fi);
-	fdn.loc=loop.loc;
+	auto fdn=mk!Identifier(loop.loc,fi);
 	Expression ret=null;
 	if(!isDoWhile&&!continuation&&(!isInfinite||!isCertainReturn)){
 		ret=new ReturnExp(retName.copy(cargsDefault)); // avoid non-toplevel return
 		ret.loc=loop.loc;
 	}
 	auto cmpbdy=cast(CompoundExp)bdy;
-	auto fbdy=new CompoundExp((constParamDef?[cast(Expression)constParamDef]:[])~entryCoercions~(cmpbdy?cmpbdy.s:[bdy])~(ret?[ret]:[]));
-	fbdy.loc=bdy.loc;
+	auto fbdy=mk!CompoundExp(bdy.loc,(constParamDef?[cast(Expression)constParamDef]:[])~entryCoercions~(cmpbdy?cmpbdy.s:[bdy])~(ret?[ret]:[]));
 	// (the return type and the annotation are given explicitly where possible, avoiding a second analysis of the function)
 	Expression rret=null; // (inferred for a `do`-`while` loop, whose result includes definitions of the body)
 	if(!isDoWhile&&!continuation&&!hasEarlyReturns&&!isInfinite){
@@ -5322,12 +5235,10 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			static if(returnOnlyMoved) bool returned=i>=loopConstParams.length;
 			else bool returned=p[3]&&p[0] !in unchangedConst;
 			if(!returned||sc.canInsert(p[1].name.id)) continue; // (see `returnTpl`)
-			auto rid=new Identifier(params[i].name.id);
-			rid.loc=loop.loc;
+			auto rid=mk!Identifier(loop.loc,params[i].name.id);
 			rids~=rid;
 		}
-		auto rtpl=new TupleExp(rids);
-		rtpl.loc=loop.loc;
+		auto rtpl=mk!TupleExp(loop.loc,rids);
 		rret=new TypeofExp(rtpl);
 		rret.loc=loop.loc;
 	}else if(continuation||isInfinite&&loopContainsReturn(loop)){ // (the result of the call is that of the enclosing function, whose return type the returns of the loop convert their values to, e.g., `(r,q)` with `r:⊥` under quantum control)
@@ -5353,14 +5264,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		auto paramTpl2=new TupleExp(cast(Expression[])ids(allParams,false));
 	}
 	paramTpl2.loc=loop.loc;
-	auto ce2=new CallExp(cee.copy(cargsDefault),paramTpl2,false,false);
-	ce2.loc=loop.loc;
+	auto ce2=mk!CallExp(loop.loc,cee.copy(cargsDefault),paramTpl2,false,false);
 	static if(returnOnlyMoved){
-		auto defTpl=new TupleExp(cast(Expression[])ids(movedParams,true));
-		defTpl.loc=movedTpl.loc;
+		auto defTpl=mk!TupleExp(movedTpl.loc,cast(Expression[])ids(movedParams,true));
 	}else{
-		auto defTpl=new TupleExp(cast(Expression[])chain(resultConstTmpNames.map!(id=>id.copy(cargsDefault)),ids(movedParams.filter!(p=>p[1].name.id !in replayedParams).array,true)).array);
-		defTpl.loc=loop.loc;
+		auto defTpl=mk!TupleExp(loop.loc,cast(Expression[])chain(resultConstTmpNames.map!(id=>id.copy(cargsDefault)),ids(movedParams.filter!(p=>p[1].name.id !in replayedParams).array,true)).array);
 	}
 	Expression[] exitCoercions,exitCoercionTypes; // (of the weakened definitions of the body, and of the quantum ones, which the function may compute classically)
 	static if(isDoWhile) foreach(e;exitLocals){
@@ -5369,16 +5277,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			if(e[1]) exitTypeOf[e[0].id]=e[1];
 			continue;
 		}
-		auto tmp=new Identifier(freshName());
-		tmp.loc=e[0].loc;
+		auto tmp=mk!Identifier(e[0].loc,freshName());
 		defTpl.e~=tmp;
 		if(e[2] is e[1]&&e[1]) exitTypeOf[tmp.id]=e[1];
 		auto use=tmp.copy(cargsDefault);
 		use.moved=true; // (the result of the function does not outlive the coercion)
-		auto coerced=new TypeAnnotationExp(use,e[1].copy(cargsDefault),TypeAnnotationType.coercion);
-		coerced.loc=e[0].loc;
-		auto co=new DefineExp(e[0].copy(cargsDefault),coerced);
-		co.loc=e[0].loc;
+		auto coerced=mk!TypeAnnotationExp(e[0].loc,use,e[1].copy(cargsDefault),TypeAnnotationType.coercion);
+		auto co=mk!DefineExp(e[0].loc,e[0].copy(cargsDefault),coerced);
 		static if(language==silq) co.decays=e[0].id in decayedExits;
 		exitCoercions~=co;
 		exitCoercionTypes~=e[1];
@@ -5388,15 +5293,12 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		if(!id) continue;
 		auto s=strongerExits.find!(s=>s[0]==id.id);
 		if(s.empty) continue;
-		auto tmp=new Identifier(freshName());
-		tmp.loc=id.loc;
+		auto tmp=mk!Identifier(id.loc,freshName());
 		d=tmp;
 		auto use=tmp.copy(cargsDefault);
 		use.moved=true;
-		auto coerced=new TypeAnnotationExp(use,s.front[1].copy(cargsDefault),TypeAnnotationType.coercion);
-		coerced.loc=id.loc;
-		auto co=new DefineExp(id.copy(cargsDefault),coerced);
-		co.loc=id.loc;
+		auto coerced=mk!TypeAnnotationExp(id.loc,use,s.front[1].copy(cargsDefault),TypeAnnotationType.coercion);
+		auto co=mk!DefineExp(id.loc,id.copy(cargsDefault),coerced);
 		static if(language==silq) co.decays=id.id in decayedExits;
 		exitCoercions~=co;
 		exitCoercionTypes~=s.front[1];
@@ -5417,17 +5319,14 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		if(p.empty) continue;
 		auto ty=state.origStateSnapshot.typeOf(p.front[0]);
 		if(!ty||!isEmpty(ty)||isEmpty(p.front[2])) continue;
-		auto tae=new TypeAnnotationExp(id,p.front[2].copy(cargsDefault),TypeAnnotationType.annotation);
-		tae.loc=id.loc;
+		auto tae=mk!TypeAnnotationExp(id.loc,id,p.front[2].copy(cargsDefault),TypeAnnotationType.annotation);
 		arg=tae;
 	}
 	Expression[] weakenings; // (of the lifted variables whose types mention variables that the call consumes while they are live, and of the arguments that are converted, see `convertedParams`)
 	Expression weakening(Q!(Id,Declaration,Expression,bool) p){
-		auto use=new Identifier(p[1].name.id);
-		use.loc=loop.loc;
+		auto use=mk!Identifier(loop.loc,p[1].name.id);
 		use.moved=true;
-		auto weak=new TypeAnnotationExp(use,p[2].copy(cargsDefault),p[0] in convertedParams?TypeAnnotationType.conversion:TypeAnnotationType.annotation);
-		weak.loc=loop.loc;
+		auto weak=mk!TypeAnnotationExp(loop.loc,use,p[2].copy(cargsDefault),p[0] in convertedParams?TypeAnnotationType.conversion:TypeAnnotationType.annotation);
 		auto def=new DefineExp(new Identifier(p[1].name.id),weak);
 		def.loc=def.e1.loc=loop.loc;
 		return def;
@@ -5452,17 +5351,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		weakenings~=weakening(q(vid,decl,htype,false));
 	}
 	Expression[] stmts=forgetBefore.map!((d){
-		auto id=new Identifier(d.name.id);
-		id.loc=loop.loc;
-		auto fe=new ForgetExp(id,null);
-		fe.loc=loop.loc;
+		auto id=mk!Identifier(loop.loc,d.name.id);
+		auto fe=mk!ForgetExp(loop.loc,id,null);
 		return cast(Expression)fe;
 	}).array~weakenings~[cast(Expression)fd];
 	Expression forgetFunction(){ // (its type may mention variables that it captures, which may change after the loop)
-		auto fid=new Identifier(fi);
-		fid.loc=loop.loc;
-		auto fe=new ForgetExp(fid,null);
-		fe.loc=loop.loc;
+		auto fid=mk!Identifier(loop.loc,fi);
+		auto fe=mk!ForgetExp(loop.loc,fid,null);
 		return fe;
 	}
 	Expression[] inDependencyOrder(Expression[] coercions,Expression[] types){ // (a coercion whose type mentions a variable that another one defines follows it, e.g., `x` after `m` in `m:=0; x:=vector(m,…);`)
@@ -5481,8 +5376,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	}
 	void defineLocals(ref Expression[] stmts,Expression locals){
 		Expression[] constCoercions,constCoercionTypes;
-		auto def=new DefineExp(defTpl,locals);
-		def.loc=loop.loc;
+		auto def=mk!DefineExp(loop.loc,defTpl,locals);
 		static if(isDoWhile&&language==silq) if(boundWitnesses.length){
 			foreach(w;boundWitnesses){
 				def.exitWitnesses~=w;
@@ -5493,23 +5387,18 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		stmts~=def;
 		static if(!returnOnlyMoved){
 			if(resultConstTmpNames.length){
-				auto assgnTpl1=new TupleExp(cast(Expression[])ids(constParams.filter!(p=>p[3]&&p[0] !in unchangedConst).array,false));
-				assgnTpl1.loc=loop.loc;
-				auto assgnTpl2=new TupleExp(cast(Expression[])resultConstTmpNames.map!(id=>id.copy(cargsDefault)).array);
-				assgnTpl2.loc=loop.loc;
+				auto assgnTpl1=mk!TupleExp(loop.loc,cast(Expression[])ids(constParams.filter!(p=>p[3]&&p[0] !in unchangedConst).array,false));
+				auto assgnTpl2=mk!TupleExp(loop.loc,cast(Expression[])resultConstTmpNames.map!(id=>id.copy(cargsDefault)).array);
 				static if(language==silq) foreach(e;assgnTpl2.e) if(auto id=cast(Identifier)e) id.moved=true; // (the result of the function does not outlive the assignment, as for `exitCoercions`)
-				auto assgn=new AssignExp(assgnTpl1,assgnTpl2);
-				assgn.loc=loop.loc;
+				auto assgn=mk!AssignExp(loop.loc,assgnTpl1,assgnTpl2);
 				stmts~=assgn;
 				static if(isDoWhile) foreach(e;assgnTpl1.e){ // (see `strongerExits`)
 					auto id=cast(Identifier)e;
 					auto s=strongerExits.find!(s=>s[0]==id.id);
 					if(s.empty) continue;
-					auto use=new Identifier(id.id);
-					use.loc=loop.loc;
+					auto use=mk!Identifier(loop.loc,id.id);
 					use.moved=true;
-					auto coerced=new TypeAnnotationExp(use,s.front[1].copy(cargsDefault),TypeAnnotationType.coercion);
-					coerced.loc=loop.loc;
+					auto coerced=mk!TypeAnnotationExp(loop.loc,use,s.front[1].copy(cargsDefault),TypeAnnotationType.coercion);
 					auto co=new DefineExp(new Identifier(id.id),coerced);
 					co.loc=co.e1.loc=loop.loc;
 					static if(language==silq) co.decays=id.id in decayedExits;
@@ -5544,25 +5433,20 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		stmts~=forgetFunction();
 	}
 	if(continuation){
-		auto fret=new ReturnExp(ce2);
-		fret.loc=loop.loc;
+		auto fret=mk!ReturnExp(loop.loc,ce2);
 		stmts~=fret;
 	}else if(hasEarlyReturns){
-		auto retId2=new Identifier(freshName());
-		retId2.loc=ce2.loc;
-		auto fret=new ReturnExp(retId2.copy());
-		fret.loc=ce2.loc;
+		auto retId2=mk!Identifier(ce2.loc,freshName());
+		auto fret=mk!ReturnExp(ce2.loc,retId2.copy());
 		auto then=new CompoundExp([fret]);
-		auto locals=new Identifier(freshName());
-		locals.loc=ce2.loc;
+		auto locals=mk!Identifier(ce2.loc,freshName());
 		Expression[] defLocals;
 		defineLocals(defLocals,locals.copy());
 		auto othw=new CompoundExp(defLocals);
 		match(stmts,ce2,retId2,then,locals,othw);
 	}else if(isInfinite){
 		if(loopContainsReturn(loop)){
-			auto fret=new ReturnExp(ce2);
-			fret.loc=loop.loc;
+			auto fret=mk!ReturnExp(loop.loc,ce2);
 			stmts~=fret;
 		}else stmts~=ce2; // (the call does not return either, so it does not consume the other variables)
 	}else if(defTpl.e.length){
@@ -6068,8 +5952,7 @@ bool erpRewrite(FunctionDef fd){
 		if(onlyUnit){
 			auto unitv=new TupleExp([]);
 			unitv.loc=nb.loc;
-			auto ret=new ReturnExp(unitv);
-			ret.loc=nb.loc;
+			auto ret=mk!ReturnExp(nb.loc,unitv);
 			nb.s~=ret;
 		}
 	}
@@ -6480,8 +6363,7 @@ Expression[] erpTransformImpl(Expression[] stms,Expression[] tail,out bool ok,Se
 				// variables are consumed): a loop with early returns there continues with a failing `assert` instead
 				auto no=LiteralExp.makeBoolean(false);
 				no.loc=s.loc;
-				auto unreachable=new AssertExp(no);
-				unreachable.loc=no.loc;
+				auto unreachable=mk!AssertExp(no.loc,no);
 				tail=[unreachable];
 			}
 			continue;
@@ -6591,8 +6473,7 @@ Expression erpJoinPoint(Expression s,Expression[] rest,ERPVar[] vars,out Express
 	foreach(v;vars){
 		if(v.name !in used||v.isConst||v.name in loopCaptured) continue;
 		static if(language==silq) if(v.renamed) continue;
-		auto pname=new Identifier(v.name);
-		pname.loc=s.loc;
+		auto pname=mk!Identifier(s.loc,v.name);
 		auto type=v.type.copy(cargs);
 		auto argKind=TypeAnnotationType.annotation; // (`conversion` for a weakened type that is not a supertype, see `weakeningAnnotation`)
 		// (types of parameters cannot mention other parameters, and the calls may have other versions of the variables that
@@ -6636,30 +6517,23 @@ Expression erpJoinPoint(Expression s,Expression[] rest,ERPVar[] vars,out Express
 			return def;
 		}
 		if(v.lifted){
-			auto tmp=new Identifier(freshName());
-			tmp.loc=s.loc;
-			auto param=new Parameter(true,tmp,type);
-			param.loc=s.loc;
+			auto tmp=mk!Identifier(s.loc,freshName());
+			auto param=mk!Parameter(s.loc,true,tmp,type);
 			params~=param;
-			auto dupe=new CallExp(new Identifier(Id.s!"dup"),tmp.copy(),false,false);
-			dupe.loc=s.loc;
+			auto dupe=mk!CallExp(s.loc,new Identifier(Id.s!"dup"),tmp.copy(),false,false);
 			definitions~=definition(dupe);
 		}else{
-			auto param=new Parameter(false,pname,type);
-			param.loc=s.loc;
+			auto param=mk!Parameter(s.loc,false,pname,type);
 			params~=param;
 			if(target||witnesses.length){
-				auto use=new Identifier(v.name);
-				use.loc=s.loc;
+				auto use=mk!Identifier(s.loc,v.name);
 				use.moved=true;
 				definitions~=definition(use);
 			}
 		}
-		auto arg=new Identifier(v.name);
-		arg.loc=s.loc;
+		auto arg=mk!Identifier(s.loc,v.name);
 		if(argKind==TypeAnnotationType.conversion){ // (the call does not convert its arguments)
-			auto conv=new TypeAnnotationExp(arg,type.copy(cargs),argKind);
-			conv.loc=s.loc;
+			auto conv=mk!TypeAnnotationExp(s.loc,arg,type.copy(cargs),argKind);
 			args~=conv;
 		}else args~=arg;
 	}
@@ -6668,19 +6542,15 @@ Expression erpJoinPoint(Expression s,Expression[] rest,ERPVar[] vars,out Express
 		foreach(v;vars) if(v.renamed&&v.name in used&&v.name !in opened) captured.insert(v.name);
 		if(captured.length) rest=withoutForgets(rest,captured,true);
 	}
-	auto kname=new Identifier(freshName());
-	kname.loc=s.loc;
-	auto body_=new CompoundExp(definitions~rest);
-	body_.loc=rest[0].loc;
+	auto kname=mk!Identifier(s.loc,freshName());
+	auto body_=mk!CompoundExp(rest[0].loc,definitions~rest);
 	auto fd=new FunctionDef(kname,params,true,null,body_);
 	fd.annotation=pure_;
 	fd.inferAnnotation=true;
 	fd.loc=s.loc;
 	fd.attributes[Id.s!"silq-join"]=LiteralExp.makeString("join");
-	auto call=new CallExp(kname.copy(),new TupleExp(args),false,false);
-	call.loc=s.loc;
-	auto ret=new ReturnExp(call);
-	ret.loc=s.loc;
+	auto call=mk!CallExp(s.loc,kname.copy(),new TupleExp(args),false,false);
+	auto ret=mk!ReturnExp(s.loc,call);
 	tail=[ret];
 	return fd;
 }

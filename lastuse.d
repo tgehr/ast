@@ -30,8 +30,7 @@ Identifier addForget(Expression e,Declaration decl,Scope sc){
 				tpl.constLookup=false;
 				tpl.type=unit;
 				tpl.setSemCompleted();
-				auto fe=new ForgetExp(tpl,null);
-				fe.loc=e.loc;
+				auto fe=mk!ForgetExp(e.loc,tpl,null);
 				fe.constLookup=true;
 				fe.type=unit;
 				fe.setSemCompleted();
@@ -42,8 +41,7 @@ Identifier addForget(Expression e,Declaration decl,Scope sc){
 		assert(ce.s.length==2);
 		auto fe=cast(ForgetExp)ce.s[1];
 		assert(fe&&!fe.val);
-		auto id=new Identifier(decl.getId);
-		id.loc=e.loc;
+		auto id=mk!Identifier(e.loc,decl.getId);
 		id.scope_=sc;
 		id.meaning=decl;
 		id.byRef=true;
@@ -843,8 +841,7 @@ final class LastUse{
 				while(last&&last.forwardTo) last=last.forwardTo;
 				auto at=last?cancelUse(last):null;
 				if(!at) at=dup.use;
-				auto cause=new Identifier((afterMerge.lostVar?afterMerge.lostVar:decl).getId);
-				cause.loc=(cast(BlockScope)nsc).conditional.loc;
+				auto cause=mk!Identifier((cast(BlockScope)nsc).conditional.loc,(afterMerge.lostVar?afterMerge.lostVar:decl).getId);
 				import ast.semantic_:undefinedIdentifierError;
 				lu.use.setSemForceError();
 				lu.decl.setSemForceError();
@@ -2216,8 +2213,7 @@ struct LastUses{
 			import ast.type:unit;
 			import ast.semantic_:freshName;
 			auto name=new Identifier(freshName());
-			auto var=new VarDecl(name);
-			var.loc=parent.loc;
+			auto var=mk!VarDecl(parent.loc,name);
 			var.scope_=use.scope_;
 			var.vtype=parent.type;
 			finish(var);
@@ -2232,16 +2228,14 @@ struct LastUses{
 				finish(id);
 				return id;
 			}
-			auto def=new DefineExp(makeId,parent);
-			def.loc=parent.loc;
+			auto def=mk!DefineExp(parent.loc,makeId,parent);
 			def.type=unit;
 			finish(def);
 			auto s=new CompoundExp([def]);
 			s.loc=def.loc;
 			s.type=unit;
 			finish(s);
-			auto le=new LetExp(s,makeId);
-			le.loc=parent.loc;
+			auto le=mk!LetExp(parent.loc,s,makeId);
 			le.type=parent.type;
 			le.constLookup=parent.constLookup; // (it takes the place of `parent`, which can be a `const` result, see below)
 			finish(le);

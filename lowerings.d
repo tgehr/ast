@@ -13,8 +13,7 @@ Identifier getOperatorSymbol(string name,Location loc,Scope isc){
 	import ast.modules: getOperatorScope;
 	auto sc=getOperatorScope(isc.handler, loc, name);
 	if(!sc) return null;
-	auto res=new Identifier(name);
-	res.loc=loc;
+	auto res=mk!Identifier(loc,name);
 	res.scope_=isc;
 	res.meaning=sc.lookup(res,false,false,Lookup.constant,null);
 	if(!res.meaning){
@@ -170,23 +169,19 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 			return makeConst(true);
 		}else if(cast(LeExp)original){
 			if(!b0||!b1) return makeConst(true);
-			auto r=new LtExp(b0.copy(cargs),b1.copy(cargs));
-			r.loc=loc;
+			auto r=mk!LtExp(loc,b0.copy(cargs),b1.copy(cargs));
 			return r;
 		}else if(cast(LtExp)original){
 			if(!b0||!b1) return makeConst(false);
-			auto r=new LtExp(b0.copy(cargs),b1.copy(cargs));
-			r.loc=loc;
+			auto r=mk!LtExp(loc,b0.copy(cargs),b1.copy(cargs));
 			return r;
 		}else if(cast(GeExp)original){
 			if(!b0||!b1) return makeConst(true);
-			auto r=new GtExp(b0.copy(cargs),b1.copy(cargs));
-			r.loc=loc;
+			auto r=mk!GtExp(loc,b0.copy(cargs),b1.copy(cargs));
 			return r;
 		}else if(cast(GtExp)original){
 			if(!b0||!b1) return makeConst(false);
-			auto r=new GtExp(b0.copy(cargs),b1.copy(cargs));
-			r.loc=loc;
+			auto r=mk!GtExp(loc,b0.copy(cargs),b1.copy(cargs));
 			return r;
 		}else assert(0);
 	}
@@ -221,17 +216,14 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 	import util: MapX;
 	MapX!(Declaration,Id) outerNames;
 	if(closed) foreach(decl;mentioned){
-		auto pname=new Identifier(freshName());
-		pname.loc=loc;
+		auto pname=mk!Identifier(loc,freshName());
 		auto ptype=typeForDecl(decl).copy(cargs);
 		ptype.loc=loc;
-		auto p=new Parameter(true,pname,ptype);
-		p.loc=loc;
+		auto p=mk!Parameter(loc,true,pname,ptype);
 		outerParams~=p;
 		outerNames[decl]=pname.id;
 		auto version_=capturedVersion(decl);
-		auto a=new Identifier(version_.getId);
-		a.loc=loc;
+		auto a=mk!Identifier(loc,version_.getId);
 		a.meaning=version_;
 		outerArgs~=a;
 	}
@@ -242,8 +234,7 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 			auto id=cast(Identifier)e;
 			if(!id||!id.meaning) return null;
 			if(id.meaning in outerNames){
-				auto r=new Identifier(outerNames[id.meaning]);
-				r.loc=id.loc;
+				auto r=mk!Identifier(id.loc,outerNames[id.meaning]);
 				return r;
 			}
 			return null;
@@ -251,12 +242,10 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		return unfolded.copy(pcargs);
 	}
 	Parameter makeParam(Expression arg,Expression unfolded){
-		auto name=new Identifier(freshName());
-		name.loc=arg.loc;
+		auto name=mk!Identifier(arg.loc,freshName());
 		auto dtype=paramType(arg.type,unfolded);
 		dtype.loc=arg.loc;
-		auto r=new Parameter(true,name,dtype);
-		r.loc=arg.loc;
+		auto r=mk!Parameter(arg.loc,true,name,dtype);
 		return r;
 	}
 	auto params=[makeParam(e0,ty0),makeParam(e1,ty1)];
@@ -271,25 +260,21 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		return r;
 	}
 	Identifier fresh(Expression type=null){
-		auto r=new Identifier(freshName());
-		r.loc=loc;
+		auto r=mk!Identifier(loc,freshName());
 		r.type=type;
 		return r;
 	}
 	CompoundExp compound(Expression[] s){
-		auto r=new CompoundExp(s);
-		r.loc=loc;
+		auto r=mk!CompoundExp(loc,s);
 		return r;
 	}
 	void ifThen(ref Expression[] s,Expression cond,Expression[] then){
 		cond.loc=loc;
-		auto r=new IteExp(cond,compound(then),null);
-		r.loc=loc;
+		auto r=mk!IteExp(loc,cond,compound(then),null);
 		s~=r;
 	}
 	void ret(ref Expression[] s,Expression e){
-		auto r=new ReturnExp(e);
-		r.loc=loc;
+		auto r=mk!ReturnExp(loc,e);
 		s~=r;
 	}
 	Expression pair(Expression a,Expression b){
@@ -298,20 +283,16 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		return r;
 	}
 	Expression differ(Expression a,Expression b){
-		auto r=new NeqExp(a.copy(cargs),b.copy(cargs));
-		r.loc=loc;
+		auto r=mk!NeqExp(loc,a.copy(cargs),b.copy(cargs));
 		return r;
 	}
 	Expression length(Expression p){
-		auto lenName=new Identifier(Id.s!"length");
-		lenName.loc=loc;
-		auto r=new FieldExp(p.copy(cargs),lenName);
-		r.loc=loc;
+		auto lenName=mk!Identifier(loc,Id.s!"length");
+		auto r=mk!FieldExp(loc,p.copy(cargs),lenName);
 		return r;
 	}
 	static Expression makeIndex(Expression p,Expression t,Expression i){
-		auto r=new IndexExp(p,i);
-		r.loc=p.loc;
+		auto r=mk!IndexExp(p.loc,p,i);
 		r.type=indexType(t,i);
 		assert(!!r.type,text(p," ",t," ",i," ",r," ",r.type));
 		return r;
@@ -426,13 +407,11 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		if(!cnt.var||!cnt.live) return lit(cnt.offset);
 		auto v=cnt.var.copy(cargs);
 		if(!cnt.offset) return v;
-		auto r=new AddExp(v,lit(cnt.offset));
-		r.loc=loc;
+		auto r=mk!AddExp(loc,v,lit(cnt.offset));
 		return r;
 	}
 	void add(ref Expression[] s,Identifier var,Expression n){
-		auto r=new AddAssignExp(var.copy(cargs),n);
-		r.loc=loc;
+		auto r=mk!AddAssignExp(loc,var.copy(cargs),n);
 		s~=r;
 	}
 	void flush(ref Expression[] s,ref Count cnt){
@@ -492,8 +471,7 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 					}
 					len=len0;
 				}else if(sh.kind==Shape.Kind.loop){
-					auto cond=new LeExp(len0.copy(cargs),len1.copy(cargs));
-					cond.loc=loc;
+					auto cond=mk!LeExp(loc,len0.copy(cargs),len1.copy(cargs));
 					auto minExp=new IteExp(cond,compound([len0.copy(cargs)]),compound([len1.copy(cargs)]));
 					minExp.loc=loc;
 					len=minExp;
@@ -534,8 +512,7 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 					auto i=fresh(ℤt(true));
 					Expression index(){ auto r=new Identifier(i.id); r.loc=loc; r.type=ℤt(true); return r; }
 					auto forBdy=compound(element(index(),index()));
-					auto for_=new ForExp(i,null,ForAggregate(ForRange(false,lit(0),null,true,len)),forBdy);
-					for_.loc=loc;
+					auto for_=mk!ForExp(loc,i,null,ForAggregate(ForRange(false,lit(0),null,true,len)),forBdy);
 					s~=for_;
 				}else if(visit){
 					foreach(i;0..(sh.tt0?sh.tt0:sh.tt1).length){
@@ -568,8 +545,7 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 			Count r;
 			if(!dyn) return r;
 			r.var=fresh();
-			auto def=new DefineExp(r.var.copy(cargs),lit(0));
-			def.loc=loc;
+			auto def=mk!DefineExp(loc,r.var.copy(cargs),lit(0));
 			s~=def;
 			return r;
 		}
@@ -577,8 +553,7 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		Expression[] cargs_;
 		foreach(i,p;params){
 			auto pname=fresh();
-			auto cp=new Parameter(true,pname,p.dtype.copy(cargs));
-			cp.loc=p.loc;
+			auto cp=mk!Parameter(p.loc,true,pname,p.dtype.copy(cargs));
 			cparams~=cp;
 			auto a=pname.copy(cargs);
 			a.type=i?e1.type:e0.type;
@@ -590,47 +565,36 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		auto cfd=new FunctionDef(null,cparams,true,tupleTy([ℕt(true),Bool(true)]),compound(cbody));
 		cfd.annotation=Annotation.qfree;
 		cfd.loc=loc;
-		auto first=new LambdaExp(cfd);
-		first.loc=loc;
-		auto call=new CallExp(first,pair(p0.copy(cargs),p1.copy(cargs)),false,false);
-		call.loc=loc;
+		auto first=mk!LambdaExp(loc,cfd);
+		auto call=mk!CallExp(loc,first,pair(p0.copy(cargs),p1.copy(cargs)),false,false);
 		bound=fresh();
 		bool stop=false;
 		unguarded=leadingQuantum(p0.type,p1.type,stop);
 		auto result=fresh();
-		auto def=new DefineExp(pair(bound.copy(cargs),result.copy(cargs)),call);
-		def.loc=loc;
+		auto def=mk!DefineExp(loc,pair(bound.copy(cargs),result.copy(cargs)),call);
 		body_~=def;
 		auto c2=counter(body_);
 		walk(body_,p0,p1,Pass.quantum,c2);
 		ret(body_,result.copy(cargs));
 	}
-	auto fbdy=new CompoundExp(body_);
-	fbdy.loc=loc;
+	auto fbdy=mk!CompoundExp(loc,body_);
 	Expression rret=original.type&&isNumericTy(original.type)==NumericType.Bool?Bool(original.type.isClassical()):null; // (avoids analyzing the function again for the types of its `return`s)
 	auto fd=new FunctionDef(null,params,true,rret,fbdy);
 	fd.annotation=Annotation.qfree;
 	fd.loc=loc;
 	if(closed){
-		auto inner=new LambdaExp(fd);
-		inner.loc=loc;
-		auto oret=new ReturnExp(inner);
-		oret.loc=loc;
+		auto inner=mk!LambdaExp(loc,fd);
+		auto oret=mk!ReturnExp(loc,inner);
 		auto obdy=new CompoundExp([cast(Expression)oret]);
 		obdy.loc=loc;
 		auto outer=new FunctionDef(null,outerParams,true,null,obdy);
 		outer.annotation=Annotation.qfree;
 		outer.loc=loc;
-		auto olambda=new LambdaExp(outer);
-		olambda.loc=loc;
-		auto oarg=new TupleExp(outerArgs);
-		oarg.loc=loc;
-		auto oce=new CallExp(olambda,oarg,false,false);
-		oce.loc=loc;
-		auto arg=new TupleExp(args);
-		arg.loc=loc;
-		auto ce=new CallExp(oce,arg,false,false);
-		ce.loc=loc;
+		auto olambda=mk!LambdaExp(loc,outer);
+		auto oarg=mk!TupleExp(loc,outerArgs);
+		auto oce=mk!CallExp(loc,olambda,oarg,false,false);
+		auto arg=mk!TupleExp(loc,args);
+		auto ce=mk!CallExp(loc,oce,arg,false,false);
 		return comparisonCallSemantic(ce,context);
 	}
 	void visId(Identifier id){
@@ -655,12 +619,9 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		foreach(capture;inserted)
 			capture.scope_.consume(capture,null);
 	auto ofd=fd.copy(cargs); // TODO: this is a hack
-	auto lambda=new LambdaExp(ofd,fd);
-	lambda.loc=loc;
-	auto arg=new TupleExp(args);
-	arg.loc=loc;
-	auto ce=new CallExp(lambda,arg,false,false);
-	ce.loc=loc;
+	auto lambda=mk!LambdaExp(loc,ofd,fd);
+	auto arg=mk!TupleExp(loc,args);
+	auto ce=mk!CallExp(loc,lambda,arg,false,false);
 	return comparisonCallSemantic(ce,context);
 }
 private Expression comparisonCallSemantic(CallExp ce,ExpSemContext context){
@@ -677,8 +638,7 @@ Expression[] annotateEmpty(Expression[] args,Expression type,ExpSemContext conte
 	auto r=args.dup;
 	foreach(ref arg;r){
 		if(!isEmpty(arg.type)) continue;
-		auto tae=new TypeAnnotationExp(arg,type,isSubtype(arg.type,type)?TypeAnnotationType.annotation:TypeAnnotationType.coercion); // (an empty tuple has no value either, e.g., of type `⊥ × !ℕ` for `(!𝔹^2) × !𝔹`)
-		tae.loc=arg.loc;
+		auto tae=mk!TypeAnnotationExp(arg.loc,arg,type,isSubtype(arg.type,type)?TypeAnnotationType.annotation:TypeAnnotationType.coercion); // (an empty tuple has no value either, e.g., of type `⊥ × !ℕ` for `(!𝔹^2) × !𝔹`)
 		arg=expressionSemantic(tae,context.nestConst);
 	}
 	return r;
@@ -741,12 +701,10 @@ Expression makeFunctionCall(OperatorBehavior behavior,string name,Expression ori
 		if(args[0].constLookup) args[0]=dupExp(args[0],args[0].loc,context);
 		if(args[1].constLookup) args[1]=dupExp(args[1],args[1].loc,context);
 	}
-	auto ce=new CallExp(fun,arg,isSquare,isClassical);
-	ce.loc=loc;
+	auto ce=mk!CallExp(loc,fun,arg,isSquare,isClassical);
 	auto r=expressionSemantic(ce,context);
 	if(coerceResult&&r.type&&!isEmpty(r.type)){ // (it aborts at the operand of type `⊥`)
-		auto tae=new TypeAnnotationExp(r,original.type,TypeAnnotationType.coercion);
-		tae.loc=loc;
+		auto tae=mk!TypeAnnotationExp(loc,r,original.type,TypeAnnotationType.coercion);
 		r=expressionSemantic(tae,context);
 	}
 	return r;
@@ -797,18 +755,14 @@ Expression getLowering(VectorForExp vfe,ExpSemContext context){
 	Parameter[] params;
 	Expression[] args;
 	Identifier addParam(bool isConst,Expression type,Expression arg,Location ploc){
-		auto id=new Identifier(freshName());
-		id.loc=ploc;
-		auto p=new Parameter(isConst,id,type);
-		p.loc=ploc;
+		auto id=mk!Identifier(ploc,freshName());
+		auto p=mk!Parameter(ploc,isConst,id,type);
 		params~=p;
 		args~=arg;
-		auto use=new Identifier(id.name);
-		use.loc=ploc;
+		auto use=mk!Identifier(ploc,id.name);
 		return use;
 	}
-	auto fle=new LambdaExp(vfe.fd,vfe.fd);
-	fle.loc=loc;
+	auto fle=mk!LambdaExp(loc,vfe.fd,vfe.fd);
 	fle.type=ft;
 	fle.setSemCompleted();
 	auto fid=addParam(true,ft,fle,loc);
@@ -826,40 +780,29 @@ Expression getLowering(VectorForExp vfe,ExpSemContext context){
 		assert(!!ety);
 		naggr=ForAggregate(ForContainer(addParam(false,arrayTy(ety),cnt.e,cnt.e.loc))); // (the loop checks at run time that no elements remain, e.g., if its body diverges for elements of an empty type)
 	}
-	auto rname=new Identifier(freshName());
-	rname.loc=loc;
+	auto rname=mk!Identifier(loc,freshName());
 	auto empty=new VectorExp([]);
 	empty.loc=loc;
-	auto rde=new DefineExp(rname,empty);
-	rde.loc=loc;
-	auto xid=new Identifier(freshName());
-	xid.loc=loc;
-	auto fcall=new CallExp(fid.copy(),xid.copy(),false,false);
-	fcall.loc=loc;
+	auto rde=mk!DefineExp(loc,rname,empty);
+	auto xid=mk!Identifier(loc,freshName());
+	auto fcall=mk!CallExp(loc,fid.copy(),xid.copy(),false,false);
 	auto vce=new VectorExp([cast(Expression)fcall]);
 	vce.loc=loc;
-	auto cae=new CatAssignExp(rname.copy(),vce);
-	cae.loc=loc;
+	auto cae=mk!CatAssignExp(loc,rname.copy(),vce);
 	auto lbdy=new CompoundExp([cast(Expression)cae]);
 	lbdy.loc=loc;
-	auto nfe=new ForExp(xid,null,naggr,lbdy);
-	nfe.loc=loc;
-	auto re=new ReturnExp(rname.copy());
-	re.loc=loc;
+	auto nfe=mk!ForExp(loc,xid,null,naggr,lbdy);
+	auto re=mk!ReturnExp(loc,rname.copy());
 	auto fbdy=new CompoundExp([rde,nfe,re]);
 	fbdy.loc=loc;
 	auto fd=new FunctionDef(null,params,true,null,fbdy);
 	fd.annotation=pure_;
 	fd.inferAnnotation=true;
 	fd.loc=loc;
-	auto le=new LambdaExp(fd);
-	le.loc=loc;
-	auto atpl=new TupleExp(args);
-	atpl.loc=loc;
-	auto lce=new CallExp(le,atpl,false,false);
-	lce.loc=loc;
-	auto tae=new TypeAnnotationExp(lce,vfe.type,TypeAnnotationType.coercion);
-	tae.loc=loc;
+	auto le=mk!LambdaExp(loc,fd);
+	auto atpl=mk!TupleExp(loc,args);
+	auto lce=mk!CallExp(loc,le,atpl,false,false);
+	auto tae=mk!TypeAnnotationExp(loc,lce,vfe.type,TypeAnnotationType.coercion);
 	auto r=expressionSemantic(tae,context);
 	return r;
 }

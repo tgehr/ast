@@ -235,8 +235,7 @@ Expression defineUndefinedAssignment(AssignExp ae,Scope sc,ref StmFlags flags,Un
 		if(nsc.getSiblingScopes().length>1) return null;
 	}
 	foreach(id;undefinedAssignees(ae.e1,sc)) sc.error(format("undefined identifier `%s`",id.name),id.loc);
-	auto de=new DefineExp(ae.e1,ae.e2);
-	de.loc=ae.loc;
+	auto de=mk!DefineExp(ae.loc,ae.e1,ae.e2);
 	auto r=statementSemantic(de,sc,flags);
 	note.explain(de.e2.type,sc);
 	r.setSemForceError();
@@ -884,8 +883,7 @@ bool literalAnnotatable(Expression e,Expression type){
 /// whether `a` and `b` are known to be equal (`1`), known to differ (`0`), or neither (`-1`)
 int compareValues(Expression a,Expression b){
 	if(a==b) return 1;
-	auto eq=new EqExp(a,b);
-	eq.loc=a.loc;
+	auto eq=mk!EqExp(a.loc,a,b);
 	eq.type=Bool(true);
 	eq.setSemCompleted();
 	auto r=eq.eval();

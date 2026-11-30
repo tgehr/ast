@@ -240,16 +240,13 @@ static if(language==silq):
 		if(constTuple){
 			constArgs=makeIndexLookups(names[0],iota(constIndices.walkLength),loc);
 		}else{
-			auto id=new Identifier(names[0]);
-			id.loc=loc;
+			auto id=mk!Identifier(loc,names[0]);
 			constArgs=[id];
 		}
 		if(movedTuple){
 			auto unpackNames=movedIndices.map!((i)=>Id.intern("`arg_"~(ft.names[i]?ft.names[i].str:text(i))));
-			auto unpackLhs=new TupleExp(makeIdentifiers(unpackNames,loc));
-			unpackLhs.loc=loc;
-			auto unpackRhs=new Identifier(names[1]);
-			unpackRhs.loc=loc;
+			auto unpackLhs=mk!TupleExp(loc,makeIdentifiers(unpackNames,loc));
+			auto unpackRhs=mk!Identifier(loc,names[1]);
 			if(!movedIndices.empty){ // TODO: get rid of this branch
 				unpackExp=new BinaryExp!(Tok!":=")(unpackLhs,unpackRhs);
 				unpackExp.loc=loc;
@@ -280,12 +277,9 @@ static if(language==silq):
 			assert(nargs.length==1);
 			narg=nargs[0];
 		}
-		auto ce1=new CallExp(f.copy,narg,ft.isSquare,false);
-		ce1.loc=loc;
-		Expression ret=new ReturnExp(ce1);
-		ret.loc=loc;
-		auto body_=new CompoundExp((unpackExp?[unpackExp]:[])~[ret]);
-		body_.loc=loc;
+		auto ce1=mk!CallExp(loc,f.copy,narg,ft.isSquare,false);
+		Expression ret=mk!ReturnExp(loc,ce1);
+		auto body_=mk!CompoundExp(loc,(unpackExp?[unpackExp]:[])~[ret]);
 		auto le=makeLambda(params,true,false,ft.annotation,body_,loc);
 		return le;
 	}
@@ -348,8 +342,7 @@ static if(language==silq):
 			auto movedArg=returnTuple?new TupleExp(movedArgs):movedArgs.front;
 			auto nnarg=new TupleExp([constArg,movedArg]);
 			nnarg.loc=loc;
-			auto ce2=new CallExp(rev,nnarg,false,false);
-			ce2.loc=loc;
+			auto ce2=mk!CallExp(loc,rev,nnarg,false,false);
 			auto body2=makeLambdaBody(ce2,loc);
 			bool isTuple=(constArgs.length!=0||returnTuple)&&(movedArgs.length!=0||constTuple);
 			auto le2=makeLambda(nparams,isTuple,ft.isSquare,ft.annotation,body2,loc);
@@ -359,10 +352,8 @@ static if(language==silq):
 			auto nparams=constLast ? makeParams(only(true,false).retro,names.retro,only(constType,returnType).retro,loc)
 				: makeParams(only(true,false),names,only(constType,returnType),loc);
 			auto nnargs=makeIdentifiers(names,loc);
-			auto nnarg=new TupleExp(nnargs);
-			nnarg.loc=loc;
-			auto ce2=new CallExp(rev,nnarg,false,false);
-			ce2.loc=loc;
+			auto nnarg=mk!TupleExp(loc,nnargs);
+			auto ce2=mk!CallExp(loc,rev,nnarg,false,false);
 			auto body2=makeLambdaBody(ce2,loc);
 			auto le2=makeLambda(nparams,true,ft.isSquare,ft.annotation,body2,loc);
 			return le2;
@@ -383,8 +374,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			tpl.loc=loc;
 			foreach_reverse(t;le.s.s[1..$]) foreach_reverse(u;uncomputed(t)) r~=lowerDefine!flags(u,tpl,loc,sc,unchecked,noImplicitDup,defer);
 			r~=lowerDefine!flags(fwd,orhs,loc,sc,unchecked,noImplicitDup,defer,old,needOld);
-			auto res=new CompoundExp(r);
-			res.loc=loc;
+			auto res=mk!CompoundExp(loc,r);
 			return res;
 		}
 	}
@@ -486,8 +476,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		return lowerDefine!flags(newLhs,newRhs,loc,sc,unchecked,noImplicitDup);
 	}
 	if(auto tpll=cast(TupleExp)olhs){
-		auto tplr=new TupleExp(iota(tpll.e.length).map!(delegate Expression(i)=>temporaryIdentifier(orhs.loc)).array);
-		tplr.loc=orhs.loc;
+		auto tplr=mk!TupleExp(orhs.loc,iota(tpll.e.length).map!(delegate Expression(i)=>temporaryIdentifier(orhs.loc)).array);
 		auto d1=lowerDefine!(flags&~LowerDefineFlags.createFresh)(tplr,rhs,loc,sc,unchecked,noImplicitDup);
 		enforce(tpll.e.length==tplr.e.length);
 		Expression[] es;
@@ -495,8 +484,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			es~=lowerDefine!flags(tpll.e[i],moveExp(tplr.e[i]),loc,sc,unchecked,noImplicitDup); // TODO: evaluation order of rhs okay?
 		}
 		if(es.any!(x=>!x)) return null;
-		auto d2=new CompoundExp(es);
-		d2.loc=loc;
+		auto d2=mk!CompoundExp(loc,es);
 		return res=new CompoundExp([d1,d2]);
 	}
 	if(cast(Identifier)olhs?isLiftedBuiltIn(olhs):isLiftedBuiltIn(lhs)){
@@ -520,8 +508,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			Expression[] unpacks;
 			Expression entry(Expression arg){
 				if(cast(Identifier)arg||cast(IndexExp)arg||cast(SliceExp)arg) return arg;
-				auto tmp=new Identifier(freshName);
-				tmp.loc=arg.loc;
+				auto tmp=mk!Identifier(arg.loc,freshName);
 				auto use=tmp.copy();
 				use.moved=true;
 				unpacks~=lowerDefine!flags(arg,use,loc,sc,unchecked,noImplicitDup);
@@ -548,8 +535,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		static if(reverseMode){
 			if(olhs.type){
 				if(!orhs.type||orhs.type!=tae.e.type){
-					auto newRhs=new TypeAnnotationExp(rhs,tae.e.type,TypeAnnotationType.coercion);
-					newRhs.loc=orhs.loc;
+					auto newRhs=mk!TypeAnnotationExp(orhs.loc,rhs,tae.e.type,TypeAnnotationType.coercion);
 					return lowerDefine!flags(tae.e,newRhs,loc,sc,unchecked,noImplicitDup,defer,old,needOld);
 				}else return lowerDefine!flags(tae.e,orhs,loc,sc,unchecked,noImplicitDup,defer,old,needOld);
 			}
@@ -579,8 +565,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		auto ue1=unwrap(ne1),ue2=unwrap(ne2);
 		auto valid1=cast(Identifier)ue1&&(noImplicitDup||!ue1.implicitDup),valid2=cast(Identifier)ue2&&(noImplicitDup||!ue2.implicitDup); // (consistent with `validDefLhs`)
 		if(!valid1){
-			auto tmpe1=new Identifier(freshName);
-			tmpe1.loc=ce.e1.loc;
+			auto tmpe1=mk!Identifier(ce.e1.loc,freshName);
 			auto use1=tmpe1.copy();
 			use1.moved=true;
 			stmts~=lowerDefine!flags(ne1,use1,loc,sc,unchecked,noImplicitDup);
@@ -588,8 +573,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			ne1.loc=ce.e1.loc;
 		}
 		if(!valid2){
-			auto tmpe2=new Identifier(freshName);
-			tmpe2.loc=ce.e2.loc;
+			auto tmpe2=mk!Identifier(ce.e2.loc,freshName);
 			auto use2=tmpe2.copy();
 			use2.moved=true;
 			stmts~=lowerDefine!flags(ne2,use2,loc,sc,unchecked,noImplicitDup);
@@ -599,10 +583,8 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		assert(l1||l2);
 		if(!(known1&&valid1)&&l1){
 			static if(reverseMode) ne1=unwrap(ne1); // TODO: ok?
-			auto w1=new WildcardExp();
-			w1.loc=ce.e1.loc;
-			auto ty1=new PowExp(w1,l1);
-			ty1.loc=ce.e1.loc;
+			auto w1=mk!WildcardExp(ce.e1.loc);
+			auto ty1=mk!PowExp(ce.e1.loc,w1,l1);
 			auto tae1=new TypeAnnotationExp(ne1,ty1,TypeAnnotationType.coercion);
 			tae1.fromElaboration=true;
 			ne1=tae1;
@@ -610,17 +592,14 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		}
 		if(!(known2&&valid2)&&l2){
 			static if(reverseMode) ne2=unwrap(ne2); // TODO: ok?
-			auto w2=new WildcardExp();
-			w2.loc=ce.e2.loc;
-			auto ty2=new PowExp(w2,l2);
-			ty2.loc=ce.e2.loc;
+			auto w2=mk!WildcardExp(ce.e2.loc);
+			auto ty2=mk!PowExp(ce.e2.loc,w2,l2);
 			auto tae2=new TypeAnnotationExp(ne2,ty2,TypeAnnotationType.coercion);
 			tae2.fromElaboration=true;
 			ne2=tae2;
 			ne2.loc=ce.e2.loc;
 		}
-		auto nce=new CatExp(ne1,ne2);
-		nce.loc=ce.loc;
+		auto nce=mk!CatExp(ce.loc,ne1,ne2);
 		auto d=lowerDefine!flags(nce,orhs,loc,sc,unchecked,noImplicitDup);
 		return res=new CompoundExp([d]~stmts);
 	}
@@ -683,10 +662,8 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 				//orhs; P(-arg)
 				auto ce=cast(CallExp)lhs;
 				assert(!!ce);
-				auto negated=new UMinusExp(ce.arg);
-				negated.loc=olhs.loc;
-				auto reversed=new CallExp(ce.e, negated, false, false);
-				reversed.loc=olhs.loc;
+				auto negated=mk!UMinusExp(olhs.loc,ce.arg);
+				auto reversed=mk!CallExp(olhs.loc,ce.e, negated, false, false);
 				//return new CompoundExp([orhs, reversed]);
 				return reversed;
 			case "rZ":
@@ -702,8 +679,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 				}
 				auto args = argt.e;
 				assert(args.length==2);
-				auto negated=new UMinusExp(args[0]);
-				negated.loc=olhs.loc;
+				auto negated=mk!UMinusExp(olhs.loc,args[0]);
 				auto reversed=new CallExp(ce.e, new TupleExp([negated, args[1]]), false, false);
 				reversed.loc=olhs.loc;
 				//return new CompoundExp([orhs, reversed]);
@@ -720,8 +696,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 				auto args = argt.e;
 				assert(args.length==2);
 				newlhs=args[1];
-				auto negated=new UMinusExp(args[0]);
-				negated.loc=olhs.loc;
+				auto negated=mk!UMinusExp(olhs.loc,args[0]);
 				newrhs=new CallExp(oce.e, new TupleExp([negated, orhs]), false, false);
 				newrhs.loc=olhs.loc;
 				break; // DMD bug: does not detect if this is missing
@@ -823,21 +798,18 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		auto reversed=tryReverse(rev,ce.e,false,false,sc,checked,simplify);
 		if(ce.e.isSemError()) return error();
 		if(!reversed){
-			auto ce2=new CallExp(rev,ce.e,false,false);
-			ce2.loc=ce.e.loc;
+			auto ce2=mk!CallExp(ce.e.loc,rev,ce.e,false,false);
 			ce2.checkReverse=checked;
 			reversed=ce2;
 		}
-		auto newrhs=new CallExp(reversed,newarg,ce.isSquare,ce.isClassical_);
-		newrhs.loc=newarg.loc;
+		auto newrhs=mk!CallExp(newarg.loc,reversed,newarg,ce.isSquare,ce.isClassical_);
 		return lowerDefine!flags(newlhs,newrhs,loc,sc,unchecked,noImplicitDup);
 	}
 	static if(language==silq)
 	if(auto vfe=cast(VectorForExp)olhs){
 		static Expression dupVariableUses(Expression e,SetX!Id names,Scope sc){ // TODO: this is a hack
 			Expression dupWrap(Expression e){
-				auto ce=new CallExp(getDup(e.loc,sc),e,false,false);
-				ce.loc=e.loc;
+				auto ce=mk!CallExp(e.loc,getDup(e.loc,sc),e,false,false);
 				return ce;
 			}
 			Expression rec(Expression e,out bool known){
@@ -934,20 +906,15 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			return k?dupWrap(r):r;
 		}
 		if(auto range=vfe.fe.aggr.isRange){
-			auto restId=new Identifier(freshName());
-			restId.loc=orhs.loc;
-			auto restDef=new DefineExp(restId,rhs);
-			restDef.loc=loc;
-			auto xId=new Identifier(freshName());
-			xId.loc=vfe.fe.bdy.s[0].loc;
+			auto restId=mk!Identifier(orhs.loc,freshName());
+			auto restDef=mk!DefineExp(loc,restId,rhs);
+			auto xId=mk!Identifier(vfe.fe.bdy.s[0].loc,freshName());
 			auto xTpl=new TupleExp([cast(Expression)xId]);
 			xTpl.loc=xId.loc;
-			auto peelLhs=new CatExp(xTpl,restId.copy());
-			peelLhs.loc=xId.loc;
+			auto peelLhs=mk!CatExp(xId.loc,xTpl,restId.copy());
 			auto restUse=restId.copy();
 			restUse.moved=true;
-			auto peel=new DefineExp(peelLhs,restUse);
-			peel.loc=xId.loc;
+			auto peel=mk!DefineExp(xId.loc,peelLhs,restUse);
 			auto bodyLhs=vfe.fe.bdy.s[0].copy();
 			SetX!Id loopVarNames;
 			if(vfe.fe.var) loopVarNames[vfe.fe.var.id]=[];
@@ -955,31 +922,26 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			bodyLhs=dupVariableUses(bodyLhs,loopVarNames,sc);
 			auto xUse=xId.copy();
 			xUse.moved=true;
-			auto bodyDef=new DefineExp(bodyLhs,xUse);
-			bodyDef.loc=bodyLhs.loc;
+			auto bodyDef=mk!DefineExp(bodyLhs.loc,bodyLhs,xUse);
 			auto lbdy=new CompoundExp([cast(Expression)peel,bodyDef]);
 			lbdy.loc=vfe.fe.bdy.loc;
 			auto nrange=ForRange(range.leftExclusive,range.left.copy(),range.step?range.step.copy():null,range.rightExclusive,range.right.copy());
 			auto nvar=vfe.fe.var?vfe.fe.var.copy():null;
 			auto npat=vfe.fe.pattern?vfe.fe.pattern.copy():null;
-			auto nfe=new ForExp(nvar,npat,ForAggregate(nrange),lbdy);
-			nfe.loc=vfe.fe.loc;
+			auto nfe=mk!ForExp(vfe.fe.loc,nvar,npat,ForAggregate(nrange),lbdy);
 			auto unit=new TupleExp([]);
 			unit.loc=loc;
 			auto restFin=restId.copy();
 			restFin.moved=true;
-			auto fin=new DefineExp(unit,restFin);
-			fin.loc=loc;
+			auto fin=mk!DefineExp(loc,unit,restFin);
 			return res=new CompoundExp([restDef,cast(Expression)nfe,fin]);
 		}else if(auto cnt=vfe.fe.aggr.isContainer()){
-			auto yid=new Identifier(freshName());
-			yid.loc=orhs.loc;
+			auto yid=mk!Identifier(orhs.loc,freshName());
 			auto bodyLhs=vfe.fe.bdy.s[0].copy();
 			auto yuse=yid.copy();
 			yuse.loc=orhs.loc;
 			yuse.moved=true;
-			auto inner=new DefineExp(bodyLhs,yuse);
-			inner.loc=vfe.fe.bdy.s[0].loc;
+			auto inner=mk!DefineExp(vfe.fe.bdy.s[0].loc,bodyLhs,yuse);
 			Expression result;
 			if(vfe.fe.pattern) result=vfe.fe.pattern.copy();
 			else{
@@ -989,14 +951,11 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			result.loc=vfe.fe.pattern?vfe.fe.pattern.loc:vfe.fe.var.loc;
 			auto lstm=new CompoundExp([cast(Expression)inner]);
 			lstm.loc=inner.loc;
-			auto letExp=new LetExp(lstm,result);
-			letExp.loc=inner.loc;
+			auto letExp=mk!LetExp(inner.loc,lstm,result);
 			auto nbdy=new CompoundExp([cast(Expression)letExp]);
 			nbdy.loc=vfe.fe.bdy.loc;
-			auto nfe=new ForExp(yid,null,ForAggregate(ForContainer(rhs)),nbdy);
-			nfe.loc=vfe.fe.loc;
-			auto nvfe=new VectorForExp(nfe);
-			nvfe.loc=loc;
+			auto nfe=mk!ForExp(vfe.fe.loc,yid,null,ForAggregate(ForContainer(rhs)),nbdy);
+			auto nvfe=mk!VectorForExp(loc,nfe);
 			return lowerDefine!flags(cnt.e,nvfe,loc,sc,unchecked,noImplicitDup);
 		}else{
 			sc.error("aggregate not supported in vector comprehension on definition left-hand side",vfe.fe.aggr.loc);
@@ -1005,10 +964,8 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 	}
 	if(auto we=cast(WildcardExp)olhs){
 		auto tmp=temporaryIdentifier(orhs.loc);
-		auto de=new DefineExp(tmp,rhs);
-		de.loc=rhs.loc;
-		auto fe=new ForgetExp(tmp.copy(),null);
-		fe.loc=loc;
+		auto de=mk!DefineExp(rhs.loc,tmp,rhs);
+		auto fe=mk!ForgetExp(loc,tmp.copy(),null);
 		return res=new CompoundExp([de,fe]);
 	}
 	if(auto ite=cast(IteExp)olhs){
@@ -1026,8 +983,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 					r~=d;
 					foreach_reverse(u;uncomputationOf(b.entryUncomputation,b.blscope_.forgottenVarsOnEntry,b.loc)) r~=lowerDefine!flags(u,tpl,b.loc,sc,unchecked,noImplicitDup);
 					if(r.length>1){
-						auto res=new CompoundExp(mergeCompound(r));
-						res.loc=b.loc;
+						auto res=mk!CompoundExp(b.loc,mergeCompound(r));
 						return res;
 					}
 				}
@@ -1051,8 +1007,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			if(!blthen) blthen=new CompoundExp([dthen]);
 			auto blothw=cast(CompoundExp)dothw;
 			if(!blothw) blothw=new CompoundExp([dothw]);
-			auto nite=new IteExp(cond,blthen,blothw);
-			nite.loc=ite.loc;
+			auto nite=mk!IteExp(ite.loc,cond,blthen,blothw);
 			Expression[] hoisted;
 			static if(language==silq&&(flags&LowerDefineFlags.reverseMode)) foreach_reverse(u;ite.uncomputation) hoisted~=lowerDefine!flags(u,tpl,ite.loc,sc,unchecked,noImplicitDup); // (the variables that both branches forget, see `resolveForgets`)
 			return res=new CompoundExp([d1]~hoisted~[cast(Expression)nite]);
@@ -1114,8 +1069,7 @@ Expression lowerLetDefine(LetExp le,Expression orhs,Location loc,Scope sc,Id[2][
 		if(auto fle=continuedLet(le)){ // (`let{ … } in let{ x:=e; forget(…); } in x`, also with a type annotation, e.g., for the result `s⊕0:𝔹`: its statements continue with those of the inner `let`, see `resolveForgets`)
 			value=fle.e;
 			foreach_reverse(tae;annotations){
-				auto nv=new TypeAnnotationExp(value,tae.t.copy(),tae.annotationType);
-				nv.loc=tae.loc;
+				auto nv=mk!TypeAnnotationExp(tae.loc,value,tae.t.copy(),tae.annotationType);
 				value=nv;
 			}
 			tail=fle.s.s;
@@ -1135,8 +1089,7 @@ Expression lowerLetDefine(LetExp le,Expression orhs,Location loc,Scope sc,Id[2][
 		if(ls.length&&ls.length<lt.length){
 			Expression tuple(Expression[] es,Location l){
 				if(es.length==1) return es[0];
-				auto tpl=new TupleExp(es);
-				tpl.loc=l;
+				auto tpl=mk!TupleExp(l,es);
 				return tpl;
 			}
 			mlhs=tuple(ls,value.loc);
@@ -1149,8 +1102,7 @@ Expression lowerLetDefine(LetExp le,Expression orhs,Location loc,Scope sc,Id[2][
 		auto v=unwrap(value),nested=cast(LetExp)v;
 		if(v.isSemCompleted()&&(cast(IteExp)v||nested&&!nested.isForward(true))){ // (an analyzed conditional or `let` expression, whose blocks may forget variables that its reversal recomputes, see `lowerDefine`)
 			auto tmp=temporaryIdentifier(loc);
-			auto bind=new DefineExp(tmp,mrhs);
-			bind.loc=loc;
+			auto bind=mk!DefineExp(loc,tmp,mrhs);
 			pre=[bind];
 			def=lowerDefine!(LowerDefineFlags.createFresh|LowerDefineFlags.reverseMode)(value,tmp.copy(),loc,sc,unchecked,noImplicitDup,true);
 			received=null;
@@ -1183,8 +1135,7 @@ Expression lowerLetDefine(LetExp le,Expression orhs,Location loc,Scope sc,Id[2][
 			else middle=reverseStatement(u,sc,unchecked,noImplicitDup,false,true)~middle;
 		}
 	}else auto stmts=le.s.s;
-	auto r=new CompoundExp(reverseStatements(stmts,middle,sc,unchecked,noImplicitDup,hoist,true,hoist?middle.map!definedNames.joiner.array:null,null,copied,&excludedCopied,forgottenNames(le.s),needOld));
-	r.loc=loc;
+	auto r=mk!CompoundExp(loc,reverseStatements(stmts,middle,sc,unchecked,noImplicitDup,hoist,true,hoist?middle.map!definedNames.joiner.array:null,null,copied,&excludedCopied,forgottenNames(le.s),needOld));
 	static if(language==silq) if(hoist){
 		renameLocals(le,r,received);
 		if(copied.length){
@@ -1196,10 +1147,8 @@ Expression lowerLetDefine(LetExp le,Expression orhs,Location loc,Scope sc,Id[2][
 				auto src=old.find!(o=>o[0]==n);
 				auto lhs=new Identifier(renames[n]),var=new Identifier(src.empty?n:src.front[1]);
 				lhs.loc=var.loc=loc;
-				auto rhs=new CallExp(getDup(loc,sc),var,false,false);
-				rhs.loc=loc;
-				auto cpy=new DefineExp(lhs,rhs);
-				cpy.loc=loc;
+				auto rhs=mk!CallExp(loc,getDup(loc,sc),var,false,false);
+				auto cpy=mk!DefineExp(loc,lhs,rhs);
 				copies~=cpy;
 			}
 			walkIdentifiers(r,(Identifier id){ if(!id.meaning) if(auto p=renames.getPtr(id.id)) id.id=*p; },true,received);
@@ -1219,10 +1168,8 @@ Expression[] copiesOf(Expression r,Id[2][] old,Id[] excluded,Location loc,Scope 
 		if(excluded.canFind(o[0])) continue;
 		auto lhs=new Identifier(renames[o[0]]),var=new Identifier(o[1]);
 		lhs.loc=var.loc=loc;
-		auto rhs=new CallExp(getDup(loc,sc),var,false,false);
-		rhs.loc=loc;
-		auto cpy=new DefineExp(lhs,rhs);
-		cpy.loc=loc;
+		auto rhs=mk!CallExp(loc,getDup(loc,sc),var,false,false);
+		auto cpy=mk!DefineExp(loc,lhs,rhs);
 		copies~=cpy;
 	}
 	walkIdentifiers(r,(Identifier id){ if(!id.meaning) if(auto p=renames.getPtr(id.id)) id.id=*p; },true);
@@ -1318,8 +1265,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 	if(!fbody_){
 		if(isPrimitive(fd)){
 			if(fd.name){
-				auto id=new Identifier(fd.name.id);
-				id.loc=fd.loc;
+				auto id=mk!Identifier(fd.loc,fd.name.id);
 				id.meaning=fd;
 				id.type=fd.ftype;
 				id.sstate=SemState.completed;
@@ -1342,12 +1288,10 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 					assert(ids.length==1);
 					arg=ids[0];
 				}
-				auto ce=new CallExp(id,arg,fd.isSquare,false);
-				ce.loc=fd.loc;
+				auto ce=mk!CallExp(fd.loc,id,arg,fd.isSquare,false);
 				ce.type=fd.ftype.tryApply(arg,fd.isSquare);
 				ce.sstate=SemState.completed;
-				auto ret=new ReturnExp(ce);
-				ret.loc=fd.loc;
+				auto ret=mk!ReturnExp(fd.loc,ce);
 				ret.type=bottom;
 				ret.sstate=SemState.completed;
 				auto cmp=new CompoundExp([ret]);
@@ -1419,8 +1363,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 		isConst=r.constLast?[false,true]:[true,false];
 		auto cids=r.constIndices.map!((i){
 			auto name=fd.params[i].name.name;
-			Expression id=new Identifier(name);
-			id.loc=fd.params[i].loc;
+			Expression id=mk!Identifier(fd.params[i].loc,name);
 			return id;
 		}).array;
 		assert(r.constTuple||cids.length==1);
@@ -1429,8 +1372,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 			auto clhs=new TupleExp(cids);
 			auto cloc=cids.length?cids[0].loc.to(cids[$-1].loc):fd.loc;
 			clhs.loc=cloc;
-			auto crhs=new Identifier(cpname);
-			crhs.loc=cloc;
+			auto crhs=mk!Identifier(cloc,cpname);
 			constUnpack=new DefineExp(clhs,crhs);
 			// TODO: unpacked variables will not be const declarations, maybe conflicts with implicit dup?
 		}else{
@@ -1443,8 +1385,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 	}
 	assert(pnames.length==isConst.length);
 	auto params=iota(pnames.length).map!((i){
-		auto pname=new Identifier(pnames[i]);
-		pname.loc=fd.loc;
+		auto pname=mk!Identifier(fd.loc,pnames[i]);
 		Expression type;
 		if(!isTuple){
 			assert(i==0);
@@ -1454,8 +1395,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 			assert(!!tt&&tt.length==pnames.length);
 			type=tt[i];
 		}
-		auto param=new Parameter(isConst[i],pname,type);
-		param.loc=pname.loc;
+		auto param=mk!Parameter(pname.loc,isConst[i],pname,type);
 		return param;
 	}).array;
 	Expression retRhs;
@@ -1487,8 +1427,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 		argExp.loc=fd.loc; // TODO: use precise parameter locations
 		argExp.type=r.constType;
 		auto nfd=fd.copy();
-		auto fun=new LambdaExp(nfd);
-		fun.loc=fd.loc;
+		auto fun=mk!LambdaExp(fd.loc,nfd);
 		call=new CallExp(fun,argExp,fd.isSquare,false);
 		call.loc=fd.loc;
 		auto fe=New!ForgetExp(retRhs,call);
@@ -1518,8 +1457,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 		argExp.loc=fd.loc; // TODO: use precise parameter locations
 		argExp=new TypeAnnotationExp(argExp,cod,TypeAnnotationType.coercion);
 		argExp.loc=fd.loc; // TODO: use precise parameter locations
-		Expression argRet=new ReturnExp(argExp);
-		argRet.loc=argExp.loc;
+		Expression argRet=mk!ReturnExp(argExp.loc,argExp);
 		auto given=(retDef?definedNames(retDef):[])~(retDefReplaced?[rpname]:[]);
 		auto received=r.constIndices.filter!(i=>!!fd.params[i].name).map!(i=>fd.params[i].name.id).array; // (parameters of the reversed function as well)
 		Id[] copied,excludedCopied; // (classical parameters that the function changes or returns: the reversal recomputes them on copies, as the variables of an enclosing block in `lowerLetDefine`)
@@ -1529,8 +1467,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 			if(given.canFind(p.id)||stmts.any!(s=>changedNames(s).canFind(p.id))) copied~=p.id;
 		}
 		auto nerrors=sc.handler.nerrors;
-		auto rev=new CompoundExp(reverseStatements(fbody_.s[0..$-1]~retForgets,retDef?[retDef]:[],bfd.fscope_,unchecked,noImplicitDup,true,false,given,received.filter!(n=>!copied.canFind(n)).array,copied,&excludedCopied));
-		rev.loc=fbody_.loc;
+		auto rev=mk!CompoundExp(fbody_.loc,reverseStatements(fbody_.s[0..$-1]~retForgets,retDef?[retDef]:[],bfd.fscope_,unchecked,noImplicitDup,true,false,given,received.filter!(n=>!copied.canFind(n)).array,copied,&excludedCopied));
 		if(sc.handler.nerrors==nerrors) foreach(n;excludedCopied) if(!given.canFind(n)){ // (its changes are reversed in place, but the reversal does not receive the version at the end, e.g., if the classical part of a `with` statement reads a variable that the reversal changes in place, see `projection`)
 			auto changing=mergeCompound(fbody_.s[0..$-1]).map!uncomputed.joiner.filter!(s=>changedNames(s).canFind(n)&&classifyStatement(s)!=ComputationClass.classical).array; // (as in `reverseStatements`)
 			auto s=changing.find!(s=>!projection(s,bfd.fscope_));
@@ -2356,12 +2293,10 @@ Expression recomputation(Expression s,Scope sc,Id[] inner=null,Id[] later=null){
 				auto rest=vars.filter!(v=>!kept(v)).map!(v=>v.copy(args)).array;
 				Expression var=rest[0];
 				if(rest.length>1){
-					auto tpl=new TupleExp(rest);
-					tpl.loc=fe.var.loc;
+					auto tpl=mk!TupleExp(fe.var.loc,rest);
 					var=tpl;
 				}
-				auto r=new ForgetExp(var,null);
-				r.loc=fe.loc;
+				auto r=mk!ForgetExp(fe.loc,var,null);
 				return cast(Expression)r;
 			}
 		}
@@ -2392,10 +2327,8 @@ Expression recomputation(Expression s,Scope sc,Id[] inner=null,Id[] later=null){
 			}
 		}
 		if(auto de=cast(DefineExp)x) if(isClassicalMove(de)&&!definedNames(de).any!selfMoved&&!de.e2.subexpressions.any!((y){ auto id=cast(Identifier)y; return id&&(ownMoved(nameOf(id))||(renamed(nameOf(id))?isOwn(id):inner.canFind(nameOf(id)))); })){
-			auto rhs=new CallExp(getDup(de.e2.loc,sc),de.e2.copy(args),false,false);
-			rhs.loc=de.e2.loc;
-			auto r=new DefineExp(de.e1.copy(args),rhs);
-			r.loc=de.loc;
+			auto rhs=mk!CallExp(de.e2.loc,getDup(de.e2.loc,sc),de.e2.copy(args),false,false);
+			auto r=mk!DefineExp(de.loc,de.e1.copy(args),rhs);
 			return cast(Expression)r;
 		}
 		return null;
@@ -2421,14 +2354,11 @@ private CompoundExp classicalPart(CompoundExp b,Scope sc,Id[] drop,Id[] vars,Exp
 	CompoundExp forgetting(Id[] names,Location loc){
 		Expression[] forgets;
 		foreach(n;names){
-			auto var=new Identifier(n);
-			var.loc=loc;
-			auto f=new ForgetExp(var,null);
-			f.loc=loc;
+			auto var=mk!Identifier(loc,n);
+			auto f=mk!ForgetExp(loc,var,null);
 			forgets~=f;
 		}
-		auto ce=new CompoundExp(forgets);
-		ce.loc=loc;
+		auto ce=mk!CompoundExp(loc,forgets);
 		return ce;
 	}
 	auto later=new Id[][](ss.length); // (the variables that later statements define again, whose forgets and moves the classical part keeps, see `recomputation`: those that their parts define or that are available after them or that classical statements define, as for `redefined` in `reverseStatements`, but not those that statements which it leaves out define for themselves, e.g., `v` in `if c { v:=w+1; }`)
@@ -2481,8 +2411,7 @@ private CompoundExp classicalPart(CompoundExp b,Scope sc,Id[] drop,Id[] vars,Exp
 		return !chain(parts[j+1..$].filter!(t=>t&&!noop(t)),only(result).filter!(e=>!!e)).any!(t=>mentions(t).any!(n=>names.canFind(n)));
 	}
 	foreach(j;0..ss.length) if(omitted[j]&&!unused(j)) return null;
-	auto res=new CompoundExp(parts.filter!(p=>!!p).array);
-	res.loc=b.loc;
+	auto res=mk!CompoundExp(b.loc,parts.filter!(p=>!!p).array);
 	return res;
 }
 static if(language==silq)
@@ -2567,10 +2496,8 @@ Expression projection(Expression s,Scope sc,Id[] drop=null,Id[] inner=null,Id[] 
 				renames[n]=freshName();
 				auto cid=new Identifier(renames[n]),var=new Identifier(n);
 				cid.loc=var.loc=le.loc;
-				auto dup=new CallExp(getDup(le.loc,sc),var,false,false);
-				dup.loc=le.loc;
-				auto cpy=new DefineExp(cid,dup);
-				cpy.loc=le.loc;
+				auto dup=mk!CallExp(le.loc,getDup(le.loc,sc),var,false,false);
+				auto cpy=mk!DefineExp(le.loc,cid,dup);
 				copies~=cpy;
 			}
 			void rename(Identifier id){ if(!id.meaning) if(auto p=renames.getPtr(id.id)) id.id=*p; }
@@ -2580,12 +2507,10 @@ Expression projection(Expression s,Scope sc,Id[] drop=null,Id[] inner=null,Id[] 
 		}
 		Expression tuple(Expression[] es){
 			if(es.length==1) return es[0];
-			auto tpl=new TupleExp(es);
-			tpl.loc=de.loc;
+			auto tpl=mk!TupleExp(de.loc,es);
 			return tpl;
 		}
-		auto nle=new LetExp(bdy,tuple(rhs));
-		nle.loc=le.loc;
+		auto nle=mk!LetExp(le.loc,bdy,tuple(rhs));
 		res=new DefineExp(tuple(lhs),nle);
 	}else return null;
 	res.loc=s.loc;
@@ -2616,8 +2541,7 @@ private Expression atPath(Expression e,size_t[] path){ // (the component of a tu
 }
 private Expression tupleIfMany(Expression[] es,Location loc){ // (not analyzed, unlike `tupleOf`)
 	if(es.length==1) return es[0];
-	auto tpl=new TupleExp(es);
-	tpl.loc=loc;
+	auto tpl=mk!TupleExp(loc,es);
 	return tpl;
 }
 /// a function that computes the classical components of the result of `fd` (see `classicalPaths`) from its classical parameters, without the quantum computations, e.g., `k+1` for `def g(xs:𝔹^4,const k:!ℕ)mfree{ xs[k]:=H(xs[k]); return (xs,k+1); }`; with it, the reversal of a call recomputes the classical results that the reversed call receives (see `callProjection`); `null` if the classical part of `fd` cannot be separated, e.g., if it reads a quantum parameter or returns early
@@ -2654,8 +2578,7 @@ FunctionDef classicalSlice(FunctionDef fd){
 	Parameter[] params;
 	foreach(p;bfd.params) if(p.vtype&&p.vtype.isClassical()){
 		if(!p.dtype) return null;
-		auto np=new Parameter(p.isConst,p.name.copy(),p.dtype.copy());
-		np.loc=p.loc;
+		auto np=mk!Parameter(p.loc,p.isConst,p.name.copy(),p.dtype.copy());
 		params~=np;
 	}
 	auto name=new Identifier(freshName());
@@ -2670,8 +2593,7 @@ FunctionDef classicalSlice(FunctionDef fd){
 	fd.classicalSlice=slice; // (for recursive calls)
 	auto part=classicalPart(bfd.body_,bfd.fscope_,[],[],tupleIfMany(results,ret.e.loc));
 	if(!part){ fd.classicalSlice=fd; return null; }
-	auto nret=new ReturnExp(tupleIfMany(results.map!(r=>recomputation(r,bfd.fscope_)).array,ret.e.loc));
-	nret.loc=ret.loc;
+	auto nret=mk!ReturnExp(ret.loc,tupleIfMany(results.map!(r=>recomputation(r,bfd.fscope_)).array,ret.e.loc));
 	body_.s=part.s~[cast(Expression)nret];
 	slice=cast(FunctionDef)presemantic(slice,sc);
 	if(slice) slice=functionDefSemantic(slice,sc);
@@ -2707,10 +2629,8 @@ private Expression callProjection(DefineExp de,CallExp ce,Scope sc,Id[] drop,Id[
 		if(a.subexpressions.any!(x=>cast(Identifier)x&&(drop.canFind(nameOf(cast(Identifier)x))||results.canFind(nameOf(cast(Identifier)x))))) return null; // (e.g., a result that redefines a classical argument that the call consumes, whose reversal is not supported)
 		args~=recomputation(a,sc,inner);
 	}
-	auto fid=new Identifier(slice.name.id);
-	fid.loc=ce.e.loc;
-	auto call=new CallExp(fid,tupleIfMany(args,ce.arg.loc),false,false);
-	call.loc=ce.loc;
+	auto fid=mk!Identifier(ce.e.loc,slice.name.id);
+	auto call=mk!CallExp(ce.loc,fid,tupleIfMany(args,ce.arg.loc),false,false);
 	return new DefineExp(tupleIfMany(lhs,de.e1.loc),call);
 }
 }
@@ -2735,10 +2655,8 @@ static if(language==silq){
 private Expression narrowing(Id n,Expression ty,Location loc){ // (`n=n coerce ty`: the reversals of earlier statements expect the type before a statement whose merge widens it, e.g., `!ℕ` for `j` in `if c { j-=1; }`)
 	auto lhs=new Identifier(n),var=new Identifier(n);
 	lhs.loc=var.loc=loc;
-	auto cv=new TypeAnnotationExp(var,ty.copy(),TypeAnnotationType.coercion);
-	cv.loc=loc;
-	auto r=new AssignExp(lhs,cv);
-	r.loc=loc;
+	auto cv=mk!TypeAnnotationExp(loc,var,ty.copy(),TypeAnnotationType.coercion);
+	auto r=mk!AssignExp(loc,lhs,cv);
 	return r;
 }
 private bool closed(Expression ty){ foreach(id;freeIdentifiers(ty)) return false; return true; }
@@ -2821,8 +2739,7 @@ Identifier[] identifiersOf(Declaration[] decls,Location loc){ // (of the quantum
 	Identifier[] r;
 	foreach(d;decls){
 		if(!d.isLinear()||!d.name) continue;
-		auto id=new Identifier(d.name.id);
-		id.loc=loc;
+		auto id=mk!Identifier(loc,d.name.id);
 		id.meaning=d;
 		id.type=typeForDecl(d);
 		if(!id.type) continue;
@@ -2833,8 +2750,7 @@ Identifier[] identifiersOf(Declaration[] decls,Location loc){ // (of the quantum
 	return r;
 }
 ForgetExp makeForget(Expression var,Expression val,Location loc){
-	auto fe=new ForgetExp(var,val);
-	fe.loc=loc;
+	auto fe=mk!ForgetExp(loc,var,val);
 	fe.type=unit;
 	fe.setSemCompleted();
 	return fe;
@@ -2946,8 +2862,7 @@ Expression reevaluationCopy(Expression e,Expression delegate(Expression) replace
 			var=new TupleExp(vars); // (of nothing if none remains)
 			var.loc=fe.var.loc;
 		}
-		auto r=new ForgetExp(var,null);
-		r.loc=fe.loc;
+		auto r=mk!ForgetExp(fe.loc,var,null);
 		r.erpId=fe.erpId;
 		return cast(Expression)r;
 	};
@@ -3003,8 +2918,7 @@ Expression[] uncomputationOf(Expression[] uncomputation,Declaration[] decls,Loca
 }
 Expression tupleOf(Expression[] es,Location loc){
 	if(es.length==1) return es[0];
-	auto tpl=new TupleExp(es);
-	tpl.loc=loc;
+	auto tpl=mk!TupleExp(loc,es);
 	if(es.all!(e=>!!e.type)){
 		tpl.type=tupleTy(es.map!(e=>e.type).array);
 		tpl.setSemCompleted();
@@ -3038,8 +2952,7 @@ private Expression[] componentDefinitions(DefineExp de){ // (of a definition of 
 	foreach(x;rt.e) if(ids.any!(id=>mentions(x,nameOf(id)))) return null;
 	Expression[] r;
 	foreach(i;0..lt.length){
-		auto c=new DefineExp(lt.e[i],rt.e[i]);
-		c.loc=de.loc;
+		auto c=mk!DefineExp(de.loc,lt.e[i],rt.e[i]);
 		c.type=unit;
 		c.setSemCompleted();
 		r~=c;
@@ -3149,10 +3062,8 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 			else{
 				auto renamed=n.defines~n.reads.filter!(m=>(n.writes.canFind(m)||sl.changed.canFind(m))&&!n.defines.canFind(m)&&!bound.canFind(m)).array;
 				if(auto fd=cast(FunctionDef)s){
-					auto id=new Identifier(fd.name.id);
-					id.loc=fd.name.loc;
-					auto de=new DefineExp(id,functionValue(fd));
-					de.loc=fd.loc;
+					auto id=mk!Identifier(fd.name.loc,fd.name.id);
+					auto de=mk!DefineExp(fd.loc,id,functionValue(fd));
 					sl.replay~=renamedCopy(de,renamed);
 				}else sl.replay~=renamedCopy(s,renamed);
 				auto fresh=n.defines.filter!(m=>!n.reads.canFind(m)).array;
@@ -3171,8 +3082,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 	}
 	Expression project(Expression s,ref Slice sl,ref bool failed){ // (the parts of an `if` statement or a loop that write the needed variables, or `null` for other statements)
 		CompoundExp body_(Expression[] replay,Location loc){
-			auto r=new CompoundExp(replay.retro.array);
-			r.loc=loc;
+			auto r=mk!CompoundExp(loc,replay.retro.array);
 			return r;
 		}
 		auto changed=chain(sl.changed,names(s).writes).array; // (also by the statement, e.g., in the other branch or in later iterations)
@@ -3192,8 +3102,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 			keep=outer;
 			foreach(m;sl.needed) if(!before.canFind(m)&&!keep.canFind(m)) current.remove(m); // (defined in both branches)
 			auto cond=headerNames([ite.cond],changed);
-			auto res=new IteExp(renamedCopy(ite.cond,cond),branches[0],branches[1]);
-			res.loc=ite.loc;
+			auto res=mk!IteExp(ite.loc,renamedCopy(ite.cond,cond),branches[0],branches[1]);
 			sl.needed=before;
 			add(sl.needed,cond);
 			return res;
@@ -3265,12 +3174,9 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 					}
 					return direct;
 				}
-				auto bdy=new CompoundExp(sl.replay.retro.array);
-				bdy.loc=var.loc;
-				auto res=new Identifier(result);
-				res.loc=var.loc;
-				auto le=new LetExp(bdy,res);
-				le.loc=var.loc;
+				auto bdy=mk!CompoundExp(var.loc,sl.replay.retro.array);
+				auto res=mk!Identifier(var.loc,result);
+				auto le=mk!LetExp(var.loc,bdy,res);
 				le.type=var.type;
 				le.analyzed=true;
 				return le;
@@ -3819,14 +3725,12 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				if(id.type&&id.type.isClassical()&&(aliveAt[i].canFind(nameOf(id))||givenAfter(i).canFind(nameOf(id)))){ // (the forgotten value is recomputed or received, it is checked)
 					auto var=id.copy();
 					var.moved=false;
-					Expression nval=new CallExp(getDup(fe.val.loc,sc),fe.val.copy(),false,false);
-					nval.loc=fe.val.loc;
+					Expression nval=mk!CallExp(fe.val.loc,getDup(fe.val.loc,sc),fe.val.copy(),false,false);
 					if(fe.val.type!=fe.var.type){
 						nval=new TypeAnnotationExp(nval,fe.var.type,TypeAnnotationType.coercion);
 						nval.loc=fe.val.loc;
 					}
-					auto r=new ForgetExp(nval,var);
-					r.loc=fe.loc;
+					auto r=mk!ForgetExp(fe.loc,nval,var);
 					return r;
 				}
 			}
@@ -3860,8 +3764,7 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				if(lost.length){
 					if(needOld) needOld.errors~=q(chain(lost,blockedAt.joiner.filter!(m=>!lost.canFind(m))).array,statements[i].loc,redefinitionError);
 					else sc.error(redefinitionError,statements[i].loc);
-					auto r=new ErrorExp();
-					r.loc=statements[i].loc;
+					auto r=mk!ErrorExp(statements[i].loc);
 					r.setSemError();
 					return r;
 				}
@@ -3871,8 +3774,7 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				if(lost.length){
 					if(needOld) needOld.errors~=q(chain(lost,blockedAt.joiner.filter!(m=>!lost.canFind(m))).array,statements[i].loc,redefinitionError);
 					else sc.error(redefinitionError,statements[i].loc);
-					auto r=new ErrorExp();
-					r.loc=statements[i].loc;
+					auto r=mk!ErrorExp(statements[i].loc);
 					r.setSemError();
 					return r;
 				}
@@ -3882,8 +3784,7 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				if(kept.length){
 					if(needOld) needOld.errors~=q(chain(kept,blockedAt.joiner.filter!(m=>!kept.canFind(m))).array,statements[i].loc,redefinitionError);
 					else sc.error(redefinitionError,statements[i].loc);
-					auto r=new ErrorExp(); // (not an empty block, which `mergeCompound` drops, nor a copy of the statement, whose analysis would define its variables again)
-					r.loc=statements[i].loc;
+					auto r=mk!ErrorExp(statements[i].loc); // (not an empty block, which `mergeCompound` drops, nor a copy of the statement, whose analysis would define its variables again)
 					r.setSemError();
 					return r;
 				}
@@ -3916,10 +3817,8 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 					else if(cast(DivAssignExp)be) val=new MulExp(be.e1.copy(),be.e2.copy());
 					if(val){
 						val.loc=be.loc;
-						auto cv=new TypeAnnotationExp(val,id.type,TypeAnnotationType.coercion);
-						cv.loc=be.loc;
-						auto r=new AssignExp(be.e1.copy(),cv);
-						r.loc=be.loc;
+						auto cv=mk!TypeAnnotationExp(be.loc,val,id.type,TypeAnnotationType.coercion);
+						auto r=mk!AssignExp(be.loc,be.e1.copy(),cv);
 						return r;
 					}
 				}
@@ -4020,8 +3919,7 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 					else sc.error(redefinitionError,statements[i].loc);
 				}
 				lostReported~=lost;
-				auto e=new ErrorExp();
-				e.loc=statements[i].loc;
+				auto e=mk!ErrorExp(statements[i].loc);
 				e.setSemError();
 				return e;
 			}
@@ -4040,16 +3938,13 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 			foreach(o;preserved[i]){
 				auto loc=statements[i].loc;
 				if(projections[i]&&availableAfter(projections[i],o[0])){ // (the projection keeps a version of its own, e.g., `v` for `with { … } do { for i in 0..2 { forget(v); v:=i; } k+=1; xs[0]:=X(xs[0]); forget(v); }` after `xs[v]:=X(xs[v]);`, see `classicalPart`)
-					auto var=new Identifier(o[0]);
-					var.loc=loc;
-					auto fe=new ForgetExp(var,null);
-					fe.loc=loc;
+					auto var=mk!Identifier(loc,o[0]);
+					auto fe=mk!ForgetExp(loc,var,null);
 					r~=fe;
 				}
 				auto lhs=new Identifier(o[0]),rhs=new Identifier(o[1]);
 				lhs.loc=rhs.loc=loc;
-				auto de=new DefineExp(lhs,rhs);
-				de.loc=loc;
+				auto de=mk!DefineExp(loc,lhs,rhs);
 				r~=de;
 			}
 			return r;
@@ -4061,10 +3956,8 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				auto after=i+1<statements.length?aliveAt[i+1]:alive;
 				foreach(n;definedWithin(statements[i])) if(!(n in dropped)&&!after.canFind(n)&&iota(i+1,statements.length).any!(k=>recomputed[k]&&!undone[k]&&definedNames(statements[k]).canFind(n)&&!movedIntoItself(statements[k],n))){
 					dropped[n]=true;
-					auto var=new Identifier(n);
-					var.loc=statements[i].loc;
-					auto fe=new ForgetExp(var,null);
-					fe.loc=statements[i].loc;
+					auto var=mk!Identifier(statements[i].loc,n);
+					auto fe=mk!ForgetExp(statements[i].loc,var,null);
 					quantumStatements~=fe;
 				}
 			}
@@ -4074,12 +3967,9 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 					auto loc=statements[i].loc;
 					auto lhs=new Identifier(saved[k]),var=new Identifier(n),fvar=new Identifier(n);
 					lhs.loc=var.loc=fvar.loc=loc;
-					auto rhs=new CallExp(getDup(loc,sc),var,false,false);
-					rhs.loc=loc;
-					auto cpy=new DefineExp(lhs,rhs);
-					cpy.loc=loc;
-					auto fe=new ForgetExp(fvar,null);
-					fe.loc=loc;
+					auto rhs=mk!CallExp(loc,getDup(loc,sc),var,false,false);
+					auto cpy=mk!DefineExp(loc,lhs,rhs);
+					auto fe=mk!ForgetExp(loc,fvar,null);
 					quantumStatements~=[cast(Expression)cpy,fe];
 				}
 			}
@@ -4090,26 +3980,22 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				auto loc=statements[i].loc;
 				auto var=new Identifier(o[0]),lhs=new Identifier(o[0]),rhs=new Identifier(o[1]);
 				var.loc=lhs.loc=rhs.loc=loc;
-				auto fe=new ForgetExp(var,null);
-				fe.loc=loc;
-				auto de=new DefineExp(lhs,rhs);
-				de.loc=loc;
+				auto fe=mk!ForgetExp(loc,var,null);
+				auto de=mk!DefineExp(loc,lhs,rhs);
 				if(!consumedBy[i].canFind(o[0])) quantumStatements~=fe;
 				quantumStatements~=de;
 			}
 			static if(language==silq) foreach(o;consumedOld[i]){
 				auto lhs=new Identifier(o[0]),rhs=new Identifier(o[1]);
 				lhs.loc=rhs.loc=statements[i].loc;
-				auto de=new DefineExp(lhs,rhs);
-				de.loc=statements[i].loc;
+				auto de=mk!DefineExp(statements[i].loc,lhs,rhs);
 				quantumStatements~=de;
 			}
 			static if(language==silq) foreach(k,n;saving[i]){
 				auto loc=statements[i].loc;
 				auto lhs=new Identifier(n),rhs=new Identifier(saved[k]);
 				lhs.loc=rhs.loc=loc;
-				auto de=new DefineExp(lhs,rhs);
-				de.loc=loc;
+				auto de=mk!DefineExp(loc,lhs,rhs);
 				quantumStatements~=de;
 			}
 		}
@@ -4119,26 +4005,20 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				auto loc=statements[i].loc;
 				auto lhs=new Identifier(o[1]),var=new Identifier(o[0]);
 				lhs.loc=var.loc=loc;
-				auto rhs=new CallExp(getDup(loc,sc),var,false,false);
-				rhs.loc=loc;
-				auto cpy=new DefineExp(lhs,rhs);
-				cpy.loc=loc;
+				auto rhs=mk!CallExp(loc,getDup(loc,sc),var,false,false);
+				auto cpy=mk!DefineExp(loc,lhs,rhs);
 				classicalStatements~=cpy;
 			}
 			static if(language==silq) foreach(j,n;saves[i]){
 				auto lhs=new Identifier(n),var=new Identifier(headerChanges[i][j]);
 				lhs.loc=var.loc=headers(statements[i])[0].loc;
-				auto rhs=new CallExp(getDup(var.loc,sc),savedValues[i].length?reevaluationCopy(savedValues[i][j]):var,false,false);
-				rhs.loc=var.loc;
-				auto cpy=new DefineExp(lhs,rhs);
-				cpy.loc=var.loc;
+				auto rhs=mk!CallExp(var.loc,getDup(var.loc,sc),savedValues[i].length?reevaluationCopy(savedValues[i][j]):var,false,false);
+				auto cpy=mk!DefineExp(var.loc,lhs,rhs);
 				classicalStatements~=cpy;
 			}
 			static if(language==silq) if(recomputed[i]&&!early[i]||projections[i]) foreach(n;redefined[i]) if(aliveAt[i].canFind(n)){ // (the version that the recomputation keeps, see `redefined`)
-				auto var=new Identifier(n);
-				var.loc=statements[i].loc;
-				auto fe=new ForgetExp(var,null);
-				fe.loc=statements[i].loc;
+				auto var=mk!Identifier(statements[i].loc,n);
+				auto fe=mk!ForgetExp(statements[i].loc,var,null);
 				classicalStatements~=fe;
 			}
 			static if(language==silq){
@@ -4188,15 +4068,12 @@ LetExp functionValue(FunctionDef fd,bool analyzedLambdas=false){ // (the value t
 		import ast.substitute:updateLambdaDefinitions;
 		updateLambdaDefinitions(nfd.body_);
 	}
-	auto nname=new Identifier(fresh);
-	nname.loc=fd.name.loc;
+	auto nname=mk!Identifier(fd.name.loc,fresh);
 	nfd.name=nname;
 	auto stm=new CompoundExp([cast(Expression)nfd]);
 	stm.loc=fd.loc;
-	auto res=new Identifier(fresh);
-	res.loc=fd.loc;
-	auto r=new LetExp(stm,res);
-	r.loc=fd.loc;
+	auto res=mk!Identifier(fd.loc,fresh);
+	auto r=mk!LetExp(fd.loc,stm,res);
 	return r;
 }
 
@@ -4259,8 +4136,7 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		}
 		auto cond=reevaluationCopy(ite.cond);
 		if(old.length) walkIdentifiers(cond,(Identifier id){ if(!id.meaning) foreach(o;old) if(id.id==o[0]) id.id=o[1]; }); // (the condition reads the versions before the statement)
-		auto res=new IteExp(cond,then,othw);
-		res.loc=ite.loc;
+		auto res=mk!IteExp(ite.loc,cond,then,othw);
 		propErr(then,res);
 		if(othw) propErr(othw,res);
 		return res;
@@ -4282,8 +4158,7 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 					return true;
 				}
 				if(ce.s.any!outerForget){
-					auto r=new CompoundExp(ce.s.filter!(t=>!outerForget(t)).map!(t=>t.copy(args)).array);
-					r.loc=ce.loc;
+					auto r=mk!CompoundExp(ce.loc,ce.s.filter!(t=>!outerForget(t)).map!(t=>t.copy(args)).array);
 					return cast(Expression)r;
 				}
 			}
@@ -4311,14 +4186,11 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 			if(leftover.length){
 				Expression[] forgets;
 				foreach(n;leftover){
-					auto var=new Identifier(n);
-					var.loc=we.loc;
-					auto fe=new ForgetExp(var,null);
-					fe.loc=we.loc;
+					auto var=mk!Identifier(we.loc,n);
+					auto fe=mk!ForgetExp(we.loc,var,null);
 					forgets~=fe;
 				}
-				auto nbdy=new CompoundExp(bdy.s~forgets);
-				nbdy.loc=bdy.loc;
+				auto nbdy=mk!CompoundExp(bdy.loc,bdy.s~forgets);
 				bdy=nbdy;
 			}
 		}
@@ -4345,11 +4217,9 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 			return error();
 		}
 		assert(!!fd.name);
-		auto gid=new Identifier(fd.name.name);
-		gid.loc=fd.loc;
+		auto gid=mk!Identifier(fd.loc,fd.name.name);
 		if(captureAnnotation!=CaptureAnnotation.const_){ // (no quantum captures, nothing to uncompute)
-			auto res=new ForgetExp(gid,null);
-			res.loc=fd.loc;
+			auto res=mk!ForgetExp(fd.loc,gid,null);
 			return res;
 		}
 		auto res=new ForgetExp(gid,functionValue(fd));
@@ -4364,10 +4234,8 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		static if(language==silq) if(!defer) if(auto le=cast(LambdaExp)unwrap(de.e2)) if(auto id=cast(Identifier)unwrap(de.e1)){
 			auto captureAnnotation=le.fd.ftype?le.fd.ftype.captureAnnotation:le.fd.getCaptureAnnotation();
 			if(captureAnnotation==CaptureAnnotation.none){ // (no quantum captures, nothing to uncompute)
-				auto nid=new Identifier(nameOf(id));
-				nid.loc=id.loc;
-				auto res=new ForgetExp(nid,null);
-				res.loc=de.loc;
+				auto nid=mk!Identifier(id.loc,nameOf(id));
+				auto res=mk!ForgetExp(de.loc,nid,null);
 				return res;
 			}
 		}
@@ -4403,23 +4271,19 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 			}
 		}
 		if(auto ae=cast(AddAssignExp)e){
-			auto res=new SubAssignExp(ae.e1.copy(),ae.e2.copy());
-			res.loc=ae.loc;
+			auto res=mk!SubAssignExp(ae.loc,ae.e1.copy(),ae.e2.copy());
 			return res;
 		}
 		if(auto ae=cast(SubAssignExp)e){
-			auto res=new AddAssignExp(ae.e1.copy(),ae.e2.copy());
-			res.loc=ae.loc;
+			auto res=mk!AddAssignExp(ae.loc,ae.e1.copy(),ae.e2.copy());
 			return res;
 		}
 		if(auto me=cast(MulAssignExp)e){
-			auto r=new DivAssignExp(me.e1.copy(),me.e2.copy());
-			r.loc=me.loc;
+			auto r=mk!DivAssignExp(me.loc,me.e1.copy(),me.e2.copy());
 			return r;
 		}
 		if(auto de=cast(DivAssignExp)e){
-			auto r=new MulAssignExp(de.e1.copy(),de.e2.copy());
-			r.loc=de.loc;
+			auto r=mk!MulAssignExp(de.loc,de.e1.copy(),de.e2.copy());
 			return r;
 		}
 		if(auto ae=cast(CatAssignExp)e){
@@ -4431,8 +4295,7 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 				sc.error("cannot reverse `~=` of unknown length within `let` pattern",ae.loc);
 				return error();
 			}
-			auto nlhs=new CatExp(ae.e1.copy(),ae.e2);
-			nlhs.loc=ae.loc;
+			auto nlhs=mk!CatExp(ae.loc,ae.e1.copy(),ae.e2);
 			nlhs.type=ae.e1.type;
 			auto nrhs=ae.e1;
 			return lowerDefine!flags(nlhs,nrhs,ae.loc,sc,unchecked,noImplicitDup,defer);
@@ -4455,22 +4318,18 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		foreach(k,o;old){
 			auto lhs=new Identifier(iold[k][1]),src=new Identifier(o[1]);
 			lhs.loc=src.loc=loop.loc;
-			auto rhs=new CallExp(getDup(loop.loc,sc),src,false,false);
-			rhs.loc=loop.loc;
-			auto cpy=new DefineExp(lhs,rhs);
-			cpy.loc=loop.loc;
+			auto rhs=mk!CallExp(loop.loc,getDup(loop.loc,sc),src,false,false);
+			auto cpy=mk!DefineExp(loop.loc,lhs,rhs);
 			s~=cpy;
 		}
 		walkIdentifiers(pbdy,(Identifier id){ if(!id.meaning) foreach(o;iold) if(id.id==o[0]) id.id=o[1]; },true);
 		if(var&&var.name=="_") var=null;
 		auto it=new Identifier(var?var.id:freshName());
 		it.loc=var?var.loc:loop.loc;
-		auto cur=new Identifier(it.id);
-		cur.loc=it.loc;
+		auto cur=mk!Identifier(it.loc,it.id);
 		Expression first; // (the iterations before the current one)
 		if(rng){
-			auto nvar=new Identifier(freshName());
-			nvar.loc=it.loc;
+			auto nvar=mk!Identifier(it.loc,freshName());
 			if(var) walkIdentifiers(pbdy,(Identifier id){ if(!id.meaning&&id.id==var.id) id.id=nvar.id; },true);
 			auto left=rng.left.copy(),step=rng.step?rng.step.copy():null;
 			renameOld(left);
@@ -4479,8 +4338,7 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		}else first=new RepeatExp(cur,pbdy);
 		first.loc=loop.loc;
 		s~=first;
-		auto nbdy=new CompoundExp(s~bdy.s);
-		nbdy.loc=bdy.loc;
+		auto nbdy=mk!CompoundExp(bdy.loc,s~bdy.s);
 		ForRange range;
 		if(rng) range=rng.copyReversed();
 		else{
@@ -4489,8 +4347,7 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 			range=ForRange(false,zero,null,true,num.copy()).copyReversed();
 		}
 		range.componentsImpl((Expression x){ renameOld(x); return 0; });
-		auto res=new ForExp(it,null,ForAggregate(range),nbdy);
-		res.loc=loop.loc;
+		auto res=mk!ForExp(loop.loc,it,null,ForAggregate(range),nbdy);
 		propErr(bdy,res);
 		return res;
 	}
@@ -4503,8 +4360,7 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		static if(language==silq) if(old.length&&!fe.pattern) if(auto r=iterationsFromOld(fe,fe.bdy,fe.var,fe.aggr.isRange(),null)) return r;
 		auto bdy=cast(CompoundExp)reverseStatement(fe.bdy,sc,unchecked,noImplicitDup,hoistClassical,defer,null,null,null,needOld);
 		assert(!!bdy);
-		auto res=new ForExp(fe.var?fe.var.copy():null,fe.pattern?fe.pattern.copy():null,aggrRev,bdy);
-		res.loc=fe.loc;
+		auto res=mk!ForExp(fe.loc,fe.var?fe.var.copy():null,fe.pattern?fe.pattern.copy():null,aggrRev,bdy);
 		propErr(bdy,res);
 		return res;
 	}
@@ -4520,8 +4376,7 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		static if(language==silq) if(old.length) if(auto r=iterationsFromOld(re,re.bdy,null,ForRange.init,re.num)) return r;
 		auto bdy=cast(CompoundExp)reverseStatement(re.bdy,sc,unchecked,noImplicitDup,hoistClassical,defer,null,null,null,needOld);
 		assert(!!bdy);
-		auto res=new RepeatExp(re.num.copy(),bdy);
-		res.loc=re.loc;
+		auto res=mk!RepeatExp(re.loc,re.num.copy(),bdy);
 		propErr(bdy,re);
 		return res;
 	}

@@ -1043,8 +1043,7 @@ Ret!witness explicitConversion(bool witness=false)(Expression expr,Expression ty
 			if(witness||!ok){
 				auto len=LiteralExp.makeInteger(es.length);
 				len.loc=expr.loc;
-				auto eq=new EqExp(len,vec2.num);
-				eq.loc=expr.loc;
+				auto eq=mk!EqExp(expr.loc,len,vec2.num);
 				eq.type=Bool(true);
 				eq.setSemCompleted();
 				bool proven=eq.eval()==LiteralExp.makeBoolean(1);

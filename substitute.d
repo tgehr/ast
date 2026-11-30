@@ -114,8 +114,7 @@ Expression ttTransitionLet(LetExp le,MapSX!(Id,Expression) subst,TypeTransition*
 	auto ctx=BlockSubst(active,forced,&tt.taken,&tt.declMap,false,tt);
 	auto ns=substituteBlockCompound(le.s,ctx);
 	auto ne=substituteLValue(le.e,ctx);
-	auto r=new LetExp(ns,ne);
-	r.loc=le.loc;
+	auto r=mk!LetExp(le.loc,ns,ne);
 	if(le.isSemError()) r.sstate=SemState.error;
 	else if(le.isSemCompleted()){
 		r.type=le.type?le.type.substitute(subst,tt):null;
@@ -253,8 +252,7 @@ Expression ttTransitionIte(IteExp ite,MapSX!(Id,Expression) subst,TypeTransition
 		auto fctx=ctx.nested();
 		nothw=substituteBlockCompound(ite.othw,fctx);
 	}
-	auto r=new IteExp(ncond,nthen,nothw);
-	r.loc=ite.loc;
+	auto r=mk!IteExp(ite.loc,ncond,nthen,nothw);
 	static if(language==silq){
 		r.neverTaken=ite.neverTaken;
 		r.mergeWitnessNames=ite.mergeWitnessNames;
@@ -1137,8 +1135,7 @@ CompoundExp substituteBlockCompound(CompoundExp ce,ref BlockSubst ctx){
 		x=nx;
 	}
 	if(!changed) return ce;
-	auto r=new CompoundExp(ns);
-	r.loc=ce.loc;
+	auto r=mk!CompoundExp(ce.loc,ns);
 	r.blscope_=ce.blscope_;
 	static if(language==silq) r.lowersLoop=ce.lowersLoop;
 	if(ctx.tt&&ce.blscope_&&ce.blscope_ in ctx.tt.codScopes){

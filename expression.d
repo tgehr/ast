@@ -456,8 +456,7 @@ class TypeAnnotationExp: Expression{
 		auto ne=e.substitute(subst,tt);
 		auto nt=t.substitute(subst,tt);
 		if(ne is e && nt is t) return this;
-		auto r=new TypeAnnotationExp(ne, nt, annotationType);
-		r.loc=loc;
+		auto r=mk!TypeAnnotationExp(loc,ne, nt, annotationType);
 		r.type=nt.eval();
 		return r;
 	}
@@ -527,8 +526,7 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 	override OpenExp substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		auto ne=e.substitute(subst,tt);
 		if(ne is e) return this;
-		auto r=new OpenExp(ne);
-		r.loc=loc;
+		auto r=mk!OpenExp(loc,ne);
 		r.witnesses=witnesses;
 		r.opened=opened;
 		r.declares=declares;
@@ -554,8 +552,7 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 	}
 	override Expression evalImpl(){
 		if(scalar&&witnesses.length){ // (the witness stands for the value)
-			auto use=new Identifier(witnesses[0].getId);
-			use.loc=loc;
+			auto use=mk!Identifier(loc,witnesses[0].getId);
 			use.meaning=witnesses[0];
 			use.scope_=witnesses[0].scope_;
 			use.type=witnesses[0].vtype;
@@ -1707,8 +1704,7 @@ class UnaryExp(TokenType op): AUnaryExp{
 	override UnaryExp substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		auto ne=e.substitute(subst,tt);
 		if(ne is e) return this;
-		auto r=new UnaryExp(ne);
-		r.loc=loc;
+		auto r=mk!UnaryExp(loc,ne);
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -1759,8 +1755,7 @@ class PostfixExp(TokenType op): Expression{
 	override PostfixExp substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		auto ne=e.substitute(subst,tt);
 		if(ne is e) return this;
-		auto r=new PostfixExp(ne);
-		r.loc=loc;
+		auto r=mk!PostfixExp(loc,ne);
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -1956,13 +1951,11 @@ class SliceExp: Expression{
 					if(0<=lid&&lid<=rid&&rid<=exprs.length&&iota(exprs.length).all!(j=>lid<=j&&j<rid||exprs[j].isTotal())){
 						auto rexprs=exprs[cast(size_t)lid..cast(size_t)rid];
 						if(tpl){
-							auto res=new TupleExp(rexprs);
-							res.loc=loc;
+							auto res=mk!TupleExp(loc,rexprs);
 							return res;
 						}
 						if(vec){
-							auto res=new VectorExp(rexprs);
-							res.loc=loc;
+							auto res=mk!VectorExp(loc,rexprs);
 							return res;
 						}
 					}
@@ -1983,8 +1976,7 @@ class SliceExp: Expression{
 		auto nl=l.substitute(subst,tt);
 		auto nr=r.substitute(subst,tt);
 		if(ne is e && nl is l && nr is r) return this;
-		auto res=new SliceExp(ne,nl,nr);
-		res.loc=loc;
+		auto res=mk!SliceExp(loc,ne,nl,nr);
 		return res;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -2047,8 +2039,7 @@ class CallExp: Expression{
 		auto ne=e.substitute(subst,tt);
 		auto narg=arg.substitute(subst,tt);
 		if(ne is e&&narg is arg) return this;
-		auto r=new CallExp(ne,narg,isSquare,isClassical_);
-		r.loc=loc;
+		auto r=mk!CallExp(loc,ne,narg,isSquare,isClassical_);
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -2612,8 +2603,7 @@ class FieldExp: Expression{
 	override FieldExp substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		auto ne=e.substitute(subst,tt);
 		if(ne is e) return this;
-		auto r=new FieldExp(ne,f);
-		r.loc=loc;
+		auto r=mk!FieldExp(loc,ne,f);
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -2684,8 +2674,7 @@ class IteExp: Expression{
 		auto nothw=othw?cast(CompoundExp)othw.substitute(subst,tt):null;
 		assert(!!nthen && !!nothw==!!othw);
 		if(ncond is cond&&nthen is then&&nothw is othw) return this;
-		auto r=new IteExp(ncond,nthen,nothw);
-		r.loc=loc;
+		auto r=mk!IteExp(loc,ncond,nthen,nothw);
 		static if(language==silq) r.neverTaken=neverTaken;
 		return r;
 	}
@@ -2890,8 +2879,7 @@ struct ForRange{
 			ostep=constantExp(1);
 			ostep.loc=left.loc.to(right.loc);
 		}
-		auto nstep=new UMinusExp(ostep);
-		nstep.loc=ostep.loc;
+		auto nstep=mk!UMinusExp(ostep.loc,ostep);
 		return ForRange(nleftExclusive,nleft,nstep,nrightExclusive,nright);
 	}
 
@@ -3248,8 +3236,7 @@ class CompoundExp: Expression{
 		bool chg=false;
 		foreach(i,ref x;ns){ x=x.substitute(subst,tt); if(x !is s[i]) chg=true; }
 		if(!chg) return this;
-		auto r=new CompoundExp(ns);
-		r.loc=loc;
+		auto r=mk!CompoundExp(loc,ns);
 		static if(language==silq) r.lowersLoop=lowersLoop;
 		return r;
 
@@ -3314,8 +3301,7 @@ class TupleExp: Expression{
 		bool chg=false;
 		foreach(i,ref x;ne){ x=x.substitute(subst,tt); if(x !is e[i]) chg=true; }
 		if(!chg) return this;
-		auto r=new TupleExp(ne);
-		r.loc=loc;
+		auto r=mk!TupleExp(loc,ne);
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -3382,8 +3368,7 @@ class LambdaExp: Expression{
 		auto nfd=cast(FunctionDef)substituteFunctionDefExp(fd,subst,false,tt);
 		if(nfd is fd) return this;
 		Expression.CopyArgs cargs={preserveMeanings: true};
-		auto r=new LambdaExp(nfd.copy(cargs),nfd); // (copies are made from the substituted definition)
-		r.loc=loc;
+		auto r=mk!LambdaExp(loc,nfd.copy(cargs),nfd); // (copies are made from the substituted definition)
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -3594,8 +3579,7 @@ class LetExp: Expression{
 		auto ns=substituteBlockCompound(s,ctx);
 		auto ne=substituteLValue(e,ctx);
 		if(ns is s&&ne is e&&!ctx.changed) return this;
-		auto r=new LetExp(ns,ne);
-		r.loc=loc;
+		auto r=mk!LetExp(loc,ns,ne);
 		return r;
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
@@ -3793,8 +3777,7 @@ class LetExp: Expression{
 			assert(isType(this)||isQNumeric(this), format("let not a type: `%s`", this));
 			auto ne=e.eval().getClassical();
 			if(!ne) return null;
-			auto r=new LetExp(s,ne);
-			r.loc=loc;
+			auto r=mk!LetExp(loc,s,ne);
 			r.type=getClassicalTy(type);
 			r.setSemEvaluated();
 			return r;
@@ -3833,8 +3816,7 @@ class VectorExp: Expression{
 		bool chg=false;
 		foreach(i,ref x;ne){ x=x.substitute(subst,tt); if(x !is e[i]) chg=true; }
 		if(!chg) return this;
-		auto r=new VectorExp(ne);
-		r.loc=loc;
+		auto r=mk!VectorExp(loc,ne);
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -3873,8 +3855,7 @@ class VectorForExp: Expression{
 			Expression npattern=null;
 			if(fe.pattern) npattern=(cast(DefineExp)analyzedStatements()[0]).e1.copy(bargs);
 			else if(nvar) nvar.id=fd.params[0].name.id;
-			auto nfe=new ForExp(nvar,npattern,fe.aggr.copy(args),nbdy);
-			nfe.loc=fe.loc;
+			auto nfe=mk!ForExp(fe.loc,nvar,npattern,fe.aggr.copy(args),nbdy);
 			nfe.noSplit=fe.noSplit;
 			return new VectorForExp(nfe);
 		}
@@ -3989,8 +3970,7 @@ class VectorForExp: Expression{
 		auto nlen=len?len.substitute(subst,tt):null;
 		auto nlowered=lowered?lowered.substitute(subst,tt):null;
 		if(nfe is fe&&nfd is fd&&nlen is len&&nlowered is lowered) return this;
-		auto r=new VectorForExp(nfe);
-		r.loc=loc;
+		auto r=mk!VectorForExp(loc,nfe);
 		r.fd=nfd;
 		r.len=nlen;
 		r.lowered=nlowered;
@@ -4096,8 +4076,7 @@ class AssertExp: Expression{
 	override AssertExp substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		auto ne=e.substitute(subst,tt);
 		if(ne is e) return this;
-		auto r=new AssertExp(ne);
-		r.loc=loc;
+		auto r=mk!AssertExp(loc,ne);
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){

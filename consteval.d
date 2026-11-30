@@ -30,8 +30,7 @@ private Expression make(TokenType subop)(Location loc, Expression sub1) {
 	}
 	assert(subty);
 	assert(isNumericTy(subty));
-	auto r = new UnaryExp!subop(sub1);
-	r.loc = loc;
+	auto r=mk!(UnaryExp!subop)(loc,sub1);
 	r.type = subty;
 	r.setSemCompleted();
 	return r.eval();
@@ -60,8 +59,7 @@ private Expression make(TokenType subop)(Location loc, Expression sub1, Expressi
 	}
 	assert(subty);
 	assert(isNumericTy(subty));
-	auto r = new BinaryExp!subop(sub1, sub2);
-	r.loc = loc;
+	auto r=mk!(BinaryExp!subop)(loc,sub1, sub2);
 	r.type = subty;
 	r.setSemCompleted();
 	return r.eval();
