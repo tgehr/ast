@@ -103,11 +103,17 @@ abstract class Declaration: Expression{
 		return scope_&&cast(AggregateScope)scope_;
 	}
 
+	static struct SplitSequence{ // (a declaration and the versions that it is split from, innermost first)
+		Declaration front;
+		@property bool empty(){ return front is null; }
+		void popFront(){ front=front.splitFrom; }
+	}
 	@property splitSequence(){
-		return recurrence!"a[n-1].splitFrom"(this).until!(d=>d is null);
+		return SplitSequence(this);
 	}
 	bool isSplitFrom(Declaration outer){
-		return splitSequence.any!(d=>d is outer);
+		for(auto d=this;d;d=d.splitFrom) if(d is outer) return true;
+		return false;
 	}
 
 	@property Declaration[] derivedSequence(){
