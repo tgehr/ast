@@ -2537,62 +2537,42 @@ Expression statementSemanticImpl(FunctionDef fd,Scope sc,ref StmFlags flags,bool
 Expression statementSemanticImpl(DatDecl dd,Scope sc,ref StmFlags flags,bool resetConst=true){
 	return datDeclSemantic(dd,sc);
 }
-Expression statementSemanticImpl(CommaExp ce,Scope sc,ref StmFlags flags,bool resetConst=true){
-	static if(language==silq) if(auto r=parenthesizeAssignment(ce,sc,flags,resetConst)) return r; // e.g., `a, b = b, a` instead of `(a, b) := (b, a)`
-	static if(language==silq){ // TODO: replace hoisting with more general solution
-		auto nacr=sc.aliasedConstReads.length;
-		scope(exit) if(sc.aliasedConstReads.length>nacr) sc.aliasedConstReads.length=nacr;
-		if(sc.allowsLinear&&!sc.getWithTransBody()&&!sc.getWithTransConsumption()&&!sc.getAliasedConstReadHoistingScope()&&containsCollidingDefineOrAssign(ce)){
-			sc.aliasedConstReadHoisting=true;
-			sc.aliasedConstReadStmt=ce;
-			sc.aliasedConstReadFlags=cast(int)flags;
-			scope(exit){
-				sc.aliasedConstReadHoisting=false;
-				sc.aliasedConstReadStmt=null;
-			}
-			auto r=expectDefineOrAssignSemantic(ce,sc,flags,resetConst);
-			return wrapAliasedConstReadDefs(r,ce,sc);
-		}
+static if(language==silq)
+bool canHoistAliasedConstReads(Scope sc){
+	return sc.allowsLinear&&!sc.getWithTransBody()&&!sc.getWithTransConsumption()&&!sc.getAliasedConstReadHoistingScope();
+}
+static if(language==silq)
+Expression hoistingAliasedConstReads(Expression stm,Scope sc,ref StmFlags flags,lazy bool colliding,scope Expression delegate() analyze,bool* hoisted=null){ // TODO: replace hoisting with more general solution
+	auto nacr=sc.aliasedConstReads.length;
+	scope(exit) if(sc.aliasedConstReads.length>nacr) sc.aliasedConstReads.length=nacr;
+	if(!(canHoistAliasedConstReads(sc)&&colliding)) return analyze();
+	if(hoisted) *hoisted=true;
+	sc.aliasedConstReadHoisting=true;
+	sc.aliasedConstReadStmt=stm;
+	sc.aliasedConstReadFlags=cast(int)flags;
+	scope(exit){
+		sc.aliasedConstReadHoisting=false;
+		sc.aliasedConstReadStmt=null;
 	}
-	return expectDefineOrAssignSemantic(ce,sc,flags,resetConst);
+	return wrapAliasedConstReadDefs(analyze(),stm,sc);
+}
+Expression statementSemanticImpl(CommaExp ce,Scope sc,ref StmFlags flags,bool resetConst=true){
+	static if(language==silq){
+		if(auto r=parenthesizeAssignment(ce,sc,flags,resetConst)) return r; // e.g., `a, b = b, a` instead of `(a, b) := (b, a)`
+		return hoistingAliasedConstReads(ce,sc,flags,containsCollidingDefineOrAssign(ce),()=>expectDefineOrAssignSemantic(ce,sc,flags,resetConst));
+	}else return expectDefineOrAssignSemantic(ce,sc,flags,resetConst);
 }
 Expression statementSemanticImpl(DefineExp de,Scope sc,ref StmFlags flags,bool resetConst=true){
-	static if(language==silq){ // TODO: replace hoisting with more general solution
-		auto nacr=sc.aliasedConstReads.length;
-		scope(exit) if(sc.aliasedConstReads.length>nacr) sc.aliasedConstReads.length=nacr;
-		if(sc.allowsLinear&&!sc.getWithTransBody()&&!sc.getWithTransConsumption()&&!sc.getAliasedConstReadHoistingScope()&&containsIndexLookup(de.e1)&&containsIndexLookup(de.e2)){
-			sc.aliasedConstReadHoisting=true;
-			sc.aliasedConstReadStmt=de;
-			sc.aliasedConstReadFlags=cast(int)flags;
-			scope(exit){
-				sc.aliasedConstReadHoisting=false;
-				sc.aliasedConstReadStmt=null;
-			}
-			auto r=defineSemantic(de,sc,flags,resetConst:resetConst);
-			return wrapAliasedConstReadDefs(r,de,sc);
-		}
-	}
-	auto r=defineSemantic(de,sc,flags,resetConst:resetConst);
-	static if(language==silq) if(de.decays) if(auto id=cast(Identifier)de.e1) if(auto vd=cast(VarDecl)id.meaning) vd.decayed=!vd.vtype||vd.vtype.isClassical(); // (as for the decay itself, see `decayTypeMentions`)
-	return r;
+	static if(language==silq){
+		bool hoisted=false;
+		auto r=hoistingAliasedConstReads(de,sc,flags,containsIndexLookup(de.e1)&&containsIndexLookup(de.e2),()=>defineSemantic(de,sc,flags,resetConst:resetConst),&hoisted);
+		if(!hoisted&&de.decays) if(auto id=cast(Identifier)de.e1) if(auto vd=cast(VarDecl)id.meaning) vd.decayed=!vd.vtype||vd.vtype.isClassical(); // (as for the decay itself, see `decayTypeMentions`)
+		return r;
+	}else return defineSemantic(de,sc,flags,resetConst:resetConst);
 }
 Expression statementSemanticImpl(AAssignExp ae,Scope sc,ref StmFlags flags,bool resetConst=true){
-	static if(language==silq) // TODO: replace hoisting with more general solution
-	if(!cast(AssignExp)ae){
-		auto nacr=sc.aliasedConstReads.length;
-		scope(exit) if(sc.aliasedConstReads.length>nacr) sc.aliasedConstReads.length=nacr;
-		if(sc.allowsLinear&&!sc.getWithTransBody()&&!sc.getWithTransConsumption()&&!sc.getAliasedConstReadHoistingScope()&&containsIndexLookup(ae.e1)&&containsIndexLookup(ae.e2)){
-			sc.aliasedConstReadHoisting=true;
-			sc.aliasedConstReadStmt=ae;
-			sc.aliasedConstReadFlags=cast(int)flags;
-			scope(exit){
-				sc.aliasedConstReadHoisting=false;
-				sc.aliasedConstReadStmt=null;
-			}
-			auto r=assignSemantic(ae,sc,flags);
-			return wrapAliasedConstReadDefs(r,ae,sc);
-		}
-	}
+	static if(language==silq) if(!cast(AssignExp)ae&&canHoistAliasedConstReads(sc)&&containsIndexLookup(ae.e1)&&containsIndexLookup(ae.e2))
+		return hoistingAliasedConstReads(ae,sc,flags,true,()=>assignSemantic(ae,sc,flags));
 	return assignSemantic(ae,sc,flags);
 }
 
