@@ -4118,16 +4118,6 @@ void markCallerTainted(Scope sc,FunctionDef speculativeFd){
 }
 
 template defineLhsSemanticImpls(bool isPresemantic){
-Expression defineLhsSemanticImpl(CompoundDecl cd,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(cd,context); // TODO: get rid of this case
-}
-Expression defineLhsSemanticImpl(CompoundExp ce,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(ce,context); // TODO: get rid of this case?
-}
-Expression defineLhsSemanticImpl(CommaExp ce,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(ce,context); // TODO: get rid of this case?
-}
-
 
 CompoundExp branchBlockSemanticLhs(CompoundExp branch, DefineLhsContext context, bool quantumControl){
 
@@ -4225,13 +4215,6 @@ Expression defineLhsSemanticImpl(IteExp ite,DefineLhsContext context){ // TODO: 
 	return ite;
 }
 
-Expression defineLhsSemanticImpl(AssertExp ae,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ae,context);
-}
-
-Expression defineLhsSemanticImpl(LiteralExp lit,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(lit,context);
-}
 Expression defineLhsSemanticImpl(LetExp let,DefineLhsContext context){
 	if(auto fwd=let.isForward(false)) return defineLhsSemantic!isPresemantic(fwd,context);
 	static if(language==silq){
@@ -4249,12 +4232,6 @@ Expression defineLhsSemanticImpl(LambdaExp le,DefineLhsContext context){
 	return defineLhsSemanticImplUnsupported(le,context);
 }
 
-Expression defineLhsSemanticImpl(FunctionDef fd,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(fd,context); // TODO: get rid of this case
-}
-Expression defineLhsSemanticImpl(ReturnExp re,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(re,context); // TODO: get rid of this case
-}
 static if(language==silq)
 Expression defineLhsSemanticImpl(CallExp ce,DefineLhsContext context){
 	if(isLhsMove(ce,context.sc)) return defineLhsSemantic!isPresemantic(ce.arg,context); // (e.g., in an argument of a reversed call that the reversal defines, `X(move(q)):=r`, see `unwrapLhsMoves`)
@@ -4770,101 +4747,6 @@ Expression defineLhsSemanticImpl(TypeAnnotationExp tae,DefineLhsContext context)
 	// TODO: need to do anything else?
 }
 
-Expression defineLhsSemanticImpl(OpenExp oe,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(oe,context);
-}
-Expression defineLhsSemanticImpl(UPlusExp upe,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(upe,context);
-}
-Expression defineLhsSemanticImpl(UMinusExp ume,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ume,context);
-}
-Expression defineLhsSemanticImpl(UNotExp une,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(une,context);
-}
-Expression defineLhsSemanticImpl(UBitNotExp ubne,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ubne,context);
-}
-
-static if(language==silq)
-Expression defineLhsSemanticImpl(UnaryExp!(Tok!"const") ce,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(ce,context);
-}
-static if(language==silq)
-Expression defineLhsSemanticImpl(UnaryExp!(Tok!"moved") ce,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(ce,context);
-}
-
-Expression defineLhsSemanticImpl(AddExp ae,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ae,context);
-}
-Expression defineLhsSemanticImpl(SubExp se,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(se,context);
-}
-Expression defineLhsSemanticImpl(NSubExp nse,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(nse,context);
-}
-Expression defineLhsSemanticImpl(MulExp me,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(me,context);
-}
-Expression defineLhsSemanticImpl(DivExp de,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(de,context);
-}
-Expression defineLhsSemanticImpl(IDivExp ide,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ide,context);
-}
-Expression defineLhsSemanticImpl(ModExp me,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(me,context);
-}
-Expression defineLhsSemanticImpl(PowExp pe,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(pe,context);
-}
-Expression defineLhsSemanticImpl(BitOrExp boe,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(boe,context);
-}
-Expression defineLhsSemanticImpl(BitXorExp bxe,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(bxe,context);
-}
-Expression defineLhsSemanticImpl(BitAndExp bae,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(bae,context);
-}
-
-Expression defineLhsSemanticImpl(AndThenExp ae,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ae,context);
-}
-Expression defineLhsSemanticImpl(OrElseExp oe,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(oe,context);
-}
-
-Expression defineLhsSemanticImpl(OrExp oe,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(oe,context);
-}
-Expression defineLhsSemanticImpl(XorExp xe,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(xe,context);
-}
-Expression defineLhsSemanticImpl(AndExp ae,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ae,context);
-}
-
-Expression defineLhsSemanticImpl(LtExp le,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(le,context);
-}
-Expression defineLhsSemanticImpl(LeExp le,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(le,context);
-}
-Expression defineLhsSemanticImpl(GtExp ge,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ge,context);
-}
-Expression defineLhsSemanticImpl(GeExp ge,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(ge,context);
-}
-Expression defineLhsSemanticImpl(EqExp eq,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(eq,context);
-}
-Expression defineLhsSemanticImpl(NeqExp neq,DefineLhsContext context){
-	return defineLhsSemanticImplLifted(neq,context);
-}
-
 Expression defineLhsSemanticImpl(CatExp ce,DefineLhsContext context){
 	auto sc=context.sc;
 	static if(isPresemantic){
@@ -5056,52 +4938,21 @@ Expression defineLhsSemanticImpl(WildcardExp e,DefineLhsContext context){
 	return e;
 }
 
-Expression defineLhsSemanticImpl(TypeofExp ty,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(ty,context);
+alias liftedLhsKinds=AliasSeq!(
+	AssertExp,LiteralExp,OpenExp,UPlusExp,UMinusExp,UNotExp,UBitNotExp,
+	AddExp,SubExp,NSubExp,MulExp,DivExp,IDivExp,ModExp,PowExp,BitOrExp,BitXorExp,BitAndExp,
+	AndThenExp,OrElseExp,OrExp,XorExp,AndExp,LtExp,LeExp,GtExp,GeExp,EqExp,NeqExp
+);
+Expression defineLhsSemanticImpl(T)(T e,DefineLhsContext context)if(isOneOf!(T,liftedLhsKinds)){
+	return defineLhsSemanticImplLifted(e,context);
 }
-Expression defineLhsSemanticImpl(BinaryExp!(Tok!"×") pr,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(pr,context);
-}
-Expression defineLhsSemanticImpl(BinaryExp!(Tok!"→") ex,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(ex,context);
-}
-Expression defineLhsSemanticImpl(ClassicalTy e,DefineLhsContext context){
+alias unsupportedLhsKinds=AliasSeq!( // (the other kinds that are not dispatched, e.g., `CompoundExp`, are unsupported by default)
+	CommaExp,TypeofExp,BinaryExp!(Tok!"×"),BinaryExp!(Tok!"→"),
+	ClassicalTy,TupleTy,ArrayTy,VectorTy,ProductTy,VariadicTy,UnionTy,TypeTy,QNumericTy,BottomTy,NumericTy,StringTy
+);
+Expression defineLhsSemanticImpl(T)(T e,DefineLhsContext context)if(isOneOf!(T,unsupportedLhsKinds)){
 	return defineLhsSemanticImplDefault(e,context);
 }
-Expression defineLhsSemanticImpl(TupleTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(ArrayTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(VectorTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(ProductTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(VariadicTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(UnionTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(TypeTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(QNumericTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(BottomTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(NumericTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-Expression defineLhsSemanticImpl(StringTy e,DefineLhsContext context){
-	return defineLhsSemanticImplDefault(e,context);
-}
-
 
 Expression defineLhsSemanticImplLifted(Expression e,DefineLhsContext context){
 	if(auto slc=cast(SliceExp)e) return defineLhsSemanticImpl(slc,context);
