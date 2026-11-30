@@ -2998,7 +2998,7 @@ struct LoopIterations{
 			if(cast(FunctionScope)s) break;
 			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody&&bs.speculative) outer=true;
 		}
-		foreach(x;bdy.subexpressions) if(isLoopStatement(x)) nested=true;
+		foreach(x;bdy.subexpressions) if(isLoopStatement(x)){ nested=true; break; }
 	}
 	void setup(BlockScope lsc){
 		this.lsc=lsc;
@@ -4152,8 +4152,6 @@ Expression defineLhsSemanticImpl(CommaExp ce,DefineLhsContext context){
 
 
 CompoundExp branchBlockSemanticLhs(CompoundExp branch, DefineLhsContext context, bool quantumControl){
-	auto sc = context.sc;
-	auto restriction_ = quantumControl ? Annotation.mfree : Annotation.none;
 
 	assert(branch.s.length == 1);
 	branch.s[0] = branchSemanticLhs(branch.s[0], DefineLhsContext(expSemContext(branch.blscope_, context.expSem.constResult, context.expSem.inType), context.erroneousInitializer, context.assignment, context.type, context.initializer), quantumControl);
@@ -4168,7 +4166,6 @@ CompoundExp branchBlockSemanticLhs(CompoundExp branch, DefineLhsContext context,
 }
 
 Expression branchSemanticLhs(Expression branch,DefineLhsContext context,bool quantumControl){ // TODO: actually introduce a bottom type?
-	auto sc=context.sc;
 	if(quantumControl){
 		if(context.type&&context.type.hasClassicalComponent()){
 			if(auto qtype=context.type.getQuantum()){
@@ -7003,7 +7000,7 @@ bool isNonConstDecl(Declaration decl,Scope sc,bool allowComponentConstBlocks=fal
 	return true;
 }
 
-bool checkNonConstDecl(string action,string continuous)(Declaration meaning,Location loc,Scope sc,bool allowComponentConstBlocks=false,bool allowRecomputable=false){ // TODO: also use this for variables that were originally forgettable
+bool checkNonConstDecl(string action,Declaration meaning,Location loc,Scope sc,bool allowComponentConstBlocks=false,bool allowRecomputable=false){ // TODO: also use this for variables that were originally forgettable
 	if(!meaning) return false;
 	if(isNonConstDecl(meaning,sc,allowComponentConstBlocks,allowRecomputable)) return true;
 	if(!meaning.isSemError()){
@@ -7025,7 +7022,7 @@ Expression typeForDeclAnalyzing(Declaration meaning){ // (analyzes a top-level d
 
 bool checkAssignable(Declaration meaning,Location loc,Scope sc,bool isReversible,bool allowComponentConstBlocks=false){
 	if(!meaning||meaning.isSemError()) return false;
-	if(!checkNonConstDecl!("assign to","assigning to")(meaning,loc,sc,allowComponentConstBlocks,true))
+	if(!checkNonConstDecl("assign to",meaning,loc,sc,allowComponentConstBlocks,true))
 		return false;
 	static if(language==silq) if(consumesOutsideType(meaning,sc.letTypeBoundary())){ // (the assignment consumes the previous value)
 		sc.error(format("cannot consume `%s` in a type",meaning.name),loc);
@@ -9339,8 +9336,6 @@ Expression conditionSemantic(bool allowQuantum=false)(Expression parent, Express
 }
 
 CompoundExp branchBlockSemantic(CompoundExp branch, ExpSemContext context, bool quantumControl){
-	auto sc = context.sc;
-	auto restriction_ = quantumControl ? Annotation.mfree : Annotation.none;
 
 	assert(branch.s.length == 1);
 	branch.s[0] = branchSemantic(branch.s[0], context.nestScope(branch.blscope_, context.constResult), quantumControl);
@@ -9353,7 +9348,6 @@ CompoundExp branchBlockSemantic(CompoundExp branch, ExpSemContext context, bool 
 }
 
 Expression branchSemantic(Expression branch,ExpSemContext context,bool quantumControl){ // TODO: actually introduce a bottom type?
-	auto sc=context.sc;
 	branch=expressionSemantic(branch,context);
 	if(quantumControl){
 		if(branch.type&&branch.type.hasClassicalComponent()){
@@ -9821,7 +9815,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 			id.sstate=SemState.started;
 			DeadDecl[] failures;
 			if(auto meaning=sc.lookup(id,false,true,Lookup.probing,&failures)){
-				/+if(!checkNonConstDecl!("forget","forgetting")(meaning,id.loc,sc)) // TODO: improve diagnostic
+				/+if(!checkNonConstDecl("forget",meaning,id.loc,sc)) // TODO: improve diagnostic
 				 return false;+/
 				static if(language==silq) if(auto crepls=sc.versionComponentReplacements(meaning)){ // (as for other uses of the aggregate, e.g., `forget(x)` within `x[i]:=let { … } in …`)
 					if(!meaning.isSemError()){
@@ -9921,7 +9915,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 			if(!id) return;
 			auto meaning=id.meaning;
 			if(!meaning) return;
-			if(!checkNonConstDecl!("forget","forgetting")(meaning,id.loc,sc)){
+			if(!checkNonConstDecl("forget",meaning,id.loc,sc)){
 				fe.setSemError();
 				return;
 			}
