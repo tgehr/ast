@@ -18,8 +18,7 @@ Id freshName(){ // TODO: improve mechanism for generating temporaries
 	return Id.intern(text("__tmp",freshNameCounter++));
 }
 Identifier temporaryIdentifier(Id name,Location loc){
-	auto id=new Identifier(name);
-	id.loc=loc;
+	auto id=mk!Identifier(loc,name);
 	id.isTemporary=true;
 	return id;
 }
@@ -35,8 +34,7 @@ private Expression getPreludeTy(string name,Expression arg,bool isClassical,Loca
 	auto sym=getPreludeSymbol(name,loc,isc);
 	if(!sym.isSemCompleted()) return null;
 	sym.constLookup=true;
-	auto ce=new CallExp(sym,arg,true,isClassical);
-	ce.loc=loc;
+	auto ce=mk!CallExp(loc,sym,arg,true,isClassical);
 	ce.type=isClassical?ctypeTy:qtypeTy;
 	ce.constLookup=true;
 	ce.setSemEvaluated();
@@ -60,8 +58,7 @@ Identifier getDup(Location loc,Scope isc){
 
 Expression getTypedDup(Expression ty, Location loc, Scope isc){
 	assert(ty);
-	auto r=new CallExp(getDup(loc, isc), ty, true, false);
-	r.loc = loc;
+	auto r=mk!CallExp(loc,getDup(loc, isc), ty, true, false);
 	r.type = funTy([true], ty, ty, false, false, Annotation.qfree, true);
 	r.sstate = SemState.completed;
 	return r;
@@ -70,15 +67,13 @@ Expression getTypedDup(Expression ty, Location loc, Scope isc){
 Expression dupExp(Expression e, Location loc, ExpSemContext context){
 	static if(language==silq){
 		if(e.isSemCompleted()) {
-			auto r=new CallExp(getTypedDup(e.type, loc, context.sc), e, false, false);
-			r.loc = loc;
+			auto r=mk!CallExp(loc,getTypedDup(e.type, loc, context.sc), e, false, false);
 			r.type = e.type;
 			r.constLookup = context.constResult!=ConstResult.no;
 			r.setSemCompleted();
 			return r;
 		}
-		auto r=new CallExp(getDup(loc, context.sc),e,false,false);
-		r.loc = loc;
+		auto r=mk!CallExp(loc,getDup(loc, context.sc),e,false,false);
 		return r;
 	}else return e;
 }
@@ -146,10 +141,8 @@ void declareParameters(P)(Expression parent,bool isSquare,P[] params,Scope sc)if
 }
 
 VarDecl addVar(Id name,Expression ty,Location loc,Scope sc,Expression typeSource=null){ // (`typeSource`: for diagnostics, see `VarDecl.typeSource`)
-	auto id=new Identifier(name);
-	id.loc=loc;
-	auto var=new VarDecl(id);
-	var.loc=loc;
+	auto id=mk!Identifier(loc,name);
+	auto var=mk!VarDecl(loc,id);
 	var.vtype=ty;
 	var.typeSource=typeSource;
 	if(var.vtype){
@@ -165,8 +158,7 @@ void prepareFunctionDef(FunctionDef fd,Scope sc){
 	if(!fsc) return;
 	if(fd.body_&&!fd.body_.blscope_) fd.body_.blscope_=new BlockScope(fsc);
 	if(auto dsc=isInDataScope(sc)){
-		auto id=new Identifier(dsc.decl.name.name);
-		id.loc=dsc.decl.loc;
+		auto id=mk!Identifier(dsc.decl.loc,dsc.decl.name.name);
 		id.meaning=dsc.decl;
 		id=cast(Identifier)expressionSemantic(id, ExpSemContext.forType(sc));
 		assert(!!id);
@@ -206,10 +198,8 @@ void prepareFunctionDef(FunctionDef fd,Scope sc){
 			auto thisVar=addVar(Id.s!"this",ctxty,fd.loc,fd.body_.blscope_); // the `this` variable
 			fd.thisVar=thisVar;
 			if(!fd.body_.s.length||!cast(ReturnExp)fd.body_.s[$-1]){
-				auto thisid=new Identifier(thisVar.getName);
-				thisid.loc=fd.loc;
-				auto rete=new ReturnExp(thisid); // (analyzed together with the constructor body)
-				rete.loc=thisid.loc;
+				auto thisid=mk!Identifier(fd.loc,thisVar.getName);
+				auto rete=mk!ReturnExp(thisid.loc,thisid); // (analyzed together with the constructor body)
 				fd.body_.s~=rete;
 			}
 		}else{
@@ -282,8 +272,7 @@ Expression presemantic(Declaration expr,Scope sc){
 				switch(fd.getName){
 					case "invQImpl":
 						// capture c:
-						auto id=new Identifier("c");
-						id.loc=fd.loc;
+						auto id=mk!Identifier(fd.loc,"c");
 						expressionSemantic(id,expSemContext(fsc,ConstResult.yes,InType.no,InConst.yes));
 						break;
 					default: break;
@@ -370,8 +359,7 @@ VarDecl declareVariable(Identifier id,Scope sc,bool forceInsert,ref bool success
 			vd=vd2;
 	}
 	if(!vd){
-		auto nid=new Identifier(id.name);
-		nid.loc=id.loc;
+		auto nid=mk!Identifier(id.loc,id.name);
 		vd=new VarDecl(nid);
 		vd.loc=id.loc;
 		vd.setTemporary(id.isTemporary);
@@ -590,8 +578,7 @@ Expression makeDeclaration(Expression expr,ref bool success,Scope sc,bool ignore
 	}
 	if(auto tae=cast(TypeAnnotationExp)expr){
 		if(auto id=cast(Identifier)tae.e){
-			auto vd=new VarDecl(id);
-			vd.loc=tae.loc;
+			auto vd=mk!VarDecl(tae.loc,id);
 			vd.dtype=expressionSemantic(tae.t, ExpSemContext.forType(sc));
 			vd.vtype=typeSemantic(vd.dtype, sc);
 			vd.loc=id.loc;
@@ -1007,8 +994,7 @@ string isPrimitiveCall(Expression e){
 }
 
 Identifier getPreludeSymbol(string name,Location loc,Scope isc){
-	auto res=new Identifier(name);
-	res.loc=loc;
+	auto res=mk!Identifier(loc,name);
 	res.scope_=isc;
 	res.meaning=getPreludeScope(isc.handler, loc).lookup(res,false,false,Lookup.constant,null);
 	if(cast(DeadDecl)res.meaning) res.meaning=null;
@@ -1030,8 +1016,7 @@ Expression getDistribution(Location loc,Scope sc){
 
 static if(language==psi)
 Expression distributionTy(Expression base,Scope sc){
-	auto ce=new CallExp(getDistribution(base.loc,sc),base,true,true);
-	ce.loc=base.loc;
+	auto ce=mk!CallExp(base.loc,getDistribution(base.loc,sc),base,true,true);
 	return typeSemantic(expressionSemantic(ce,ExpSemContext.forType(sc)),sc);
 }
 
@@ -1202,8 +1187,7 @@ Expression statementSemanticImpl(IndexExp idx,Scope sc,ref StmFlags flags,bool r
 	auto context=expSemContext(sc,ConstResult.yes,InType.no);
 	idx.e=expressionSemantic(idx.e,context.nestIndexed);
 	if(auto ft=cast(FunTy)idx.e.type){
-		auto ce=new CallExp(idx.e,idx.a,true,false);
-		ce.loc=idx.loc;
+		auto ce=mk!CallExp(idx.loc,idx.e,idx.a,true,false);
 		return callSemantic(ce,context.nestConst);
 	}else return statementSemanticImplDefault(idx,sc,flags,resetConst);
 }
@@ -1313,8 +1297,7 @@ Expression openedAsArray(Expression rhs,bool openedArray,ExpSemContext context){
 	if(!openedArray||rhs.isSemError()) return rhs;
 	auto vt=cast(VectorTy)rhs.type;
 	if(!vt) return rhs;
-	auto tae=new TypeAnnotationExp(rhs,arrayTy(vt.next),TypeAnnotationType.annotation);
-	tae.loc=rhs.loc;
+	auto tae=mk!TypeAnnotationExp(rhs.loc,rhs,arrayTy(vt.next),TypeAnnotationType.annotation);
 	return expressionSemantic(tae,context);
 }
 static if(language==silq)
@@ -1378,8 +1361,7 @@ void bindExitWitnesses(DefineExp be,Expression type){ // (the call of the functi
 	be.witnessNames=names;
 	be.carriedWitnesses=names.map!(n=>be.exitWitnessesCarried[be.exitWitnesses.countUntil(n)]).array;
 	foreach(ref e;tpl.e) if(auto id=cast(Identifier)e) if(names.canFind(id.id)){ // (a classical temporary, which is forgotten)
-		auto t=new Identifier(freshName());
-		t.loc=id.loc;
+		auto t=mk!Identifier(id.loc,freshName());
 		e=t;
 	}
 }
@@ -1387,8 +1369,7 @@ static if(language==silq)
 Identifier declareWitness(Id name,Expression dom,Location loc,Scope sc,bool carried=false){ // (a `const` local for the witness of an opened value; `carried`: a variable of the program, see `DefineExp.carriedWitnesses`)
 	auto id=temporaryIdentifier(name,loc);
 	id.isTemporary=!carried;
-	auto vd=new VarDecl(id);
-	vd.loc=loc;
+	auto vd=mk!VarDecl(loc,id);
 	vd.setTemporary(!carried);
 	vd.vtype=dom;
 	vd.isConst_=!carried;
@@ -1399,8 +1380,7 @@ Identifier declareWitness(Id name,Expression dom,Location loc,Scope sc,bool carr
 }
 static if(language==silq)
 Identifier witnessUse(VarDecl vd,Scope sc){
-	auto use=new Identifier(vd.getId);
-	use.loc=vd.loc;
+	auto use=mk!Identifier(vd.loc,vd.getId);
 	use.meaning=vd;
 	use.scope_=sc;
 	use.type=vd.vtype;
@@ -1436,8 +1416,7 @@ private bool opensInType(Scope sc){ // (in the block of a `let` expression, whos
 static if(language==silq)
 Expression openOperand(Expression e,ExpSemContext context,bool arrays=false){ // (an operand of a union type, or an array with `arrays`, is used as a value of its member, see `OpenExp`)
 	if(context.inType&&!opensInType(context.sc)||!e.isSemCompleted()||!e.type||!cast(UnionTy)e.type&&!(arrays&&cast(ArrayTy)e.type)) return e;
-	auto oe=new OpenExp(e);
-	oe.loc=e.loc;
+	auto oe=mk!OpenExp(e.loc,e);
 	oe.declares=false; // (unless it is not a `const` parameter with witnesses)
 	return expressionSemantic(oe,context);
 }
@@ -1519,8 +1498,7 @@ Expression witnessParts(Expression e,ExpSemContext context,Id name){ // (the par
 			return tae;
 		}
 	}
-	auto oe=new OpenExp(e);
-	oe.loc=e.loc;
+	auto oe=mk!OpenExp(e.loc,e);
 	oe.scalar=true;
 	auto id=cast(Identifier)e;
 	oe.witnessNames=[witnessName(id?id.id:name)];
@@ -1577,8 +1555,7 @@ private bool openWithKnownWitnesses(OpenExp oe,Scope sc){ // (the witnesses of a
 	if(p.scope_.getFunction() is sc.getFunction()) return open(p.witnesses);
 	Identifier[] uses; // (of a parameter of an enclosing function, which a nested function captures)
 	foreach(w;p.witnesses){
-		auto use=new Identifier(w.getId);
-		use.loc=oe.loc;
+		auto use=mk!Identifier(oe.loc,w.getId);
 		auto r=cast(Identifier)expressionSemantic(use,expSemContext(sc,ConstResult.yes,InType.yes));
 		if(!r||r.isSemError()||!r.meaning||r.meaning.canonicalSource !is w.canonicalSource) return false;
 		uses~=r;
@@ -1617,11 +1594,9 @@ bool viewsArrayLength(Parameter p){ // (a classical array parameter `x:τ[]` tha
 }
 static if(language==silq)
 Expression arrayLength(Identifier id,Scope sc,Location loc){ // (`x.length` for a use `id` of `x`, without the view of its type, as in a type, see `arrayLengthView`)
-	auto raw=new Identifier(id.id);
-	raw.loc=loc;
+	auto raw=mk!Identifier(loc,id.id);
 	raw.meaning=id.meaning;
-	auto len=new FieldExp(raw,new Identifier(Id.s!"length"));
-	len.loc=loc;
+	auto len=mk!FieldExp(loc,raw,new Identifier(Id.s!"length"));
 	return expressionSemantic(len,expSemContext(sc,ConstResult.yes,InType.yes));
 }
 static if(language==silq)
@@ -1665,8 +1640,7 @@ void openParameters(FunctionDef fd,FunctionScope fsc){ // (the parameters of uni
 		}else if(!fd.body_.subexpressions.any!(s=>cast(DefineExp)s&&(cast(DefineExp)s).witnessNames==p.witnessNames)){ // (not again in a copy of an analyzed function, whose body has it, also in a nested statement, e.g., a function within the body of a loop that `--remove-loops` copies: its copy would open the array again with the same witness)
 			auto lhs=new Identifier(p.name.id), rhs=new Identifier(p.name.id); // (as written, e.g., not `b'` where a nested function renames `b`)
 			lhs.loc=rhs.loc=p.loc;
-			auto de=new DefineExp(lhs,rhs);
-			de.loc=p.loc;
+			auto de=mk!DefineExp(p.loc,lhs,rhs);
 			de.witnessNames=p.witnessNames;
 			definitions~=de;
 		}
@@ -1688,14 +1662,12 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 	}
 	auto id=cast(Identifier)lhs;
 	if(!id||id.meaning) return null;
-	auto probe=new Identifier(id.id);
-	probe.loc=id.loc;
+	auto probe=mk!Identifier(id.loc,id.id);
 	auto decl=cast(VarDecl)sc.lookup(probe,false,true,Lookup.probing,null);
 	if(!decl||decl.isConst||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()||!cast(UnionTy)typeForDecl(decl)) return null;
 	auto lhsId=new Identifier(id.id), rhsId=new Identifier(id.id);
 	lhsId.loc=rhsId.loc=id.loc;
-	auto open=new AssignExp(lhsId,rhsId);
-	open.loc=id.loc;
+	auto open=mk!AssignExp(id.loc,lhsId,rhsId);
 	auto r=new CompoundExp([statementSemantic(open,sc,flags,resetConst)]);
 	r.loc=e.loc;
 	r.s~=statementSemantic(e,sc,flags,resetConst);
@@ -1810,14 +1782,12 @@ Expression[] decayTypeMentions(Expression e,Scope sc,ref StmFlags flags,bool res
 	Expression[] r;
 	foreach(id;targets){
 		if(id.meaning) continue;
-		auto probe=new Identifier(id.id);
-		probe.loc=id.loc;
+		auto probe=mk!Identifier(id.loc,id.id);
 		if(auto decl=cast(VarDecl)sc.lookup(probe,false,true,Lookup.probing,null))
 			r~=decayDependents(decl,id.loc,sc,flags,resetConst,assigned);
 	}
 	foreach(id;closureUpdates(e)){ // (the closures of the statement consume the variables from outside that they update by capturing them, see `Scope.addCapture`)
-		auto probe=new Identifier(id.id);
-		probe.loc=id.loc;
+		auto probe=mk!Identifier(id.loc,id.id);
 		if(auto decl=cast(VarDecl)sc.lookup(probe,false,true,Lookup.probing,null))
 			r~=decayDependents(decl,id.loc,sc,flags,resetConst,true);
 	}
@@ -1835,8 +1805,7 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	if(!dependents.length) return [];
 	Expression[] types;
 	bool visible(Declaration d){ // (the current version, not one of an enclosing scope that this one consumed, e.g., in the body of a loop; by its name, which a lowered loop renames, see `Scope.rename`)
-		auto probe=new Identifier(d.name.id);
-		probe.loc=loc;
+		auto probe=mk!Identifier(loc,d.name.id);
 		return sc.lookup(probe,false,true,Lookup.probing,null) is d;
 	}
 	Declaration[] decaying; // (a quantum one only where the code after the update mentions it or where it cannot be forgotten at its last use: otherwise, it is forgotten early there, which is the same uncomputation, see `Scope.tryUncomputeTypeDependents`)
@@ -1856,19 +1825,15 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	Expression variables(){
 		Expression[] ids;
 		foreach(d;decaying){
-			auto x=new Identifier(d.name.id);
-			x.loc=loc;
+			auto x=mk!Identifier(loc,d.name.id);
 			ids~=x;
 		}
 		if(ids.length==1) return ids[0];
-		auto tpl=new TupleExp(ids);
-		tpl.loc=loc;
+		auto tpl=mk!TupleExp(loc,ids);
 		return tpl;
 	}
-	auto rhs=new TypeAnnotationExp(variables(),packed,TypeAnnotationType.annotation);
-	rhs.loc=loc;
-	auto decay=new DefineExp(variables(),rhs);
-	decay.loc=loc;
+	auto rhs=mk!TypeAnnotationExp(loc,variables(),packed,TypeAnnotationType.annotation);
+	auto decay=mk!DefineExp(loc,variables(),rhs);
 	auto r=statementSemantic(decay,sc,flags,resetConst);
 	void mark(Expression e){
 		if(auto v=cast(Identifier)e){ if(auto vd=cast(VarDecl)v.meaning) vd.decayed=!vd.vtype||vd.vtype.isClassical(); } // (a quantum version is redefined as any other, see `Scope.tryPrepareRedefine`)
@@ -1964,21 +1929,17 @@ Expression lowerNondeterministicType(DefineExp be){ // (`w:=e; t:=uint[w];` for 
 		names[p]=tmp.id;
 		auto init=reevaluationCopy(p);
 		init.loc=locs[i];
-		auto def=new DefineExp(tmp,init);
-		def.loc=locs[i];
+		auto def=mk!DefineExp(locs[i],tmp,init);
 		r~=def;
 	}
 	auto rhs=reevaluationCopy(be.e2,(Expression x){
 		if(x !in names) return cast(Expression)null;
-		auto nid=new Identifier(names[x]);
-		nid.loc=x.loc;
+		auto nid=mk!Identifier(x.loc,names[x]);
 		return cast(Expression)nid;
 	});
-	auto def=new DefineExp(be.e1.copy(),rhs);
-	def.loc=be.loc;
+	auto def=mk!DefineExp(be.loc,be.e1.copy(),rhs);
 	r~=def;
-	auto ce=new CompoundExp(r);
-	ce.loc=be.loc;
+	auto ce=mk!CompoundExp(be.loc,r);
 	return ce;
 }
 
@@ -2004,8 +1965,7 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	static if(language==silq) if(auto never=ite.neverTaken==1?ite.then:ite.neverTaken==2?ite.othw:null) if(never.s.length&&!isFalseAssert(never.s[0])){ // (the statements of the branch that a literal condition never takes do not run: it aborts before them, see `Scope.inUnreachableCode`; an empty one stays as it is, e.g., the `else` branch of `if true { … }`)
 		auto no=LiteralExp.makeBoolean(false);
 		no.loc=never.loc;
-		auto abort=new AssertExp(no);
-		abort.loc=never.loc;
+		auto abort=mk!AssertExp(never.loc,no);
 		never.s=abort~never.s;
 	}
 	ite.then.blscope_.isBranch=ite.othw.blscope_.isBranch=true;
@@ -2106,8 +2066,7 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 							return null;
 						}
 						if(typeForDecl(meaning)!=typeForDecl(id.meaning)) reanalyze=true;
-						auto nid=new Identifier(id.name);
-						nid.loc=id.loc;
+						auto nid=mk!Identifier(id.loc,id.name);
 						nid.meaning=meaning;
 						nid.type=nid.typeFromMeaning;
 						nid.scope_=sc;
@@ -2249,8 +2208,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			if(ret.e.sstate==SemState.initial){
 				auto id=temporaryIdentifier(ret.e.loc);
 				auto id2=id.copy();
-				auto def=new DefineExp(id2,ret.e);
-				def.loc=ret.loc;
+				auto def=mk!DefineExp(ret.loc,id2,ret.e);
 				ret.e=id;
 				with_.bdy.s[$-1]=def;
 				auto r=new CompoundExp([with_,ret]);
@@ -2339,10 +2297,8 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			if(!d||isc.lastUses.canForget(d,false,false)) continue;
 			auto type=typeForDecl(d);
 			if(!type||!type.isClassical()) continue;
-			auto id=new Identifier(local[0]);
-			id.loc=d.loc;
-			auto fe=new ForgetExp(id,null);
-			fe.loc=d.loc;
+			auto id=mk!Identifier(d.loc,local[0]);
+			auto fe=mk!ForgetExp(d.loc,id,null);
 			itrans.s~=statementSemantic(fe,isc,flags);
 			propErr(itrans.s[$-1],itrans);
 		}
@@ -2366,8 +2322,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		foreach(crepl;bodyCrepls)
 			if(crepl.write){
 				if(auto cid=getIdFromIndex(crepl.write)){
-					auto nid=new Identifier(cid.name);
-					nid.loc=crepl.write.loc;
+					auto nid=mk!Identifier(crepl.write.loc,cid.name);
 					if(auto meaning=lookupMeaning(nid,Lookup.probing,sc,false,null)){
 						cid.meaning=meaning;
 						cid.type=cid.typeFromMeaning;
@@ -2511,10 +2466,8 @@ Expression statementSemanticImpl(FunctionDef fd,Scope sc,ref StmFlags flags,bool
 	static if(language==silq) if(fd.name&&!fd.scope_&&sc.getWithTransInverse()){ // (in the inverse of a `with` transformation, a definition of a function that is still defined checks its value, as for a variable)
 		auto decl=sc.lookupHere(fd.name,false,Lookup.probing,null);
 		if(decl&&!cast(DeadDecl)decl&&decl.scope_&&!sc.lastUses.canRedefine(decl)){
-			auto id=new Identifier(fd.name.id);
-			id.loc=fd.name.loc;
-			auto de=new DefineExp(id,functionValue(fd));
-			de.loc=fd.loc;
+			auto id=mk!Identifier(fd.name.loc,fd.name.id);
+			auto de=mk!DefineExp(fd.loc,id,functionValue(fd));
 			return statementSemantic(de,sc,flags,resetConst);
 		}
 	}
@@ -2680,10 +2633,8 @@ DummyAnalysisData prepareDummyAnalysis(Scope sc, Declaration[] candidates){
 	DummyAnalysisData data;
 	if(!candidates.length) return data;
 	foreach(liveDecl;candidates){
-		auto dummyId=new Identifier(freshName());
-		dummyId.loc=liveDecl.loc;
-		auto dummyDecl=new VarDecl(dummyId);
-		dummyDecl.loc=liveDecl.loc;
+		auto dummyId=mk!Identifier(liveDecl.loc,freshName());
+		auto dummyDecl=mk!VarDecl(liveDecl.loc,dummyId);
 		dummyDecl.sstate=SemState.completed;
 		data.dummies[liveDecl]=dummyDecl;
 		auto dep=Dependency(false,SetX!Declaration.init);
@@ -2899,8 +2850,7 @@ Expression anchorLoopConstForgets(Scope sc,Expression loopExp,scope Declaration[
 		decl=cur; // (e.g., the version merged from the path that skips a loop whose body diverges)
 		if(decl.isSemError()) return;
 		if(sc.lastUses.canForget(decl,true,false)) return;
-		auto use=new Identifier(decl.getName);
-		use.loc=loopExp.loc;
+		auto use=mk!Identifier(loopExp.loc,decl.getName);
 		use.scope_=sc;
 		use.meaning=decl;
 		use.constLookup=true;
@@ -3109,26 +3059,19 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	Expression[] uninit;
 	if(auto cnt=fe.aggr.isContainer()){
 		auto cntId=temporaryIdentifier(cnt.loc);
-		auto cde=new DefineExp(cntId,cnt.e);
-		cde.loc=cnt.loc;
+		auto cde=mk!DefineExp(cnt.loc,cntId,cnt.e);
 		init~=cde;
-		auto lenId=new Identifier(freshName());
-		lenId.loc=cnt.loc;
-		auto lengthId=new Identifier(Id.s!"length");
-		lengthId.loc=cnt.loc;
-		auto fld=new FieldExp(cntId.copy(),lengthId);
-		fld.loc=cnt.loc;
-		auto lde=new DefineExp(lenId,fld);
-		lde.loc=cnt.loc;
+		auto lenId=mk!Identifier(cnt.loc,freshName());
+		auto lengthId=mk!Identifier(cnt.loc,Id.s!"length");
+		auto fld=mk!FieldExp(cnt.loc,cntId.copy(),lengthId);
+		auto lde=mk!DefineExp(cnt.loc,lenId,fld);
 		init~=lde;
 		auto tpl=new TupleExp([sourceVar]);
 		tpl.loc=sourceVar.loc;
-		auto upl=new CatExp(tpl,cntId.copy());
-		upl.loc=sourceVar.loc;
+		auto upl=mk!CatExp(sourceVar.loc,tpl,cntId.copy());
 		auto cntUse=cntId.copy();
 		cntUse.moved=true;
-		auto upd=new DefineExp(upl,cntUse);
-		upd.loc=sourceVar.loc;
+		auto upd=mk!DefineExp(sourceVar.loc,upl,cntUse);
 		prologue~=upd;
 		fe.var=new Identifier(freshName());
 		fe.var.loc=sourceVar.loc;
@@ -3148,8 +3091,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 			rest=new TypeAnnotationExp(cntFin,arrayTy(ety),TypeAnnotationType.annotation);
 			rest.loc=cnt.loc;
 		}
-		auto uid=new DefineExp(uil,rest);
-		uid.loc=cnt.loc;
+		auto uid=mk!DefineExp(cnt.loc,uil,rest);
 		uninit~=uid;
 		auto left=LiteralExp.makeInteger(0);
 		left.loc=cnt.loc;
@@ -3161,8 +3103,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 		Expression value=varId;
 		if(sourceVar is fe.var) value=dupExp(varId,varId.loc,context); // (the loop variable remains available, e.g., for reversal)
 		else varId.moved=true;
-		auto pde=new DefineExp(fe.pattern,value);
-		pde.loc=fe.pattern.loc;
+		auto pde=mk!DefineExp(fe.pattern.loc,fe.pattern,value);
 		prologue~=pde;
 		fe.pattern=null;
 		sourceVar=null;
@@ -3175,18 +3116,15 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 		Expression[] cont;
 		static if(language==silq) if(shouldLowerLoop(sc)) cont=sc.loopContinuation.take(fe); // follows the desugared range loop (where it is lowered, as for the other loops: e.g., not in stage 1 of the early-return elimination, which records the variables after the loop, see `erpAfterStatement`)
 		auto s=init~fe~uninit~cont;
-		auto ce=new CompoundExp(s);
-		ce.loc=fe.loc;
+		auto ce=mk!CompoundExp(fe.loc,s);
 		auto r=statementSemanticImpl(ce,sc,flags,resetConst);
 		static if(language==silq) if(cont.length) sc.loopContinuation.absorbedBy=fe;
 		return r;
 	}
 	// Setup the loop variable and scope for one ForExp iteration.
 	void setupForIter(BlockScope fesc){
-		auto id=new Identifier(fe.var.id);
-		id.loc=fe.var.loc;
-		auto vd=new VarDecl(id);
-		vd.loc=fe.var.loc;
+		auto id=mk!Identifier(fe.var.loc,fe.var.id);
+		auto vd=mk!VarDecl(fe.var.loc,id);
 		vd.vtype=erroneousContainer?bottom:fe.aggr.elementType();
 		vd.typeSource=fe;
 		if(!vd.vtype) vd.vtype=ℤt(true);
@@ -3664,8 +3602,7 @@ Expression statementSemantic(Expression e,Scope sc,ref StmFlags flags,bool reset
 		sc.releaseTypeConstBlocks(typeConstBlockSave,resetConst);
 		sc.clearConsumed();
 		if(decays.length){
-			auto r=new CompoundExp(decays~e);
-			r.loc=e.loc;
+			auto r=mk!CompoundExp(e.loc,decays~e);
 			r.type=unit;
 			foreach(x;r.s) propErr(x,r);
 			if(!r.isSemError()) r.setSemCompleted();
@@ -4138,8 +4075,7 @@ Expression branchSemanticLhs(Expression branch,DefineLhsContext context,bool qua
 		if(context.type&&context.type.hasClassicalComponent()){
 			if(auto qtype=context.type.getQuantum()){
 				if(isType(qtype)){
-					auto nbranch=new TypeAnnotationExp(branch,qtype,TypeAnnotationType.annotation);
-					nbranch.loc=branch.loc;
+					auto nbranch=mk!TypeAnnotationExp(branch.loc,branch,qtype,TypeAnnotationType.annotation);
 					branch=nbranch;
 				}
 			}
@@ -4272,8 +4208,7 @@ Expression defineLhsSemanticImpl(CallExp ce,DefineLhsContext context){
 							sc.error(format("cannot call reversed function with return type `%s` with a result type of `%s`",ce.type,context.type),ce.loc);
 							ok=false;
 						}else if(!isForgettableCallLhs(ce)){
-							auto nresult=new TypeAnnotationExp(result,context.type,TypeAnnotationType.coercion);
-							nresult.loc=result.loc;
+							auto nresult=mk!TypeAnnotationExp(result.loc,result,context.type,TypeAnnotationType.coercion);
 							nresult.type=context.type;
 							result=nresult;
 						}
@@ -4301,8 +4236,7 @@ Expression defineLhsSemanticImpl(CallExp ce,DefineLhsContext context){
 			auto handler=sc.handler;
 			handler.suppress++;
 			scope(exit) handler.suppress--;
-			auto use=new Identifier(id.id);
-			use.loc=id.loc;
+			auto use=mk!Identifier(id.loc,id.id);
 			auto consumed=expressionSemantic(use,expSemContext(sc,ConstResult.no,InType.no));
 			foreach(e;consumed.subexpressions) if(auto rid=cast(Identifier)e) rid.erroneousUse=true;
 		}
@@ -4336,10 +4270,8 @@ Expression defineLhsSemanticImpl(Identifier id,DefineLhsContext context){
 		if(!id.isSemError()){
 			bool success=true;
 			if(!id.meaning){
-				auto nid=new Identifier(id.name);
-				nid.loc=id.loc;
-				auto vd=new VarDecl(nid);
-				vd.loc=id.loc;
+				auto nid=mk!Identifier(id.loc,id.name);
+				auto vd=mk!VarDecl(id.loc,nid);
 				vd.setTemporary(id.isTemporary);
 				vd.vtype=context.type;
 				id.meaning=vd;
@@ -4405,8 +4337,7 @@ Expression defineLhsSemanticImpl(IndexExp idx,DefineLhsContext context){
 			if(!call&&!context.assignment&&e is idx&&meaning&&meaning.isSemError()&&!typeForDecl(meaning)) // (error recovery: an erroneous variable without a type may be a function, e.g., `f` in `f[x]:=f[H(1:𝔹)]`, whose reversed call defines `x`, see `makeDeclaration`)
 				call=e.a.freeIdentifiers.any!(x=>!context.sc.lookup(x,false,true,Lookup.probing,null));
 			if(call){ // (a call, e.g., `f[x]:=g[y];`, analyzed as `f(x):=g(y);`, which looks up `f` after the right-hand side)
-				auto ce=new CallExp(id,e.a,true,false);
-				ce.loc=e.loc;
+				auto ce=mk!CallExp(e.loc,id,e.a,true,false);
 				if(context.constResult) return callSemantic(ce,context.expSem);
 				else return callSemantic!isPresemantic(ce,context);
 			}
@@ -4574,8 +4505,7 @@ Expression defineLhsSemanticImpl(IndexExp idx,DefineLhsContext context){
 		return idx;
 	}
 	auto name=context.nameIndex(idx);
-	auto id=new Identifier(name); // TODO: subclass Identifier and give it the original IndexExp?
-	id.loc=idx.loc;
+	auto id=mk!Identifier(idx.loc,name); // TODO: subclass Identifier and give it the original IndexExp?
 	return defineLhsSemantic!isPresemantic(id,context);
 }
 }else{ // language!=silq
@@ -4688,8 +4618,7 @@ Expression defineLhsSemanticImpl(TypeAnnotationExp tae,DefineLhsContext context)
 	}
 	auto initializer=context.initializer;
 	static if(!isPresemantic) if(initializer&&tae.type&&!context.sc.allowsLinear()){ // (the definition is not lowered, so the annotation is applied to the initializer here)
-		auto ninit=new TypeAnnotationExp(initializer,tae.t,tae.annotationType);
-		ninit.loc=tae.loc;
+		auto ninit=mk!TypeAnnotationExp(tae.loc,initializer,tae.t,tae.annotationType);
 		initializer=expressionSemantic(ninit,context.expSem.nestConst);
 		propErr(initializer,tae);
 	}
@@ -4752,8 +4681,7 @@ Expression defineLhsSemanticImpl(CatExp ce,DefineLhsContext context){
 			if(auto vt=cast(VectorTy)rtype){
 				if(l1){
 					if(!l2){
-						auto sub=new NSubExp(vt.num,l1);
-						sub.loc=l1.loc;
+						auto sub=mk!NSubExp(l1.loc,vt.num,l1);
 						sub.type=ℕt(true);
 						sub.setSemCompleted();
 						ntype2=vectorTy(vt.next,sub.eval());
@@ -4762,8 +4690,7 @@ Expression defineLhsSemanticImpl(CatExp ce,DefineLhsContext context){
 				}
 				if(l2){
 					if(!l1){
-						auto sub=new NSubExp(vt.num,l2);
-						sub.loc=l2.loc;
+						auto sub=mk!NSubExp(l2.loc,vt.num,l2);
 						sub.type=ℕt(true);
 						sub.setSemCompleted();
 						ntype1=vectorTy(vt.next,sub.eval());
@@ -4929,8 +4856,7 @@ Expression defineLhsSemanticImplCurrentlyUnsupported(Expression e,DefineLhsConte
 	if(context.type&&context.type==bottom){
 		auto lit=LiteralExp.makeBoolean(false);
 		lit.loc=e.loc;
-		auto r=new AssertExp(lit); // TODO: detect and error out if this makes it past type checking?
-		r.loc=e.loc;
+		auto r=mk!AssertExp(e.loc,lit); // TODO: detect and error out if this makes it past type checking?
 		return defineLhsSemantic!isPresemantic(r,context);
 	}
 	if(!e.isSemError()){
@@ -4944,8 +4870,7 @@ Expression defineLhsSemanticImplUnsupported(Expression e,DefineLhsContext contex
 	if(!e.isSemError()){
 		sc.error("not supported as definition left-hand side",e.loc);
 		if(e.isSemFinal()){ // e.g. a type, which may be shared
-			auto r=new ErrorExp();
-			r.loc=e.loc;
+			auto r=mk!ErrorExp(e.loc);
 			e=r;
 		}
 		e.setSemError();
@@ -5234,13 +5159,11 @@ bool buildIndexReplacements(Scope.DeclProp.ComponentReplacement[][] creplss,Scop
 			id.byRef=true;
 			auto idx=crepl.write.copy();
 			idx.loc=crepl.write.loc;
-			auto read=new BinaryExp!(Tok!":=")(id,moveExp(idx));
-			read.loc=crepl.write.loc;
+			auto read=mk!(BinaryExp!(Tok!":="))(crepl.write.loc,id,moveExp(idx));
 			reads[i]=read;
 		}
 		auto creplsCtx2=sc.moveLocalComponentReplacements(); // TODO: get rid of this
-		auto prologue=new CompoundExp(reads.filter!(read=>!!read).array);
-		prologue.loc=loc;
+		auto prologue=mk!CompoundExp(loc,reads.filter!(read=>!!read).array);
 		prologue=statementSemanticImpl(prologue,sc,flags,resetConst:false);
 		if(prologue.isSemError()){
 			foreach(i,ref crepl;crepls){
@@ -5262,8 +5185,7 @@ bool buildIndexReplacements(Scope.DeclProp.ComponentReplacement[][] creplss,Scop
 		Expression[] writes;
 		foreach_reverse(i,ref crepl;crepls){
 			if(!crepl.write) continue;
-			auto id=new Identifier(crepl.name);
-			id.loc=loc;
+			auto id=mk!Identifier(loc,crepl.name);
 			id.byRef=true;
 			auto idx=crepl.write.copy();
 			propErr(reads[i],idx);
@@ -5273,8 +5195,7 @@ bool buildIndexReplacements(Scope.DeclProp.ComponentReplacement[][] creplss,Scop
 			write.loc=crepl.write.loc;
 			writes~=write;
 		}
-		auto epilogue=new CompoundExp(writes);
-		epilogue.loc=loc;
+		auto epilogue=mk!CompoundExp(loc,writes);
 		epilogues~=epilogue;
 	}
 	return true;
@@ -5533,8 +5454,7 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 			auto tae=cast(TypeAnnotationExp)*p;
 			if(tae&&tae.annotationType!=TypeAnnotationType.annotation){
 				auto id=temporaryIdentifier(tae.loc);
-				auto def=new DefineExp(id,tae);
-				def.loc=tae.loc;
+				auto def=mk!DefineExp(tae.loc,id,tae);
 				*p=new Identifier(id.id);
 				(*p).loc=id.loc;
 				with_.trans.s=with_.trans.s[0..k]~def~with_.trans.s[k..$];
@@ -5671,10 +5591,8 @@ Scope.DeclProp.ComponentReplacement*[] getPatternComponentForgets(DefineExp be,S
 		if(le.forgetPatternVars){
 			foreach(crepl;sc.localComponentReplacements()){
 				if(!crepl.write||crepl.write.isSemError()) continue;
-				auto fid=new Identifier(crepl.name);
-				fid.loc=crepl.write.loc;
-				auto fe=new ForgetExp(fid,null);
-				fe.loc=crepl.write.loc;
+				auto fid=mk!Identifier(crepl.write.loc,crepl.name);
+				auto fe=mk!ForgetExp(crepl.write.loc,fid,null);
 				le.s.s~=fe;
 				if(auto id=getIdFromIndex(crepl.write)){
 					if(id.meaning){
@@ -5764,8 +5682,7 @@ private bool mayHaveSortType(Expression e,Scope sc,bool whole=false){ // (before
 	Declaration probe(Expression e){
 		auto id=cast(Identifier)e;
 		if(!id) return null;
-		auto probe=new Identifier(id.id);
-		probe.loc=id.loc;
+		auto probe=mk!Identifier(id.loc,id.id);
 		return sc.lookup(probe,false,true,Lookup.probing,null);
 	}
 	if(cast(Identifier)e){
@@ -5884,8 +5801,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 					vd.setSemForceError();
 					continue;
 				}
-				auto use=new Identifier(vd.getId);
-				use.loc=id.loc;
+				auto use=mk!Identifier(id.loc,vd.getId);
 				use.meaning=vd;
 				use.scope_=sc;
 				use.constLookup=true;
@@ -6008,8 +5924,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 		}
 	}else{
 		while(auto tae=cast(TypeAnnotationExp)be.e1){
-			auto ntae=new TypeAnnotationExp(be.e2,tae.t,tae.annotationType);
-			ntae.loc=be.e2.loc;
+			auto ntae=mk!TypeAnnotationExp(be.e2.loc,be.e2,tae.t,tae.annotationType);
 			be.e1=tae.e;
 			be.e2=ntae;
 		}
@@ -6252,8 +6167,7 @@ bool guaranteedDifferentValues(Expression e1,Expression e2,Location loc,Scope sc
 	if(isEmpty(e1.type)||isEmpty(e2.type)) return true; // (no values, e.g., the variable of a loop over an erroneous range, see `replaceErroneousContainer`)
 	if(!util.among(e1.type,Bool(true),ℕt(true),ℤt(true))||!util.among(e2.type,Bool(true),ℕt(true),ℤt(true)))
 		return false;
-	Expression neq=new NeqExp(e1,e2);
-	neq.loc=loc;
+	Expression neq=mk!NeqExp(loc,e1,e2);
 	neq=expressionSemantic(neq,expSemContext(sc,ConstResult.yes,inType));
 	assert(neq.isSemCompleted());
 	return neq.eval()==LiteralExp.makeBoolean(1);
@@ -6577,8 +6491,7 @@ Scope.DeclProp.ComponentReplacement[][] unnestComponentReplacements(Scope.DeclPr
 				}
 				auto nname=freshName();
 				curGroup~=Scope.DeclProp.ComponentReplacement(idx,nname);
-				auto id=new Identifier(nname);
-				id.loc=idx.loc;
+				auto id=mk!Identifier(idx.loc,nname);
 				auto nidx=cast(IndexExp)replaceBaseIndex(crepl.write.copy(),id);
 				assert(!!nidx,text(crepl.write," ",id));
 				auto ncrepl=Scope.DeclProp.ComponentReplacement(nidx,crepl.name);
@@ -7058,8 +6971,7 @@ Expression checkIndex(Expression aty,Expression index,IndexExp idx,Scope sc)in{
 			return null;
 		}
 		Expression.CopyArgs cargs={ preserveSemantic: true };
-		auto elt=new IndexExp(vt.next.copy(cargs),index.copy(cargs));
-		elt.loc=index.loc;
+		auto elt=mk!IndexExp(index.loc,vt.next.copy(cargs),index.copy(cargs));
 		Expression kind=null;
 		if(auto at=cast(ArrayTy)vt.next.type) kind=at.next;
 		else if(auto vecTy=cast(VectorTy)vt.next.type) kind=vecTy.next;
@@ -7100,14 +7012,11 @@ LetExp patternForgetLet(Expression b,Identifier[] vars){
 	Expression[] ss=[new DefineExp(tmp,b)];
 	ss[0].loc=b.loc;
 	foreach(v;vars){
-		auto vid=new Identifier(v.name);
-		vid.loc=v.loc;
-		auto fe=new ForgetExp(vid,null);
-		fe.loc=v.loc;
+		auto vid=mk!Identifier(v.loc,v.name);
+		auto fe=mk!ForgetExp(v.loc,vid,null);
 		ss~=fe;
 	}
-	auto le=new LetExp(new CompoundExp(ss),tmp.copy());
-	le.loc=b.loc;
+	auto le=mk!LetExp(b.loc,new CompoundExp(ss),tmp.copy());
 	le.s.loc=b.loc;
 	le.forgetPatternVars=true; // e.g. H(x[0])=1, temporary resolved later
 	return le;
@@ -7182,8 +7091,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 		auto le=patternForgetLet(ae.e2,vars);
 		le.loc=ae.loc;
 		le.s.loc=ae.loc;
-		auto de=new DefineExp(ae.e1,le);
-		de.loc=ae.loc;
+		auto de=mk!DefineExp(ae.loc,ae.e1,le);
 		return statementSemantic(de,sc,flags);
 	}
 	static if(language==silq){
@@ -7215,8 +7123,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 		Expression[] componentDefs;
 		void moveAnnotations(ref Expression lhs,ref Expression rhs){
 			while(auto tae=cast(TypeAnnotationExp)lhs){
-				auto ntae=new TypeAnnotationExp(rhs,tae.t,tae.annotationType);
-				ntae.loc=rhs.loc;
+				auto ntae=mk!TypeAnnotationExp(rhs.loc,rhs,tae.t,tae.annotationType);
 				lhs=tae.e;
 				rhs=ntae;
 			}
@@ -7236,10 +7143,8 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 					use.byRef=true;
 					uses~=use;
 				}
-				auto ttpl=new TupleExp(tmps);
-				ttpl.loc=rhs.loc;
-				auto de=new DefineExp(ttpl,rhs);
-				de.loc=ae.loc;
+				auto ttpl=mk!TupleExp(rhs.loc,tmps);
+				auto de=mk!DefineExp(ae.loc,ttpl,rhs);
 				componentDefs~=de;
 				rtpl=new TupleExp(uses);
 				rtpl.loc=rhs.loc;
@@ -7249,14 +7154,12 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 		}
 		moveAnnotations(ae.e1,ae.e2);
 		if(componentDefs.length){
-			auto nae=new AssignExp(ae.e1,ae.e2);
-			nae.loc=ae.loc;
+			auto nae=mk!AssignExp(ae.loc,ae.e1,ae.e2);
 			Expression[] stms;
 			foreach(de;componentDefs) stms~=statementSemantic(de,sc,flags);
 			stms~=statementSemantic(nae,sc,flags);
 			undefinedNote.explain((cast(DefineExp)componentDefs[0]).e2.type,sc,ae.e1);
-			auto ce=new CompoundExp(stms);
-			ce.loc=ae.loc;
+			auto ce=mk!CompoundExp(ae.loc,stms);
 			ce.type=unit;
 			foreach(s;stms) propErr(s,ce);
 			if(!ce.isSemError()) ce.setSemCompleted();
@@ -7597,15 +7500,13 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 	static if(language==silq)
 	if(!oe1.isSemError()&&!cast(CatExp)be.e1&&!cast(Identifier)be.e1){
 		auto tmp=temporaryIdentifier(be.e1.loc);
-		auto de=new DefineExp(tmp,be.e1.copy());
-		de.loc=be.e1.loc;
+		auto de=mk!DefineExp(be.e1.loc,tmp,be.e1.copy());
 		be.e1=tmp.copy();
 		auto trans=new CompoundExp([de]);
 		trans.loc=de.loc;
 		auto bdy=new CompoundExp([be]);
 		bdy.loc=be.loc;
-		auto we=new WithExp(trans,bdy);
-		we.loc=be.loc;
+		auto we=mk!WithExp(be.loc,trans,bdy);
 		auto r=statementSemantic(we,sc,flags);
 		if(r.isSemError()){
 			abandonIndexReplacements(sc,!lhsError); // (the update has an error)
@@ -7621,17 +7522,14 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 			if(cast(AndThenAssignExp)be||cast(OrElseAssignExp)be){
 				auto cond=be.e1.copy();
 				if(cast(OrElseAssignExp)be){
-					auto ncond=new UNotExp(cond);
-					ncond.loc=cond.loc;
+					auto ncond=mk!UNotExp(cond.loc,cond);
 					cond=ncond;
 				}
 				be.e2.implicitDup=true;
-				auto set=new AssignExp(be.e1,be.e2);
-				set.loc=be.loc;
+				auto set=mk!AssignExp(be.loc,be.e1,be.e2);
 				auto bdy=new CompoundExp([set]);
 				bdy.loc=set.loc;
-				Expression result=new IteExp(cond,bdy,null);
-				result.loc=be.loc;
+				Expression result=mk!IteExp(be.loc,cond,bdy,null);
 				result=statementSemantic(result,sc,flags); // TODO: better error messages
 				if(result.isSemCompleted&&!logicType(be.e1.type,be.e2.type)){
 					sc.error(format("incompatible types `%s` and `%s` for %s",be.e1.type,be.e2.type,cast(OrElseAssignExp)be?"disjunction":"conjunction"),be.loc);
@@ -7887,28 +7785,24 @@ Parameter[] makeParams(C,R,T)(C isConst,R paramNames,T types,Location loc)in{
 		auto isConst=x[0], name=new Identifier(x[1]), type=x[2];
 		name.loc=loc;
 		name.type=type;
-		auto param=new Parameter(isConst,name,type);
-		param.loc=loc;
+		auto param=mk!Parameter(loc,isConst,name,type);
 		return param;
 	}).array;
 }
 
 Expression[] makeIdentifiers(S)(S names,Location loc){
 	return names.map!((name){
-		Expression id=new Identifier(name);
-		id.loc=loc;
+		Expression id=mk!Identifier(loc,name);
 		return id;
 	}).array;
 }
 
 Expression[] makeIndexLookups(I)(Id name,I indices,Location loc){
 	return indices.map!((i){
-		auto id=new Identifier(name);
-		id.loc=loc;
+		auto id=mk!Identifier(loc,name);
 		auto index=LiteralExp.makeInteger(i);
 		index.loc=loc;
-		Expression idx=new IndexExp(id,index);
-		idx.loc=loc;
+		Expression idx=mk!IndexExp(loc,id,index);
 		return idx;
 	}).array;
 }
@@ -7936,8 +7830,7 @@ Expression makeReverseCall(Expression ce1,Annotation annotation,bool check,Scope
 }
 
 CompoundExp makeLambdaBody(Expression ce2,Location loc){
-	auto ret=new ReturnExp(ce2);
-	ret.loc=loc;
+	auto ret=mk!ReturnExp(loc,ce2);
 	auto body_=new CompoundExp([ret]);
 	body_.loc=loc;
 	return body_;
@@ -7948,8 +7841,7 @@ Expression makeLambda(Parameter[] params,bool isTuple,bool isSquare,Annotation a
 	def.isSquare=isSquare;
 	def.annotation=annotation;
 	def.loc=loc;
-	auto le=new LambdaExp(def);
-	le.loc=loc;
+	auto le=mk!LambdaExp(loc,def);
 	return le;
 }
 
@@ -8039,8 +7931,7 @@ Expression tryReverse(Identifier reverse,Expression f,bool isSquare,bool isClass
 					arg.loc=reverse.loc;
 					arg.type=tupleTy([τ.type,χ.type,φ.type]);
 					arg.setSemCompleted();
-					auto nce=new CallExp(reverse,arg,true,false);
-					nce.loc=reverse.loc;
+					auto nce=mk!CallExp(reverse.loc,reverse,arg,true,false);
 					auto rtype=funTy([true,false],tupleTy([τ,φ]),χ,ft.isSquare,true,ft.annotation,ft.isClassical);
 					nce.type=funTy([true],f.type,rtype,false,false,Annotation.qfree,ft.isClassical);
 					nce.setSemCompleted();
@@ -8072,8 +7963,7 @@ Expression tryReverseSemantic(CallExp ce,ExpSemContext context){
 	assert(reverse&&isReverse(reverse));
 	ce.arg=expressionSemantic(ce.arg,context.nestConst);
 	static if(language==silq) if(ce.arg.type&&!ce.arg.isSemError()&&!cast(FunTy)ce.arg.type) if(auto uft=cast(FunTy)unfoldTypeVariables(ce.arg.type)){ // (as for the callee of a call, see `callSemantic`)
-		auto narg=new TypeAnnotationExp(ce.arg,uft,TypeAnnotationType.annotation);
-		narg.loc=ce.arg.loc;
+		auto narg=mk!TypeAnnotationExp(ce.arg.loc,ce.arg,uft,TypeAnnotationType.annotation);
 		ce.arg=expressionSemantic(narg,context.nestConst);
 	}
 	enum simplify=true;
@@ -8319,8 +8209,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 	static if(language==silq) if(ce.e.type&&!ce.e.isSemError()&&!cast(FunTy)ce.e.type) if(auto uft=cast(FunTy)unfoldTypeVariables(ce.e.type)){ // (the value of a type variable, e.g., `f(x)` for `f:t` after `t:=!ℕ→!ℕ`, as for operators)
 		static if(isPresemantic) ce.e.type=uft;
 		else{
-			auto nfun=new TypeAnnotationExp(ce.e,uft,TypeAnnotationType.annotation);
-			nfun.loc=ce.e.loc;
+			auto nfun=mk!TypeAnnotationExp(ce.e.loc,ce.e,uft,TypeAnnotationType.annotation);
 			static if(isRhs) ce.e=expressionSemantic(nfun,context.nestCalled);
 			else ce.e=expressionSemantic(nfun,context.expSem.nestCalled);
 		}
@@ -8345,8 +8234,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 						var.setSemForceError();
 					context.sc.addDependency(var,dep);
 					context.sc.lastUses.definition(var,ce);
-					auto nid=new Identifier(var.getId);
-					nid.loc=ce.e.loc;
+					auto nid=mk!Identifier(ce.e.loc,var.getId);
 					nid.scope_=context.sc;
 					nid.meaning=var;
 					nid.constLookup=true;
@@ -8511,8 +8399,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 				Expression display=arg;
 				if(auto id=cast(Identifier)arg){
 					if(!id.meaning){ // (display temporaries as their initializers)
-						auto nid=new Identifier(id.id);
-						nid.loc=id.loc;
+						auto nid=mk!Identifier(id.loc,id.id);
 						DeadDecl[] failures;
 						nid.meaning=lookupMeaning(nid,Lookup.probing,sc,false,&failures);
 						static Declaration consumed(Declaration d){
@@ -8714,8 +8601,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 				if(auto id=cast(Identifier)a) if(id.meaning&&(id.constLookup||id.implicitDup)&&!consumes(arg)) foreach(oe;variables){ // (another use of the same variable has the same witnesses, e.g., `xs` in `add(xs,xs)`)
 					auto oid=cast(Identifier)oe.e;
 					if(oid.meaning.canonicalSource !is id.meaning.canonicalSource||oe.e.type!=a.type) continue;
-					auto r=new OpenExp(a);
-					r.loc=a.loc;
+					auto r=mk!OpenExp(a.loc,a);
 					r.declares=false;
 					r.witnesses=oe.witnesses;
 					r.opened=oe.opened;
@@ -8762,10 +8648,8 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 						Expression garg;
 						if(nft.tryMatchReverse(ce.arg,context.type,garg)){
 							Expression.CopyArgs cargs={ preserveMeanings: true };
-							auto nce=new CallExp(ce.e,garg.copy(cargs),true,false);
-							nce.loc=ce.e.loc;
-							auto nnce=new CallExp(nce,ce.arg,false,false);
-							nnce.loc=ce.loc;
+							auto nce=mk!CallExp(ce.e.loc,ce.e,garg.copy(cargs),true,false);
+							auto nnce=mk!CallExp(ce.loc,nce,ce.arg,false,false);
 							nnce=cast(CallExp)callSemantic(nnce,context);
 							assert(!!nnce);
 							ce=nnce;
@@ -8791,10 +8675,8 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					}
 					if(!tt) return false;
 					Expression.CopyArgs cargs={ preserveMeanings: true };
-					auto nce=new CallExp(ce.e,garg.copy(cargs),true,false);
-					nce.loc=ce.e.loc;
-					auto nnce=new CallExp(nce,ce.arg,false,false);
-					nnce.loc=ce.loc;
+					auto nce=mk!CallExp(ce.e.loc,ce.e,garg.copy(cargs),true,false);
+					auto nnce=mk!CallExp(ce.loc,nce,ce.arg,false,false);
 					static if(language==silq&&isRhs) nnce.argumentsFirst=argumentsFirst;
 					// TODO: this semantic analysis is out-of-order with the one for the arguments
 					static if(isRhs) nnce=cast(CallExp)callSemantic(nnce,context);
@@ -8868,10 +8750,8 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 				}
 				auto lit=LiteralExp.makeBoolean(false);
 				lit.loc=ce.e.loc;
-				auto garg=new AssertExp(lit); // TODO: detect and error out if this makes it past type checking?
-				garg.loc=ce.e.loc;
-				auto ne=new CallExp(ce.e,garg,true,false);
-				ne.loc=ce.e.loc;
+				auto garg=mk!AssertExp(ce.e.loc,lit); // TODO: detect and error out if this makes it past type checking?
+				auto ne=mk!CallExp(ce.e.loc,ce.e,garg,true,false);
 				ce.e=ne;
 				return callSemantic(ce,context);
 			}
@@ -8915,8 +8795,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			ce=cast(CallExp)checkFunCall(ty);
 			assert(!!ce);
 			if(ce&&!ce.isSemError()){
-				auto id=new Identifier(constructor.getId);
-				id.loc=fun.loc;
+				auto id=mk!Identifier(fun.loc,constructor.getId);
 				id.scope_=sc;
 				id.meaning=constructor;
 				id.scope_=sc;
@@ -8976,12 +8855,9 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			//imported!"util.io".writeln(ce.arg," ",ce.arg.type);
 			auto argTy=ce.arg.type;
 			if(!argTy) argTy=bottom;
-			auto nfunTy=new BinaryExp!(Tok!"→")(argTy,bottom,CaptureAnnotation.none,Annotation.qfree,false);
-			nfunTy.loc=ce.e.loc;
-			auto cnfunTy=new UnaryExp!(Tok!"¬")(nfunTy);
-			cnfunTy.loc=nfunTy.loc;
-			auto nfun=new TypeAnnotationExp(ce.e,cnfunTy,TypeAnnotationType.annotation);
-			nfun.loc=ce.e.loc;
+			auto nfunTy=mk!(BinaryExp!(Tok!"→"))(ce.e.loc,argTy,bottom,CaptureAnnotation.none,Annotation.qfree,false);
+			auto cnfunTy=mk!(UnaryExp!(Tok!"¬"))(nfunTy.loc,nfunTy);
+			auto nfun=mk!TypeAnnotationExp(ce.e.loc,ce.e,cnfunTy,TypeAnnotationType.annotation);
 			ce.e=nfun;
 			return callSemantic(ce,context);
 		}
@@ -9114,8 +8990,7 @@ Expression branchSemantic(Expression branch,ExpSemContext context,bool quantumCo
 		if(branch.type&&branch.type.hasClassicalComponent()){
 			if(auto qtype=branch.type.getQuantum()){
 				if(isType(qtype)){
-					auto nbranch=new TypeAnnotationExp(branch,qtype,TypeAnnotationType.annotation);
-					nbranch.loc=branch.loc;
+					auto nbranch=mk!TypeAnnotationExp(branch.loc,branch,qtype,TypeAnnotationType.annotation);
 					branch=nbranch;
 					branch=expressionSemantic(branch,context);
 				}
@@ -9500,8 +9375,7 @@ Expression moveSemantic(CallExp ce,ExpSemContext context){ // (the variables and
 	Expression r;
 	if(moves&&context.constResult!=ConstResult.no&&!context.inType){ // (in a `const` position, the moved value is a temporary)
 		auto tmp=temporaryIdentifier(ce.loc);
-		auto def=new DefineExp(tmp,ce.arg);
-		def.loc=ce.loc;
+		auto def=mk!DefineExp(ce.loc,tmp,ce.arg);
 		auto le=new LetExp(new CompoundExp([def]),tmp.copy());
 		le.loc=le.s.loc=ce.loc;
 		r=expressionSemanticImpl(le,context);
@@ -9515,8 +9389,7 @@ Expression moveSemantic(CallExp ce,ExpSemContext context){ // (the variables and
 			foreach(other;others) foreach(fid;other.freeIdentifiers){
 				auto meaning=sc.lookup(fid,false,true,Lookup.probing,null);
 				if(!cast(VarDecl)meaning||meaning.isToplevelDeclaration()) continue;
-				auto use=new Identifier(fid.id);
-				use.loc=fid.loc;
+				auto use=mk!Identifier(fid.loc,fid.id);
 				use.moved=true;
 				use.erroneousUse=true;
 				expressionSemantic(use,context.nestConsumed);
@@ -9545,8 +9418,7 @@ static if(language==silq)
 bool undeclaredWitness(Expression var,Scope sc){ // (in a `forget` that the analysis synthesized, which the analysis of a copy repeats: a witness that the copy looks up again by name and does not declare, e.g., of the merge of a variable that the original forgets in the branches only after the merge, see `ast.lastuse.LastUse.forget`, and the witness after a lowered loop, see `anchorLoopConstForgets`)
 	auto id=cast(Identifier)var;
 	if(!id||id.meaning||!id.name.canFind("₍")) return false; // (see `witnessName`)
-	auto probe=new Identifier(id.id);
-	probe.loc=id.loc;
+	auto probe=mk!Identifier(id.loc,id.id);
 	return !sc.lookup(probe,false,true,Lookup.probing,null);
 }
 Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
@@ -9595,8 +9467,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 				auto nmeaning=sc.consume(meaning,id); // (null if not available here, e.g., declared outside of an enclosing lambda)
 				static if(language==silq) if(!fe.written){ // (see `ConsumedDecl.synthesized`)
 					DeadDecl[] dead;
-					auto p=new Identifier(meaning.getId);
-					p.loc=id.loc;
+					auto p=mk!Identifier(id.loc,meaning.getId);
 					if(!sc.lookup(p,false,true,Lookup.probing,&dead)) foreach(d;dead) if(auto cd=cast(ConsumedDecl)d) if(cd.use is id) cd.synthesized=true;
 				}
 				static if(language==silq) if(!nmeaning&&capturedByForget(meaning,sc)){
@@ -9684,8 +9555,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 		classicalForget(fe.var);
 		if(fe.var.type){
 			Expression.CopyArgs cargs={ preserveMeanings: true }; // (the variables mentioned by the type are accessed in this scope)
-			auto nval=new TypeAnnotationExp(fe.val,fe.var.type.copy(cargs),TypeAnnotationType.coercion);
-			nval.loc=fe.val.loc;
+			auto nval=mk!TypeAnnotationExp(fe.val.loc,fe.val,fe.var.type.copy(cargs),TypeAnnotationType.coercion);
 			fe.val=nval;
 		}
 		fe.val=expressionSemantic(fe.val,context.nestConst);
@@ -9816,8 +9686,7 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 			id.meaning=sc.getSplit(id.meaning); // (e.g., a copy of a type that mentions a variable that was split into this scope after the type was analyzed)
 			auto fun=sc.getFunction();
 			if(cast(VarDecl)id.meaning&&fun&&fun.sstate==SemState.started){ // (or merged, e.g., after an `if` statement or for the next iteration of a loop: the current version, if it has the same value; the symbol table has the current versions only during the analysis of the function, e.g., not when the backend analyzes the target of an assignment again)
-				auto probe=new Identifier(id.meaning.getId);
-				probe.loc=id.loc;
+				auto probe=mk!Identifier(id.loc,id.meaning.getId);
 				auto cur=sc.lookup(probe,true,false,Lookup.probing,null);
 				if(cur&&cur !is id.meaning&&!cast(DeadDecl)cur&&cur.isDerivedFrom(id.meaning)) id.meaning=sc.getSplit(cur);
 			}
@@ -9870,11 +9739,9 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 		if(auto dsc=isInDataScope(id.meaning.scope_)){
 			if(auto decl=sc.getDatDecl()){
 				if(decl is dsc.decl){
-					auto this_=new Identifier("this");
-					this_.loc=id.loc;
+					auto this_=mk!Identifier(id.loc,"this");
 					this_.scope_=sc;
-					auto fe=new FieldExp(this_,id);
-					fe.loc=id.loc;
+					auto fe=mk!FieldExp(id.loc,this_,id);
 					return expressionSemantic(fe,context.nestConsumed);
 				}
 			}
@@ -9888,8 +9755,7 @@ Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` f
 	if(fe.f.name!="length") return null;
 	auto id=cast(Identifier)fe.e;
 	if(!id||id.meaning||id.isSemStarted()) return null;
-	auto probe=new Identifier(id.id);
-	probe.loc=id.loc;
+	auto probe=mk!Identifier(id.loc,id.id);
 	DeadDecl[] failures;
 	auto vd=cast(VarDecl)context.sc.lookup(probe,false,true,Lookup.probing,&failures);
 	foreach(f;vd?[]:failures) if(auto cd=cast(ConsumedDecl)f) if(typeid(cd) is typeid(ConsumedDecl)&&cd.synthesized){ // (forgotten by a forget that the analysis of the original synthesized before `x.length`, which it did not count as a use, e.g., in a closure that a copy analyzes again from its source, see `LambdaExp.copyImpl`)
@@ -9968,8 +9834,7 @@ Expression expressionSemanticImpl(FieldExp fe,ExpSemContext context){
 				len.loc=fe.loc;
 				auto rlen=expressionSemantic(len,context);
 				static if(language==silq) if(!context.inType&&!fe.e.type.isClassical()&&cast(Identifier)rlen&&rlen.isSemCompleted()){ // (a quantum vector can be forgotten after its last use here: the forget follows the length, which it cannot follow if it is an identifier, e.g., `n` for `q.length` with `q:𝔹^n`, see `ast.lastuse.LastUses.constUse`)
-					auto tae=new TypeAnnotationExp(rlen,rlen.type,TypeAnnotationType.annotation);
-					tae.loc=fe.loc;
+					auto tae=mk!TypeAnnotationExp(fe.loc,rlen,rlen.type,TypeAnnotationType.annotation);
 					rlen=expressionSemantic(tae,context);
 				}
 				return rlen;
@@ -9979,8 +9844,7 @@ Expression expressionSemanticImpl(FieldExp fe,ExpSemContext context){
 				return expressionSemantic(len,context);
 			}else if(auto vt=cast(VariadicTy)ety){
 				Expression.CopyArgs cargs={ preserveMeanings: true };
-				auto len=new FieldExp(vt.next.copy(cargs),new Identifier(Id.s!"length"));
-				len.loc=fe.loc;
+				auto len=mk!FieldExp(fe.loc,vt.next.copy(cargs),new Identifier(Id.s!"length"));
 				return expressionSemantic(len,context);
 			}
 		}
@@ -10013,8 +9877,7 @@ bool containsCollidingDefineOrAssign(Expression e){ // TODO: get rid of this
 bool hoistAliasedConstRead(Scope hsc,IndexExp idx,Scope sc){ // TODO: replace with more general solution
 	if(!getIdFromIndex(idx)) return false;
 	if(auto base=getIdFromIndex(idx)){
-		auto id=new Identifier(base.meaning&&base.meaning.name?base.meaning.name.id:base.id); // (an analyzed identifier has the renamed name of its declaration, e.g., `x'` for a variable `x` of a nested function while one of an enclosing function is visible, but the declaration is looked up by its name)
-		id.loc=idx.loc;
+		auto id=mk!Identifier(idx.loc,base.meaning&&base.meaning.name?base.meaning.name.id:base.id); // (an analyzed identifier has the renamed name of its declaration, e.g., `x'` for a variable `x` of a nested function while one of an enclosing function is visible, but the declaration is looked up by its name)
 		auto decl=lookupMeaning(id,Lookup.probing,sc,false,null);
 		if(!decl) return false;
 		auto type=typeForDecl(decl);
@@ -10041,8 +9904,7 @@ bool hoistAliasedConstRead(Scope hsc,IndexExp idx,Scope sc){ // TODO: replace wi
 	auto rhs=dupExp(idx.copy(cargs),idx.loc,context);
 	rhs.loc=idx.loc;
 	auto tid=temporaryIdentifier(name,idx.loc);
-	auto de=new DefineExp(tid,rhs);
-	de.loc=idx.loc;
+	auto de=mk!DefineExp(idx.loc,tid,rhs);
 	auto ce=new CompoundExp([de]);
 	ce.loc=idx.loc;
 	hsc.analyzingAliasedConstReadDef=true;
@@ -10132,8 +9994,7 @@ Expression annotationComponentType(Expression t,size_t i){ // (the type of the `
 	if(auto ue=cast(UnaryExp!(Tok!"¬"))t){
 		auto r=annotationComponentType(ue.e,i);
 		if(!r) return null;
-		auto nr=new UnaryExp!(Tok!"¬")(r);
-		nr.loc=r.loc;
+		auto nr=mk!(UnaryExp!(Tok!"¬"))(r.loc,r);
 		return nr;
 	}
 	if(auto pe=cast(PowExp)t) return pe.e1;
@@ -10164,8 +10025,7 @@ Expression initializerPart(Expression rhs,ptrdiff_t[] path){ // (the part of the
 		auto c=initializerPart(tae.e,path[0..1]);
 		auto t=c?annotationComponentType(tae.t,path[0]):null;
 		if(!t) return null;
-		auto r=new TypeAnnotationExp(c,t,tae.annotationType);
-		r.loc=c.loc;
+		auto r=mk!TypeAnnotationExp(c.loc,c,t,tae.annotationType);
 		return initializerPart(r,path[1..$]);
 	}
 	Expression[] es;
@@ -10205,8 +10065,7 @@ Expression toplevelProjection(Expression e,ExpSemContext context){ // (a part of
 	auto id=cast(Identifier)base;
 	if(!id||!path.length) return null;
 	reverse(path);
-	auto probe=new Identifier(id.id);
-	probe.loc=id.loc;
+	auto probe=mk!Identifier(id.loc,id.id);
 	auto vd=cast(VarDecl)lookupMeaning(probe,Lookup.probing,sc,false,null);
 	if(!vd||!vd.definition||!vd.isToplevelDeclaration()) return null;
 	auto td=toplevelDefinition(vd.definition);
@@ -10239,14 +10098,12 @@ Expression toplevelProjection(Expression e,ExpSemContext context){ // (a part of
 		}
 		if(v.type==r.type) r=v;
 	}else if(r.isSemError()&&!toplevelBottomPart(r)){ // (error recovery: an erroneous expression, so that the initializer does not grow with each projection either, e.g., for a table `fib:=(0,1,fib[0]+fib[1],fib[1]+fib[tqx(2)],fib[2]+fib[3],…)`, unless the part shows that it depends on itself)
-		auto err=new ErrorExp();
-		err.loc=e.loc;
+		auto err=mk!ErrorExp(e.loc);
 		err.type=r.type;
 		err.setSemError();
 		r=err;
 	}else if(r.isSemCompleted()&&!(isType(r)||isQNumeric(r))&&!toplevelBottomPart(r)){ // (not a constant, so the initializer is not one either: only its type, for the same reason, e.g., for `fib:=(0,1,g(fib[0],fib[1]),g(fib[1],fib[2]),…)` with a function `g`)
-		auto unknown=new ToplevelPartExp(e.toString(),r.type);
-		unknown.loc=e.loc;
+		auto unknown=mk!ToplevelPartExp(e.loc,e.toString(),r.type);
 		unknown.setSemCompleted();
 		r=unknown;
 	}
@@ -10276,8 +10133,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 	}
 	if(!ne){
 		if(auto ft=cast(FunTy)idx.e.type){
-			auto ce=new CallExp(idx.e,idx.a,true,false);
-			ce.loc=idx.loc;
+			auto ce=mk!CallExp(idx.loc,idx.e,idx.a,true,false);
 			return callSemantic(ce,context);
 		}
 	}
@@ -10286,8 +10142,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 		if((isType(ne)||isQNumeric(ne))){
 			if(auto tpl=cast(TupleExp)idx.a){
 				if(tpl.length==0) {
-					auto r = new ArrayTy(ne);
-					r.loc = idx.loc;
+					auto r=mk!ArrayTy(idx.loc,ne);
 					return expressionSemantic(r, context);
 				}
 			}
@@ -10324,8 +10179,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 		static if(language==silq){
 			Id aliasedConstReadTemp;
 			if(sc.lookupAliasedConstReadTemp(idx,aliasedConstReadTemp)){
-				auto id=new Identifier(aliasedConstReadTemp);
-				id.loc=idx.loc;
+				auto id=mk!Identifier(idx.loc,aliasedConstReadTemp);
 				return expressionSemantic(id,context);
 			}
 		}
@@ -10377,8 +10231,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 						}
 						Id hoistedConstReadTemp;
 						if(sc.lookupAliasedConstReadTemp(idx,hoistedConstReadTemp)){
-							auto id=new Identifier(hoistedConstReadTemp);
-							id.loc=idx.loc;
+							auto id=mk!Identifier(idx.loc,hoistedConstReadTemp);
 							return expressionSemantic(id,context);
 						}
 					}
@@ -10408,8 +10261,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 			setDefLhsByRef(idx);
 			assert(cid.byRef);
 		}
-		auto id=new Identifier(crepls[replaceIndexLoc].name);
-		id.loc=idx.loc;
+		auto id=mk!Identifier(idx.loc,crepls[replaceIndexLoc].name);
 		if(!context.constResult) id.byRef=true;
 		auto r=expressionSemantic(id,context);
 		if(auto rid=cast(Identifier)r) if(auto decl=rid.meaning){ // (e.g., a closure in the right-hand side)
@@ -10440,8 +10292,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 					auto var=addVar(name,idx.type,idx.loc,sc);
 					sc.addDependency(var,getDependency(idx,sc));
 					sc.lastUses.definition(var,idx);
-					auto tid=new Identifier(name);
-					tid.loc=idx.loc;
+					auto tid=mk!Identifier(idx.loc,name);
 					tid.meaning=var;
 					tid.byRef=true;
 					tid.type=tid.typeFromMeaning;
@@ -10511,8 +10362,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 	auto tt=cast(TupleTy)ety;
 	if(auto vart=cast(VariadicTy)ety){
 		Expression.CopyArgs cargs={ preserveSemantic: true };
-		auto tsl=new SliceExp(vart.next.copy(cargs),sl.l.copy(cargs),sl.r.copy(cargs));
-		tsl.loc=sl.loc;
+		auto tsl=mk!SliceExp(sl.loc,vart.next.copy(cargs),sl.l.copy(cargs),sl.r.copy(cargs));
 		auto lv=sl.l.eval(), rv=sl.r.eval();
 		if(auto lat=cast(ArrayTy)vart.next.type) tsl.type=lat;
 		else if(auto lvt=cast(VectorTy)vart.next.type){
@@ -10758,31 +10608,25 @@ Expression vectorForLength(VectorForExp vfe,ExpSemContext context){
 			if(!range.rightExclusive){
 				auto one=LiteralExp.makeInteger(1);
 				one.loc=range.right.loc;
-				auto nright=new AddExp(right,one);
-				nright.loc=range.right.loc;
+				auto nright=mk!AddExp(range.right.loc,right,one);
 				right=nright;
 			}
-			auto diff=new NSubExp(right,left);
-			diff.loc=range.loc;
+			auto diff=mk!NSubExp(range.loc,right,left);
 			auto one=LiteralExp.makeInteger(1);
 			one.loc=range.step.loc;
-			auto sm1=new NSubExp(step.copy(),one);
-			sm1.loc=range.step.loc;
-			auto num=new AddExp(diff,sm1);
-			num.loc=range.loc;
+			auto sm1=mk!NSubExp(range.step.loc,step.copy(),one);
+			auto num=mk!AddExp(range.loc,diff,sm1);
 			len=new IDivExp(num,step);
 			len.loc=range.loc;
 		}else{
 			auto one=LiteralExp.makeInteger(1);
 			one.loc=range.loc;
 			if(!range.rightExclusive){
-				auto nright=new AddExp(right,one.copy());
-				nright.loc=range.right.loc;
+				auto nright=mk!AddExp(range.right.loc,right,one.copy());
 				right=nright;
 			}
 			if(range.leftExclusive){
-				auto nleft=new AddExp(left,one.copy());
-				nleft.loc=range.left.loc;
+				auto nleft=mk!AddExp(range.left.loc,left,one.copy());
 				left=nleft;
 			}
 			len=new NSubExp(right,left);
@@ -10791,8 +10635,7 @@ Expression vectorForLength(VectorForExp vfe,ExpSemContext context){
 		len=expressionSemantic(len,context.nestConst);
 		if(len.isSemError()) return error();
 		if(len.type&&!isSubtype(len.type,ℕt(true))){
-			auto conv=new TypeAnnotationExp(len,ℕt(true),TypeAnnotationType.coercion);
-			conv.loc=len.loc;
+			auto conv=mk!TypeAnnotationExp(len.loc,len,ℕt(true),TypeAnnotationType.coercion);
 			len=expressionSemantic(conv,context.nestConst);
 			if(len.isSemError()){
 				sc.note("range does not determine a vector length of type `!ℕ`",range.loc);
@@ -10832,24 +10675,19 @@ FunctionDef vectorForFunction(VectorForExp vfe,Expression elemTy,ExpSemContext c
 		assert(!!vfe.fe.pattern);
 		auto pnameUse=pname.copy();
 		pnameUse.moved=true;
-		auto pde=new DefineExp(vfe.fe.pattern.copy(),pnameUse);
-		pde.loc=vfe.fe.pattern.loc;
+		auto pde=mk!DefineExp(vfe.fe.pattern.loc,vfe.fe.pattern.copy(),pnameUse);
 		stmts~=pde;
 	}
-	auto param=new Parameter(false,pname,elemTy);
-	param.loc=pname.loc;
+	auto param=mk!Parameter(pname.loc,false,pname,elemTy);
 	auto bodyExp=vfe.fe.bdy.s[0].copy();
-	auto ret=new ReturnExp(bodyExp);
-	ret.loc=bodyExp.loc;
+	auto ret=mk!ReturnExp(bodyExp.loc,bodyExp);
 	stmts~=ret;
-	auto fbdy=new CompoundExp(stmts);
-	fbdy.loc=vfe.fe.bdy.loc;
+	auto fbdy=mk!CompoundExp(vfe.fe.bdy.loc,stmts);
 	auto fd=new FunctionDef(null,[param],false,null,fbdy);
 	fd.annotation=pure_;
 	fd.inferAnnotation=true;
 	fd.loc=vfe.loc;
-	auto le=new LambdaExp(fd);
-	le.loc=vfe.loc;
+	auto le=mk!LambdaExp(vfe.loc,fd);
 	auto fle=expressionSemantic(le,context.nestConsumed);
 	propErr(fle,vfe);
 	auto nle=cast(LambdaExp)fle;
@@ -11336,8 +11174,7 @@ Expression expressionSemanticImpl(UNotExp une,ExpSemContext context){
 	une.e=expressionSemantic(une.e,context.nestConst);
 	if(auto ne=asPreludeType(une.e,sc)) une.e=ne;
 	static if(language==silq) if(isType(une.e)||isQNumeric(une.e)){
-		auto r = new ClassicalTy(une.e);
-		r.loc = une.loc;
+		auto r=mk!ClassicalTy(une.loc,une.e);
 		return expressionSemantic(r, context);
 	}
 	return handleUnary!notType("not",une,une.e,context);
@@ -11404,8 +11241,7 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 		auto ne1=e1;
 		if(auto ne=asPreludeType(ne1,sc)) ne1=ne;
 		if((isType(ne1)||isQNumeric(ne1))&&!isEmpty(ne1.type)){
-			auto r = new VectorTy(ne1, e2);
-			r.loc = e.loc;
+			auto r=mk!VectorTy(e.loc,ne1, e2);
 			return expressionSemantic(r, context);
 		}
 	}
@@ -11638,8 +11474,7 @@ Expression resolveWildcards(Expression wildcards,Expression analyzed){
 				ne2=r;
 		}
 		if(ne1!is pow.e1 || ne2!is pow.e2){
-			auto npow=new PowExp(ne1,ne2);
-			npow.loc=pow.loc;
+			auto npow=mk!PowExp(pow.loc,ne1,ne2);
 			return npow;
 		}
 	}
@@ -11692,8 +11527,7 @@ Expression resolveWildcards(Expression wildcards,Expression analyzed){
 		Expression next=analyzed;
 		if(auto q=next.getQuantum()) next=q;
 		if(auto nee=resolveWildcards(ne.e,next)){
-			auto nne=new UNotExp(nee);
-			nne.loc=ne.loc;
+			auto nne=mk!UNotExp(ne.loc,nee);
 			return nne;
 		}
 	}
@@ -11726,8 +11560,7 @@ Expression resolveWildcards(Expression wildcards,Expression analyzed){
 				if(auto pe=cast(BinaryExp!(Tok!"×"))e){
 					auto e1=rec(pe.e1,index);
 					auto e2=rec(pe.e2,index);
-					auto npe=new BinaryExp!(Tok!"×")(e1,e2);
-					npe.loc=pe.loc;
+					auto npe=mk!(BinaryExp!(Tok!"×"))(pe.loc,e1,e2);
 					return npe;
 				}
 				return resolved[index++];
@@ -11758,8 +11591,7 @@ Expression expressionSemanticImpl(TypeofExp ty,ExpSemContext context){
 			MapSX!(Id,Expression) subst;
 			foreach(id;r.freeIdentifiers){
 				if(id.id in subst||!visible(id)) continue;
-				auto use=new Identifier(id.id);
-				use.loc=id.loc;
+				auto use=mk!Identifier(id.loc,id.id);
 				use.scope_=sc;
 				use.meaning=sc.getSplit(id.meaning);
 				use.type=id.type;
@@ -11816,8 +11648,7 @@ Expression[] cartesianTypes(BinaryExp!(Tok!"×") pr){
 
 Expression expressionSemanticImpl(BinaryExp!(Tok!"×") pr, ExpSemContext context){
 	auto sc=context.sc;
-	auto r = new TupleTy(cartesianTypes(pr));
-	r.loc = pr.loc;
+	auto r=mk!TupleTy(pr.loc,cartesianTypes(pr));
 	return expressionSemantic(r, context);
 }
 
@@ -11846,8 +11677,7 @@ Expression expressionSemanticImpl(BinaryExp!(Tok!"→") ex,ExpSemContext context
 				e = ce.e;
 			}
 		}
-		auto p = new Parameter(isConst, null, e);
-		p.loc = e.loc;
+		auto p=mk!Parameter(e.loc,isConst, null, e);
 		return [p];
 	}
 	Parameter[] getParamTuple(BinaryExp!(Tok!"×") pr){
@@ -11868,8 +11698,7 @@ Expression expressionSemanticImpl(BinaryExp!(Tok!"→") ex,ExpSemContext context
 		params = getParam(ex.e1);
 	}
 
-	auto r = new ProductTy(params, ex.e2, false, isTuple, ex.captureAnnotation, ex.annotation, false);
-	r.loc = ex.loc;
+	auto r=mk!ProductTy(ex.loc,params, ex.e2, false, isTuple, ex.captureAnnotation, ex.annotation, false);
 	return expressionSemantic(r, context);
 }
 
@@ -12138,8 +11967,7 @@ Expression weakenHeld(Expression held,ExpSemContext context,scope bool delegate(
 	}
 	auto weak=eliminateVariables(held.type,&consumed);
 	if(!weak||weak is held.type||accepts&&!accepts(weak)) return held; // (the others are not consumed, see `holdValue`)
-	auto r=new TypeAnnotationExp(held,weak,TypeAnnotationType.annotation);
-	r.loc=held.loc;
+	auto r=mk!TypeAnnotationExp(held.loc,held,weak,TypeAnnotationType.annotation);
 	return expressionSemantic(r,context);
 }
 }
@@ -12329,8 +12157,7 @@ void resetFunction(FunctionDef fd,FunctionDef cause)in{
 			newfscope_.symtabInsert(capture);
 		}
 		auto loc=fd.captures[capture][0].loc;
-		auto id=new Identifier(capture.getName);
-		id.loc=loc;
+		auto id=mk!Identifier(loc,capture.getName);
 		id.meaning=consumed?newfscope_.split(capture,id):capture;
 		id.type=id.typeFromMeaning;
 		id.constLookup=!consumed;
@@ -12487,8 +12314,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 				if(fd.inferringReturnType&&!fsc.valueReturned&&mayDivergeByError(bdy)) fsc.endByError=true; // (error recovery: e.g., for `def f(n:!ℕ){ while tqx(n) { n+=1; } }`, whose return type would be `⊥` for `while true`, see `returnTypeUnknown`)
 				auto tpl=new TupleExp([]);
 				tpl.loc=fd.loc;
-				auto rete=new ReturnExp(tpl);
-				rete.loc=fd.loc;
+				auto rete=mk!ReturnExp(fd.loc,tpl);
 				fd.body_.s~=returnExpSemantic(rete,fd.body_.blscope_,bdyFlags);
 			}else{
 				if(!mayDivergeByError(bdy)) // (error recovery: e.g., after `if tqx(!a) { return x; }` for `a:⊥`, whose condition would not complete)
@@ -12749,8 +12575,7 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 				ok=false;
 				if(auto qtype=convertTy.getQuantum()){
 					if(isType(qtype)){
-						auto nrete=new TypeAnnotationExp(ret.e,qtype,TypeAnnotationType.annotation);
-						nrete.loc=ret.e.loc;
+						auto nrete=mk!TypeAnnotationExp(ret.e.loc,ret.e,qtype,TypeAnnotationType.annotation);
 						ret.e=nrete;
 						ret.e=expressionSemantic(ret.e,context);
 						ok=true;

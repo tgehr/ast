@@ -4260,6 +4260,11 @@ alias XorExp=BinaryExp!(Tok!"⊻");
 alias AndExp=BinaryExp!(Tok!"∧");
 alias Exp=Expression;
 
+T mk(T,A...)(Location loc,A args){ // (a new node at `loc`)
+	auto r=new T(args);
+	r.loc=loc;
+	return r;
+}
 
 template isOneOf(T,List...){
 	enum isOneOf=List.length!=0&&(is(T==List[0])||isOneOf!(T,List[1..$]));
