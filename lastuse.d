@@ -400,13 +400,17 @@ final class LastUse{
 		else if(!unread||fromNested) updateDependenciesOnConsumptionLocal(!fromNested);
 	}
 	private void noteBranchEvent(){ // (for the order of the branches of the enclosing conditionals, see `checkBranchOrder`)
+		auto outside=decl; // (the first version that `decl` derives from that is not in the branches noted so far, where the search for its outer version resumes for the next one, see `versionOutside`)
 		void note(BlockScope bs){
 			if(!isBranch(bs)) return;
 			noted~=bs;
 			auto p=cast(NestedScope)bs.parent;
 			auto at=p&&p.continuedLog?p.continuedLog.events.length:0; // (the order with the events of the code after the conditional, if `bs` is continued there)
 			if(kind==Kind.synthesizedForget) bs.uncomputations~=q(this,at);
-			else if(auto outer=outerVersion(decl,bs,true)) bs.outerConsumptions~=q(outer,this,at); // (also of the version that the code after a nested conditional whose other branch returns continues)
+			else{
+				outside=versionOutside(outside,bs,true);
+				if(auto outer=outerVersionFrom(outside,bs,true)) bs.outerConsumptions~=q(outer,this,at); // (also of the version that the code after a nested conditional whose other branch returns continues)
+			}
 		}
 		for(auto nsc=cast(NestedScope)scope_;nsc;nsc=nsc.lastUses.parent?cast(NestedScope)nsc.parent:null){ // (not the scopes around a nested function, e.g., a lambda, whose analysis has its own order: its captures are their events)
 			note(cast(BlockScope)nsc);
@@ -440,8 +444,14 @@ final class LastUse{
 	private static bool splitByConditional(Declaration d,NestedScope sc){ // (`d` is the version from before the split of the conditional of the branch `sc`)
 		return d.splitInto.any!(x=>x.scope_&&sc.getSiblingScopes().any!(s=>x.scope_.isNestedIn(s)));
 	}
-	static Declaration outerVersion(Declaration d,NestedScope sc,bool continued=false){ // (the version of a variable of the enclosing scope of `sc` that `d` is split from, or that is split from `d`; `continued`: also through the code after nested conditionals whose other branch returns)
+	private static Declaration versionOutside(Declaration d,Scope sc,bool continued){ // (the first version that `d` derives from that is not in `sc`, see `sourceVersion`; the versions before it are in the scopes around `sc` as well)
 		while(d&&d.scope_&&d.scope_.isNestedIn(sc)) d=sourceVersion(d,continued);
+		return d;
+	}
+	static Declaration outerVersion(Declaration d,NestedScope sc,bool continued=false){ // (the version of a variable of the enclosing scope of `sc` that `d` is split from, or that is split from `d`; `continued`: also through the code after nested conditionals whose other branch returns)
+		return outerVersionFrom(versionOutside(d,sc,continued),sc,continued);
+	}
+	private static Declaration outerVersionFrom(Declaration d,NestedScope sc,bool continued){ // (`outerVersion` for a version that is not in `sc`, see `versionOutside`)
 		d=climbInto(d,sc.parent,continued); // (in the code after the conditional, see `NestedScope.continuedLog`, also after a nested conditional there whose other branch returns, e.g., `a` for the forget of `v0` in `if k { if m { x:=(a,true); assert(false); } w:=dup(v0); assert(false); }` after `if !k { y:=(a,true); assert(false); }`)
 		while(continued&&d&&d.scope_ is sc.parent&&continuedMerge(d)&&d.mergedFrom[0].scope_ !is sc&&d.mergedFrom[0].scope_&&d.mergedFrom[0].scope_.isNestedIn(sc.parent)&&!splitByConditional(d,sc)){ // (merged after a later conditional whose other branch returns, which the code after the conditional of `sc` continues as well: the version before it, e.g., `a` for `forget(v0)` in `if k { … assert(false); } if l { … assert(false); } forget(v0);`; not through the merge of an earlier conditional, e.g., `a` for an uncomputation in a branch of `if !k { … } else { … }` after `if k { … assert(false); }`)
 			auto m=d.mergedFrom[0];
@@ -451,7 +461,7 @@ final class LastUse{
 		}
 		if(d&&d.scope_ is sc.parent&&d.mergedFrom.length==1&&d.mergedFrom[0].scope_ is sc){ // (the version of the branch, which the code after the conditional continues)
 			d=d.mergedFrom[0];
-			while(d&&d.scope_&&d.scope_.isNestedIn(sc)) d=sourceVersion(d,continued); // (also through a nested conditional that the branch continues, e.g., `a` for `v0` in `if k { if l { x:=(a,true); assert(false); } } else { a:=X(a); … assert(false); } forget(v0);` after `v0:=dup(a);`)
+			d=versionOutside(d,sc,continued); // (also through a nested conditional that the branch continues, e.g., `a` for `v0` in `if k { if l { x:=(a,true); assert(false); } } else { a:=X(a); … assert(false); } forget(v0);` after `v0:=dup(a);`)
 		}
 		if(d&&d.scope_&&d.scope_ !is sc.parent&&sc.parent.isNestedIn(d.scope_)) d=sc.parent.getSplit(d); // (a version from further out)
 		return d&&d.scope_ is sc.parent?d:null;
