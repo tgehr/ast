@@ -1161,19 +1161,7 @@ bool explainInferenceFailure(CallExp ce,ProductTy ft,ProductTy cod,Scope sc,stri
 	// determine the square-bracket arguments (as in `ProductTy.tryMatch`)
 	auto gargs=new Expression[](names.length);
 	foreach(k,n;names){
-		Expression value=null;
-		if(auto low=subst[n].bound(false)){
-			if(sft.argTy(k)==qtypeTy||isQNumericTy(sft.argTy(k)))
-				low=low.getQuantum();
-			if(low&&!value) value=low;
-		}
-		if(auto high=subst[n].bound(true)){
-			if(sft.argTy(k)==ctypeTy)
-				high=high.getClassical();
-			else if(isQNumericTy(sft.argTy(k)))
-				high=high.getQuantum();
-			if(high&&!value) value=high;
-		}
+		auto value=sft.inferredArgument(k,subst[n]);
 		if(!value){
 			sc.error(format("cannot infer `%s` in call to %s",displayName(k),fun),ce.loc);
 			if(!iota(cod.nargs).any!(i=>cod.argTy(i).hasFreeVar(n)))
@@ -1185,13 +1173,7 @@ bool explainInferenceFailure(CallExp ce,ProductTy ft,ProductTy cod,Scope sc,stri
 		}
 		gargs[k]=value;
 	}
-	Expression garg;
-	if(sft.isTuple){
-		auto tgarg=new TupleExp(gargs);
-		tgarg.type=tupleTy(gargs.map!(garg=>garg.type).array);
-		tgarg.setSemCompleted();
-		garg=tgarg;
-	}else garg=gargs[0];
+	auto garg=sft.packArguments(gargs);
 	string inferredValues(){
 		return format("with %s",iota(names.length).map!(k=>format("`%s` inferred as `%s`",displayName(k),display(gargs[k]))).join(", "));
 	}

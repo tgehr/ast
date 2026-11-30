@@ -1132,11 +1132,14 @@ class ProductTy: Type{
 		auto ncod=cod.substitute(nsubst,tt);
 		return productTy(isConst,names,ndom,ncod,isSquare,isTuple,captureAnnotation,annotation,isClassical_);
 	}
+	private ProductTy sameShape(Expression rhs){ // (`rhs`, if it is a product type, with its parameters as a tuple iff they are one here, if possible)
+		auto r=cast(ProductTy)rhs;
+		if(!r) return null;
+		if(isTuple&&!r.dom.isTupleTy()) return null;
+		return r.setTuple(isTuple);
+	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
-		auto r=cast(ProductTy)rhs; // TODO: get rid of duplication (same code in opEquals)
-		if(!r) return false;
-		if(isTuple&&!r.dom.isTupleTy()) return false;
-		r=r.setTuple(isTuple);
+		auto r=sameShape(rhs);
 		if(!r) return false;
 		if(isConst.length!=r.isConst.length) return false;
 		if(isSquare!=r.isSquare||annotation>r.annotation||!captureAnnotationSubtype(r.captureAnnotation,captureAnnotation)||
@@ -1174,6 +1177,40 @@ class ProductTy: Type{
 		if(!stated) return unify(aty);
 		return statedFirst(stated,aty)?unify(stated)||unify(aty):unify(aty)||unify(stated);
 	}
+	Expression inferredArgument(size_t i,UnificationResult bounds){ // (the `i`-th square-bracket argument that unification found: its lower bound, else its upper bound)
+		Expression value=null;
+		if(auto low=bounds.bound(false)){
+			if(argTy(i)==qtypeTy||isQNumericTy(argTy(i)))
+				low=low.getQuantum();
+			if(low&&!value) value=low;
+		}
+		if(auto high=bounds.bound(true)){
+			if(argTy(i)==ctypeTy)
+				high=high.getClassical();
+			else if(isQNumericTy(argTy(i)))
+				high=high.getQuantum();
+			if(high&&!value) value=high;
+		}
+		return value;
+	}
+	Expression packArguments(Expression[] gargs){ // (the square-bracket arguments as one argument)
+		if(!isTuple){
+			assert(gargs.length==1);
+			return gargs[0];
+		}
+		auto tgarg=new TupleExp(gargs);
+		tgarg.type=tupleTy(gargs.map!(garg=>garg.type).array);
+		tgarg.setSemCompleted();
+		return tgarg;
+	}
+	private Expression inferredArguments(ref MapSX!(Id,UnificationResult) subst){ // (`null` if unification did not determine all of them)
+		auto gargs=new Expression[](names.length);
+		foreach(i,n;names){
+			gargs[i]=inferredArgument(i,subst[n]);
+			if(!gargs[i]) return null;
+		}
+		return packArguments(gargs);
+	}
 	Expression tryMatch(Expression arg,out Expression garg,Scope target=null)in{assert(isSquare&&cast(ProductTy)cod);}do{
 		auto cod=cast(ProductTy)this.cod;
 		assert(!!cod);
@@ -1196,31 +1233,8 @@ class ProductTy: Type{
 			auto st=i<stated.length?stated[i]:null;
 			if(!unifyStated(cod.argTy(i),st,aty,subst)) return null;
 		}
-		auto gargs=new Expression[](names.length);
-		foreach(i,n;names){
-			Expression value=null;
-			if(auto low=subst[n].bound(false)){
-				if(argTy(i)==qtypeTy||isQNumericTy(argTy(i)))
-					low=low.getQuantum();
-				if(low&&!value) value=low;
-			}
-			if(auto high=subst[n].bound(true)){
-				if(argTy(i)==ctypeTy)
-					high=high.getClassical();
-				else if(isQNumericTy(argTy(i)))
-					high=high.getQuantum();
-				if(high&&!value) value=high;
-			}
-			if(!value) return null;
-			gargs[i]=value;
-		}
-		if(!isTuple) assert(gargs.length==1);
-		if(isTuple){
-			auto tgarg=new TupleExp(gargs);
-			tgarg.type=tupleTy(gargs.map!(garg=>garg.type).array);
-			tgarg.setSemCompleted();
-			garg=tgarg;
-		}else garg=gargs[0];
+		garg=inferredArguments(subst);
+		if(!garg) return null;
 		cod=cast(ProductTy)tryApply(garg,true);
 		if(!cod) return null;
 		return cod.tryApply(arg,false,target);
@@ -1254,31 +1268,8 @@ class ProductTy: Type{
 				if(!cod.isConstForReverse[j]&&cod.argTy(j).hasFreeVar(n))
 					return null;
 		}
-		auto gargs=new Expression[](names.length);
-		foreach(i,n;names){
-			Expression value=null;
-			if(auto low=subst[n].bound(false)){
-				if(argTy(i)==qtypeTy||isQNumericTy(argTy(i)))
-					low=low.getQuantum();
-				if(low&&!value) value=low;
-			}
-			if(auto high=subst[n].bound(true)){
-				if(argTy(i)==ctypeTy)
-					high=high.getClassical();
-				else if(isQNumericTy(argTy(i)))
-					high=high.getQuantum();
-				if(high&&!value) value=high;
-			}
-			if(!value) return null;
-			gargs[i]=value;
-		}
-		if(!isTuple) assert(gargs.length==1);
-		if(isTuple){
-			auto tgarg=new TupleExp(gargs);
-			tgarg.type=tupleTy(gargs.map!(garg=>garg.type).array);
-			tgarg.setSemCompleted();
-			garg=tgarg;
-		}else garg=gargs[0];
+		garg=inferredArguments(subst);
+		if(!garg) return null;
 		auto r=tryApply(garg,true);
 		if(auto inst=cast(ProductTy)r)
 			foreach(j;0..inst.nargs)
@@ -1337,10 +1328,7 @@ class ProductTy: Type{
 		return r.substitute(subst);
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
-		auto r=cast(ProductTy)rhs;
-		if(!r) return false;
-		if(isTuple&&!r.dom.isTupleTy()) return false;
-		r=r.setTuple(isTuple);
+		auto r=sameShape(rhs);
 		if(!r) return false;
 		assert(isTuple==r.isTuple);
 		if(isConst!=r.isConst||isSquare!=r.isSquare||annotation!=r.annotation||captureAnnotation!=r.captureAnnotation||
@@ -1366,10 +1354,7 @@ class ProductTy: Type{
 	}
 
 	override bool isSubtypeImpl(Expression rhs,EqualityContext* ctx){
-		auto r=cast(ProductTy)rhs;
-		if(!r) return false;
-		if(isTuple&&!r.dom.isTupleTy()) return false;
-		r=r.setTuple(isTuple);
+		auto r=sameShape(rhs);
 		if(!r) return false;
 		if(isSquare!=r.isSquare||nargs!=r.nargs||!isConstCompatible(r))
 			return false;
