@@ -3629,7 +3629,7 @@ abstract class Scope{
 				if(sc.rnsymtab.get(sym.getId,null) !is sym) return; // (consumed when pushing the dependencies of another variable)
 				if(sym.isSemError()&&(!sym.scope_||!isNestedIn(sym.scope_))){
 					// TODO: why needed?
-					sym.scope_=this;
+					if(!sym.mergedInto||rnsymtab.get(sym.getId,null) is sym||symtab.get(sym.name.id,null) is sym) sym.scope_=this; // (not a merged version that is not in this scope, whose merge looks it up in its branch, see `LastUse.versionIn`)
 					return;
 				}
 				if(auto dd=cast(DeadDecl)sym){
