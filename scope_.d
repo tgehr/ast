@@ -1498,8 +1498,13 @@ abstract class Scope{
 	// the component replacements of the versions of the aggregate that `decl` derives from, which also apply to it (through
 	// splits, merges, promotions and writes of other components, e.g., to `x` after `x[2]:=X(x[2]);` in the body of
 	// `with{ t:=x[1]; }do{ … }`), with the versions they are registered for
+	private bool mayHaveComponentReplacements(){ // (some declaration here or in an enclosing scope, see `DeclProps.noteReplaced`)
+		foreach(ref props;&nestedDeclProps) if(props.replaced.length) return true;
+		return false;
+	}
 	final Q!(Declaration,DeclProp.ComponentReplacement*)[] versionComponentReplacements(Declaration decl){
 		typeof(return) r=[];
+		if(!mayHaveComponentReplacements()) return r; // (usually: otherwise, each version would look for its properties in each scope)
 		if(!decl.replacementVersions.length){ // (the versions of one chain of splits are distinct)
 			for(auto d=decl;d;d=d.splitFrom) foreach(crepl;componentReplacements(d)) r~=q(d,crepl);
 			return r;
@@ -1625,11 +1630,24 @@ abstract class Scope{
 		return cd;
 	}
 	private ConsumedDecl[] consumedTemporaries; // (in the current statement, see `afterStatement`)
-	final Identifier isConstThroughSplits(Declaration decl){
-		for(auto d=decl;d;d=d.splitFrom)
-			if(auto read=isConst(d))
-				return read;
-		return null;
+	final Identifier isConstThroughSplits(Declaration decl){ // (as `isConst` for `decl`, and then for each version that it is split from)
+		// one walk over the scopes instead of one for each version: each scope lists the declarations whose `const` blocks may be nonempty
+		Identifier read=null;
+		auto distance=size_t.max; // (the number of splits from `decl` to the version that `read` blocks)
+		foreach(ref props;&nestedDeclProps){
+			foreach(d;props.blocked){
+				auto prop=props.tryGet(d);
+				if(!prop||!prop.constBlock.length) continue;
+				size_t n=0;
+				auto x=decl;
+				for(;x&&x !is d&&n<distance;x=x.splitFrom) n++;
+				if(x is d&&n<distance){ // (for the same version, the first scope has it)
+					distance=n;
+					read=prop.constBlock[$-1];
+				}
+			}
+		}
+		return read;
 	}
 	final Declaration consume(Declaration decl,Identifier use,IndexExp consumedComponent=null,bool splitting=false,bool constBlockEnded=false){ // (`constBlockEnded`: a lazy consumption at a use where `decl` was `const`, see `LastUse.consume`)
 		if(use&&!decl.isSemError&&!use.isSemError){
