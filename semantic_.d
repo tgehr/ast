@@ -12737,7 +12737,7 @@ bool returnsOnEveryPath(Expression e,bool orAborts=false){ // (rather than abort
 	if(cast(ReturnExp)e) return true;
 	if(orAborts&&cast(AssertExp)e) return definitelyReturns(e);
 	if(auto ce=cast(CompoundExp)e){
-		foreach(s;ce.s) if(definitelyReturns(s)) return returnsOnEveryPath(s,orAborts);
+		foreach(s;ce.s) if(auto r=returnPaths(s,orAborts)) return r==2; // (the first statement that definitely returns decides)
 		return false;
 	}
 	if(auto ite=cast(IteExp)e) return ite.othw&&returnsOnEveryPath(ite.then,orAborts)&&returnsOnEveryPath(ite.othw,orAborts);
@@ -12747,6 +12747,17 @@ bool returnsOnEveryPath(Expression e,bool orAborts=false){ // (rather than abort
 		static if(language==silq) if(auto dw=cast(DoWhileExp)e) return !definitelyReturns(dw.bdy)||returnsOnEveryPath(dw.bdy,orAborts);
 	}
 	return false;
+}
+private int returnPaths(Expression e,bool orAborts){ // (0 unless `definitelyReturns(e)`, then 2 if `returnsOnEveryPath(e,orAborts)`, else 1; in one walk of the blocks and conditionals that are not analyzed yet: asking both at each level takes about n^2 steps for a chain of n `else if` branches)
+	if(e.type||!cast(CompoundExp)e&&!cast(IteExp)e) return definitelyReturns(e)?1+returnsOnEveryPath(e,orAborts):0; // (its type decides, or it is not a block or a conditional)
+	if(auto ce=cast(CompoundExp)e){
+		foreach(s;ce.s) if(auto r=returnPaths(s,orAborts)) return r;
+		return 0;
+	}
+	auto ite=cast(IteExp)e;
+	if(!ite.othw) return 0;
+	auto then=returnPaths(ite.then,orAborts);
+	return then?min(then,returnPaths(ite.othw,orAborts)):0;
 }
 bool containsReturn(CompoundExp ce){ // (on some path)
 	foreach(x;ce.subexpressions) if(cast(ReturnExp)x) return true;
