@@ -6901,11 +6901,11 @@ private Declaration eachLiveTypeDependent(Declaration decl,Scope sc,scope bool d
 	foreach(d;sc.typeMentioning) if(isLiveTypeDependent(d,decl)&&dg(d)) return d;
 	if(decl.scope_&&decl.scope_ !is sc&&decl.scope_.rnsymtab !is sc.rnsymtab)
 		foreach(d;decl.scope_.typeMentioning) if(isLiveTypeDependent(d,decl)&&dg(d)) return d;
-	if(!decl.scope_) return null;
+	if(!decl.scope_||sc is decl.scope_||!sc.isNestedIn(decl.scope_)) return null; // (then so are the scopes between them)
 	Scope[] visited; // (the declarations of `sc` and of the scopes visited so far shadow those of the scopes around them, e.g., versions consumed in an inner scope)
 	for(auto nsc=cast(NestedScope)sc;nsc;nsc=cast(NestedScope)nsc.parent){
 		auto csc=nsc.parent;
-		if(!csc||csc is decl.scope_||!csc.isNestedIn(decl.scope_)) break;
+		if(!csc||csc is decl.scope_) break;
 		foreach(d;csc.typeMentioning){
 			auto id=d.getId;
 			if(id !in sc.rnsymtab&&!visited.any!(vsc=>id in vsc.rnsymtab))
