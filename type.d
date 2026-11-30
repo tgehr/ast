@@ -1116,6 +1116,10 @@ class ProductTy: Type{
 		}
 		return cod.freeVarsImpl(v=>names.canFind(v.id)?0:dg(v));
 	}
+	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){
+		if(auto r=dom.freeIdentifiersImpl(dg)) return r;
+		return cod.freeIdentifiersImpl(id=>names.canFind(id.id)?0:dg(id));
+	}
 	private ProductTy relabel(Id oname,Id nname)in{
 		assert(names.canFind(oname));
 		assert(!hasFreeVar(nname));
@@ -1667,6 +1671,11 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		auto n=name;
 		return cod.freeVarsImpl(v=>n&&v.id==n?0:dg(v));
 	}
+	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){
+		if(auto ty=dom?dom:params[0].dtype) if(auto r=ty.freeIdentifiersImpl(dg)) return r;
+		auto n=name;
+		return cod.freeIdentifiersImpl(id=>n&&id.id==n?0:dg(id));
+	}
 	Id freshName(scope Expression[] avoid...){ // (a name for the bound variable that does not capture a variable of `avoid` or of the union)
 		auto nn=name?name:Id.intern("x");
 		while(avoid.any!(e=>e.hasFreeVar(nn))||nn!=name&&hasFreeVar(nn)) nn=nn.apos;
@@ -2133,40 +2142,7 @@ Identifier varTy(Id name,Expression type,bool classical=false)in{
 struct FreeIdentifiers{
 	Expression self;
 	int opApply(scope int delegate(Identifier) dg){
-		int rec(Expression e){
-			if(e.isLeafType()) return 0;
-			if(auto id=cast(Identifier)e) return dg(id);
-			if(auto pt=cast(ProductTy)e){
-				foreach(id;pt.dom.freeIdentifiers)
-					if(auto r=dg(id)) return r;
-				foreach(id;pt.cod.freeIdentifiers){
-					if(pt.names.canFind(id.id)) continue;
-					if(auto r=dg(id)) return r;
-				}
-				return 0;
-			}
-			if(auto ut=cast(UnionTy)e){
-				if(auto ty=ut.dom?ut.dom:ut.params[0].dtype)
-					foreach(id;ty.freeIdentifiers)
-						if(auto r=dg(id)) return r;
-				foreach(id;ut.cod.freeIdentifiers){
-					if(ut.name&&id.id==ut.name) continue;
-					if(auto r=dg(id)) return r;
-				}
-				return 0;
-			}
-			// statements bind local variables that are not free in the overall expression
-			import ast.substitute:blockFreeVarsImpl,functionDefFreeVarsImpl,blockFreeVarsImpl;
-			if(auto le=cast(LetExp)e) return blockFreeVarsImpl(le.s.s,le.e,dg);
-			if(auto lam=cast(LambdaExp)e) return functionDefFreeVarsImpl(lam.fd,dg);
-			if(auto fd=cast(FunctionDef)e) return functionDefFreeVarsImpl(fd,dg);
-			if(auto ce=cast(CompoundExp)e) return blockFreeVarsImpl(ce.s,null,dg);
-			foreach(x;e.components)
-				if(auto r=rec(x))
-					return r;
-			return 0;
-		}
-		return rec(self);
+		return self.freeIdentifiersImpl(dg);
 	}
 }
 bool isVariableMention(Identifier id){ // (a mention of a variable: not of a top-level function or type, which is never consumed, redefined or made `const`, e.g., `int` in `int[n]`)

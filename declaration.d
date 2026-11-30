@@ -445,6 +445,9 @@ class FunctionDef: FixedPointDeclaration{
 		import ast.substitute:functionDefFreeVarsImpl;
 		return functionDefFreeVarsImpl(this,dg);
 	}
+	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){
+		return freeVarsImpl(dg);
+	}
 	override Expression substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		import ast.substitute:substituteFunctionDefExp;
 		return substituteFunctionDefExp(this,subst,false,tt);

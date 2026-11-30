@@ -245,6 +245,10 @@ abstract class Expression: Node{
 	abstract bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet);
 
 	abstract int freeVarsImpl(scope int delegate(Identifier) dg);
+	int freeIdentifiersImpl(scope int delegate(Identifier) dg){ // (see `ast.type.freeIdentifiers`; the identifiers and the expressions that bind variables override it)
+		foreach(x;components) if(auto r=x.freeIdentifiersImpl(dg)) return r;
+		return 0;
+	}
 	static struct FreeVars{
 		Expression self;
 		int opApply(scope int delegate(Identifier) dg)in{
@@ -1378,6 +1382,9 @@ class Identifier: Expression{
 	override @property string kind(){return "identifier";}
 
 	override int freeVarsImpl(scope int delegate(Identifier) dg){
+		return dg(this);
+	}
+	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){
 		return dg(this);
 	}
 	override int componentsImpl(scope int delegate(Expression) dg){ return 0; }
@@ -3266,6 +3273,10 @@ class CompoundExp: Expression{
 		foreach(x;s) if(auto r=x.freeVarsImpl(dg)) return r;
 		return 0;
 	}
+	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){ // (statements bind local variables that are not free in the overall expression)
+		import ast.substitute:blockFreeVarsImpl;
+		return blockFreeVarsImpl(s,null,dg);
+	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		foreach(x;s) if(auto r=dg(x)) return r;
 		return 0;
@@ -3398,6 +3409,9 @@ class LambdaExp: Expression{
 	override int freeVarsImpl(scope int delegate(Identifier) dg){
 		import ast.substitute:functionDefFreeVarsImpl;
 		return functionDefFreeVarsImpl(fd,dg);
+	}
+	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){
+		return freeVarsImpl(dg);
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto r=cast(LambdaExp)rhs;
@@ -3587,6 +3601,9 @@ class LetExp: Expression{
 	override int freeVarsImpl(scope int delegate(Identifier) dg){
 		import ast.substitute:blockFreeVarsImpl;
 		return blockFreeVarsImpl(s.s,e,dg);
+	}
+	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){
+		return freeVarsImpl(dg);
 	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		if(auto fwd=isForward(true)){
