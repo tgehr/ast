@@ -26,20 +26,6 @@ alias Id = ast_exp.Id;
 alias IdMap(T) = MapSX!(Id,T);
 alias IdSet=IdMap!Unit;
 
-ast_exp.Identifier[] uniqueIds(ast_exp.Identifier[] ids) {
-	static if(false) {
-		return ids;
-	} else {
-	auto r = appender!(ast_exp.Identifier[]);
-	IdSet seen;
-	foreach(id; ids) {
-		if(id.id in seen) continue;
-		seen[id.id] = unit;
-		r.put(id);
-	}
-	return r[];}
-}
-
 struct AssignOp {
 	string aop;
 	string binop;

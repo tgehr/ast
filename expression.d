@@ -358,7 +358,6 @@ abstract class Expression: Node{
 	}
 	static if(language==silq){
 		final bool isQfree(){ return getAnnotation()>=Annotation.qfree; }
-		final bool isMfree(){ return getAnnotation()>=Annotation.mfree; }
 	}else static if(language==psi){
 		final bool isPure(){ return getAnnotation()>=Annotation.pure_; }
 	}

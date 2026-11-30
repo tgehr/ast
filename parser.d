@@ -269,22 +269,10 @@ struct Parser{
 		mutedErrors=state.mutedErrors;
 		ttype=tok.type;
 	}
-	void commitState(SavedState state){
-		muteerr--; code.popAnchor(Anchor(code.s)); // release the anchor without rewinding
-	}
 	Token peek(int x=1){
 		if(x<code.e-code.s) return code.buffer[code.n+x & code.buffer.length-1]; // breaking encapsulation for efficiency
 		auto save = saveState();
 		foreach(i;0..x) nextToken();
-		auto t=tok;
-		restoreState(save);
-		return t;
-	}
-	Token peekPastParen(){
-		auto save = saveState();
-		nextToken();
-		skipToUnmatched();
-		nextToken();
 		auto t=tok;
 		restoreState(save);
 		return t;

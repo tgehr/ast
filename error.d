@@ -57,8 +57,6 @@ abstract class ErrorHandler{
 		return report(ErrorType.message, msg, loc);
 	}
 
-	bool showsEffect(){ return true; }
-
 	int getTabsize(){ return tabsize; }
 
 	this(){

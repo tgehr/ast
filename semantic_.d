@@ -8306,10 +8306,6 @@ Expression tryReverseSemantic(CallExp ce,ExpSemContext context){
 
 }
 
-Expression prepareForSubstitutionIntoType(Expression parent,FunTy ft,Expression exp,Scope sc,ref bool error){
-	return exp;
-}
-
 Expression qabortSemantic(bool isPresemantic,T,string name="__qabort")(CallExp ce,T context)if(is(T==ExpSemContext)&&!isPresemantic||is(T==DefineLhsContext)){
 	auto sc=context.sc;
 	static if(is(T==ExpSemContext)){
@@ -10210,12 +10206,6 @@ Expression expressionSemanticImpl(FieldExp fe,ExpSemContext context){
 }
 
 static if(language==silq){
-
-bool containsExpression(Expression haystack,Expression needle){
-	foreach(x;haystack.subexpressions)
-		if(x is needle) return true;
-	return false;
-}
 
 bool containsIndexLookup(Expression e){ // TODO: get rid of this
 	if(cast(FunctionDef)e||cast(LambdaExp)e) return true; // the body may be analyzed within this scope

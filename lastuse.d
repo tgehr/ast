@@ -340,14 +340,6 @@ final class LastUse{
 		nestedAfter=[];
 		prev=next=null;
 	}
-	void prepend(LastUse prev)in{
-		assert(!this.prev);
-		assert(!prev.next);
-	}do{
-		this.prev=prev;
-		prev.next=this;
-		// TODO: perform necessary updates
-	}
 	void append(LastUse next)in{
 		assert(!this.next);
 		assert(!next.prev);

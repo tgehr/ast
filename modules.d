@@ -139,10 +139,6 @@ bool isInPrelude(Scope sc){
 	return sc.isNestedIn(preludeScope);
 }
 
-bool isPreludeSource(Source src){
-	return src is preludeSrc;
-}
-
 
 string getActualPath(string path){
 	import util.path;
@@ -313,14 +309,4 @@ Scope getOperatorScope(ErrorHandler err, Location loc, string name){ // (with th
 		else stderr.writeln("error: failed to import operators");
 	}
 	return osc;
-}
-
-static if(language==silq)
-bool isInOperators(Declaration decl){
-	static if(operatorLowering) {
-		if(!operatorScope) return false;
-		return decl.scope_.isNestedIn(operatorScope);
-	} else {
-		return false;
-	}
 }

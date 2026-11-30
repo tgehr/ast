@@ -2379,10 +2379,6 @@ bool hasClassicalComponent(Expression e){ return e&&hasClassicalComponentTy(e.ty
 bool hasQuantumComponentTy(Expression e){ return !isClassicalTy(e); }
 bool hasQuantumComponent(Expression e){ return e&&hasQuantumComponentTy(e.type); }
 
-Expression typeOfBoolTy(bool classical){
-	return classical?ctypeTy:qtypeTy;
-}
-
 class QNumericTy: Type{ // (only used in Silq)
 	this(){
 		this.type=ctypeTy;
@@ -2411,12 +2407,6 @@ bool isQNumericTy(Expression e){
 	else return false;
 }
 bool isQNumeric(Expression e){ return e&&isQNumericTy(e.type); }
-
-Expression typeOfNumericTy(bool classical){
-	if(classical) return ctypeTy;
-	static if(language==silq) return qnumericTy;
-	else return typeTy;
-}
 
 Expression typeOfTupleTy(scope Expression[] e...)in{
 	assert(e.all!(e=>isType(e)||isQNumeric(e)));
