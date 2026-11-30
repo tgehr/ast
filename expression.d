@@ -244,7 +244,10 @@ abstract class Expression: Node{
 	}
 	abstract bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet);
 
-	abstract int freeVarsImpl(scope int delegate(Identifier) dg);
+	int freeVarsImpl(scope int delegate(Identifier) dg){ // (by default, the free variables of the components)
+		foreach(x;components) if(auto r=x.freeVarsImpl(dg)) return r;
+		return 0;
+	}
 	int freeIdentifiersImpl(scope int delegate(Identifier) dg){ // (see `ast.type.freeIdentifiers`; the identifiers and the expressions that bind variables override it)
 		foreach(x;components) if(auto r=x.freeIdentifiersImpl(dg)) return r;
 		return 0;
@@ -437,10 +440,6 @@ class TypeAnnotationExp: Expression{
 			return none!ℤ();
 		return this.e.asIntegerConstant(eval);
 	}
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		if(auto r=e.freeVarsImpl(dg)) return r;
-		return (type?type:t).freeVarsImpl(dg);
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		if(auto r=dg(e)) return r;
 		return dg(type?type:t);
@@ -514,9 +513,6 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 	override @property int rprec(){ return e.rprec; }
 	override string toString(){ return e.toString(); }
 	override string toStringImpl(int cl,int cr){ return e.toStringImpl(cl,cr); }
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		return e.freeVarsImpl(dg);
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		return dg(e);
 	}
@@ -1697,9 +1693,6 @@ class UnaryExp(TokenType op): AUnaryExp{
 	override bool isConstant(){ return e.isConstant(); }
 	override bool isTotal(){ return e.isTotal(); }
 
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		return e.freeVarsImpl(dg);
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		return dg(e);
 	}
@@ -1752,9 +1745,6 @@ class PostfixExp(TokenType op): Expression{
 	mixin PrecedenceToString;
 	override string toStringImpl(int cl,int cr){return _brk(e.toStringImpl(cl,lbp!op)~TokChars!op,cl,cr);}
 
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		return e.freeVarsImpl(dg);
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		return dg(e);
 	}
@@ -1797,11 +1787,6 @@ class IndexExp: Expression{ //e[a]
 	override string toStringImpl(int cl,int cr){
 		static if(language==silq) return _brk((isClassical_?"!":"")~e.toStringImpl(cl,lbp!(Tok!"["))~a.tupleToString(true),cl,cr);
 		else return _brk(e.toStringImpl(cl,lbp!(Tok!"["))~a.tupleToString(true),cl,cr);
-	}
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		if(auto r=e.freeVarsImpl(dg)) return r;
-		if(auto r=a.freeVarsImpl(dg)) return r;
-		return 0;
 	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		if(auto r=dg(e)) return r;
@@ -1979,12 +1964,6 @@ class SliceExp: Expression{
 		if(ne is e && nl is l && nr is r) return this;
 		return new SliceExp(ne,nl,nr);
 	}
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		if(auto x=e.freeVarsImpl(dg)) return x;
-		if(auto x=l.freeVarsImpl(dg)) return x;
-		if(auto x=r.freeVarsImpl(dg)) return x;
-		return 0;
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		if(auto x=dg(e)) return x;
 		if(auto x=dg(l)) return x;
@@ -2051,10 +2030,6 @@ class CallExp: Expression{
 	override string toStringImpl(int cl,int cr){
 		static if(language==silq) return _brk((isClassical_?"!":"")~e.toStringImpl(cl,lbp!(Tok!"("))~arg.tupleToString(isSquare),cl,cr);
 		else return _brk(e.toStringImpl(cl,lbp!(Tok!"("))~arg.tupleToString(isSquare),cl,cr);
-	}
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		if(auto r=e.freeVarsImpl(dg)) return r;
-		return arg.freeVarsImpl(dg);
 	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		if(auto r=dg(e)) return r;
@@ -2321,11 +2296,6 @@ abstract class ABinaryExp: Expression{
 	this(Expression left, Expression right){e1=left; e2=right;}
 	override bool isConstant(){
 		return e1.isConstant() && e2.isConstant();
-	}
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		if(auto r=e1.freeVarsImpl(dg)) return r;
-		if(auto r=e2.freeVarsImpl(dg)) return r;
-		return 0;
 	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		if(auto r=dg(e1)) return r;
@@ -2628,9 +2598,6 @@ class FieldExp: Expression{
 		return _brk(e.toStringImpl(cl,lbp!(Tok!"."))~"."~f.toString(),cl,cr);
 	}
 
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		return e.freeVarsImpl(dg);
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		return dg(e);
 	}
@@ -2695,12 +2662,6 @@ class IteExp: Expression{
 	}
 	override bool isCompound(){ return true; }
 
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		if(auto r=cond.freeVarsImpl(dg)) return r;
-		if(auto r=then.freeVarsImpl(dg)) return r;
-		if(othw) if(auto r=othw.freeVarsImpl(dg)) return r;
-		return 0;
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		if(auto r=dg(cond)) return r;
 		if(auto r=dg(then)) return r;
@@ -3266,10 +3227,6 @@ class CompoundExp: Expression{
 	static if(language==silq) bool lowersLoop; // (also in a copy that does not keep `loweredFrom`)
 	static if(language==silq) Expression[] entryUncomputation,exitUncomputation; // (as `ForgetExp.uncomputation`, for the quantum variables that its scope forgets on entry and at its end)
 
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		foreach(x;s) if(auto r=x.freeVarsImpl(dg)) return r;
-		return 0;
-	}
 	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){ // (statements bind local variables that are not free in the overall expression)
 		import ast.substitute:blockFreeVarsImpl;
 		return blockFreeVarsImpl(s,null,dg);
@@ -3340,10 +3297,6 @@ class TupleExp: Expression{
 	override bool isTotal(){ return e.all!(x=>x.isTotal()); }
 	final @property size_t length(){ return e.length; }
 
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		foreach(x;e) if(auto r=x.freeVarsImpl(dg)) return r;
-		return 0;
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		foreach(x;e) if(auto r=dg(x)) return r;
 		return 0;
@@ -3863,10 +3816,6 @@ class VectorExp: Expression{
 		return all!(i=>isEqual(e[i],r.e[i],&ctx))(iota(e.length));
 	}
 
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		foreach(x;e) if(auto r=x.freeVarsImpl(dg)) return r;
-		return 0;
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		foreach(x;e) if(auto r=dg(x)) return r;
 		return 0;
@@ -4133,9 +4082,6 @@ class AssertExp: Expression{
 		return e.isTotal()&&isTrue(e);
 	}
 
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		return e.freeVarsImpl(dg);
-	}
 	override int componentsImpl(scope int delegate(Expression) dg){
 		return dg(e);
 	}

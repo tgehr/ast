@@ -478,9 +478,6 @@ class ClassicalTy: Expression{
 	override int componentsImpl(scope int delegate(Expression) dg){
 		return dg(inner);
 	}
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		return inner.freeVarsImpl(dg);
-	}
 	override Expression substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		return new ClassicalTy(inner.substitute(subst,tt));
 	}
@@ -527,12 +524,6 @@ class TupleTy: Type,ITupleTy{
 	}
 	override bool isConstant(){ return types.all!(ty=>ty.isConstant()); }
 	override bool isTotal(){ return types.all!(ty=>ty.isTotal()); }
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		foreach(t;types)
-			if(auto r=t.freeVarsImpl(dg))
-				return r;
-		return 0;
-	}
 	override Type substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		auto ntypes=types.dup;
 		foreach(ref t;ntypes) t=t.substitute(subst,tt);
@@ -653,9 +644,6 @@ class ArrayTy: Type{
 	}
 	override bool isConstant(){ return next.isConstant(); }
 	override bool isTotal(){ return next.isTotal(); }
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		return next.freeVarsImpl(dg);
-	}
 	override ArrayTy substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		return arrayTy(next.substitute(subst,tt));
 	}
@@ -771,10 +759,6 @@ class VectorTy: Type, ITupleTy{
 	}
 	override bool isConstant(){ return next.isConstant() && num.isConstant(); }
 	override bool isTotal(){ return next.isTotal() && num.isTotal(); }
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		if(auto r=next.freeVarsImpl(dg)) return r;
-		return num.freeVarsImpl(dg);
-	}
 	override Expression substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		auto nnext=next.substitute(subst,tt),nnum=num.substitute(subst,tt);
 		if(!nnum.type||!isSubtype(nnum.type,ℕt(true))) return arrayTy(nnext);
@@ -1948,9 +1932,6 @@ class VariadicTy: Type{
 	}
 	override bool isConstant(){ return next.isConstant(); }
 	override bool isTotal(){ return next.isTotal(); }
-	override int freeVarsImpl(scope int delegate(Identifier) dg){
-		return next.freeVarsImpl(dg);
-	}
 	override Expression substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
 		return variadicTy(next.substitute(subst,tt),isClassical_);
 	}
