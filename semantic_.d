@@ -30,30 +30,28 @@ Identifier temporaryIdentifier(Location loc){ return temporaryIdentifier(freshNa
 void resetFreshNameCount(int count){ freshNameCounter=count; }
 int freshNameCount(){ return freshNameCounter; }
 
-Expression getFixedIntTy(Expression bits,bool isSigned,bool isClassical,Location loc,Scope isc){ // TODO: do not require a scope
-	assert(bits.isSemEvaluated());
-	auto sym=getPreludeSymbol(isSigned?"int":"uint",loc,isc);
+private Expression getPreludeTy(string name,Expression arg,bool isClassical,Location loc,Scope isc){ // (a type that a function of the prelude constructs, e.g., `uint[n]`) // TODO: do not require a scope
+	assert(arg.isSemEvaluated());
+	auto sym=getPreludeSymbol(name,loc,isc);
 	if(!sym.isSemCompleted()) return null;
 	sym.constLookup=true;
-	auto ce=new CallExp(sym,bits,true,isClassical);
+	auto ce=new CallExp(sym,arg,true,isClassical);
 	ce.loc=loc;
 	ce.type=isClassical?ctypeTy:qtypeTy;
 	ce.constLookup=true;
 	ce.setSemEvaluated();
 	return ce;
 }
-
+Expression getFixedIntTy(Expression bits,bool isSigned,bool isClassical,Location loc,Scope isc){
+	return getPreludeTy(isSigned?"int":"uint",bits,isClassical,loc,isc);
+}
 Expression getℤmodTy(Expression N,bool isStar,bool isClassical,Location loc,Scope isc){
-	assert(N.isSemEvaluated());
-	auto sym=getPreludeSymbol(isStar?"ℤstar":"ℤmod",loc,isc);
-	if(!sym.isSemCompleted()) return null;
-	sym.constLookup=true;
-	auto ce=new CallExp(sym,N,true,isClassical);
-	ce.loc=loc;
-	ce.type=isClassical?ctypeTy:qtypeTy;
-	ce.constLookup=true;
-	ce.setSemEvaluated();
-	return ce;
+	return getPreludeTy(isStar?"ℤstar":"ℤmod",N,isClassical,loc,isc);
+}
+Scope preludeTyScope(Expression type){ // (the scope of the use of the prelude function in such a type, to construct another one)
+	auto id=cast(Identifier)(cast(CallExp)type).e;
+	assert(!!id);
+	return id.scope_;
 }
 
 Identifier getDup(Location loc,Scope isc){
@@ -11261,21 +11259,15 @@ Expression arithmeticType(bool preserveBool,bool preserveZstar=false)(Expression
 	auto zmod2 = isℤmodTy(t2);
 	if(zmod1 || zmod2){
 		if(zmod1 && isSubtype(t2,ℤt(false))){
-			auto ce=cast(CallExp)t1, id=cast(Identifier)ce.e;
-			assert(!!id);
-			return getℤmodTy(zmod1.N,false,zmod1.isClassical&&t2.isClassical(),t1.loc,id.scope_); // TODO: do not require scope
+			return getℤmodTy(zmod1.N,false,zmod1.isClassical&&t2.isClassical(),t1.loc,preludeTyScope(t1));
 		}
 		if(zmod2 && isSubtype(t1,ℤt(false))){
-			auto ce=cast(CallExp)t2, id=cast(Identifier)ce.e;
-			assert(!!id);
-			return getℤmodTy(zmod2.N,false,t1.isClassical()&&zmod2.isClassical,t2.loc,id.scope_);
+			return getℤmodTy(zmod2.N,false,t1.isClassical()&&zmod2.isClassical,t2.loc,preludeTyScope(t2));
 		}
 		if(auto r=joinTypes(t1,t2)){
 			static if(!preserveZstar){
 				if(auto zmod3=isℤmodTy(r)){
-					auto ce=cast(CallExp)r, id=cast(Identifier)ce.e;
-					assert(!!id);
-					return getℤmodTy(zmod3.N,false,r.isClassical,t2.loc,id.scope_);
+					return getℤmodTy(zmod3.N,false,r.isClassical,t2.loc,preludeTyScope(r));
 				}
 			}
 			return r;
@@ -11299,9 +11291,7 @@ Expression divisionType(Expression t1, Expression t2){
 					return zmod2.isClassical?t1:t1.getQuantum();
 				}
 				if(isSubtype(t1,ℤt(false))){
-					auto ce=cast(CallExp)t2, id=cast(Identifier)ce.e;
-					assert(!!id);
-					return getℤmodTy(zmod2.N,false,t1.isClassical()&&zmod2.isClassical,t2.loc,id.scope_);
+					return getℤmodTy(zmod2.N,false,t1.isClassical()&&zmod2.isClassical,t2.loc,preludeTyScope(t2));
 				}
 			}
 		}
@@ -11337,11 +11327,7 @@ Expression nSubType(Expression t1, Expression t2){
 	if(!r) return null;
 	if(auto fi=isFixedIntTy(r)){
 		if(!fi.isSigned) return r;
-		auto ce=cast(CallExp)r;
-		assert(!!ce);
-		auto id=cast(Identifier)ce.e;
-		assert(!!id);
-		return getFixedIntTy(fi.bits,false,fi.isClassical,r.loc,id.scope_); // TODO: do not require scope
+		return getFixedIntTy(fi.bits,false,fi.isClassical,r.loc,preludeTyScope(r));
 	}
 	if(isSubtype(r,ℕt(false))) return r;
 	if(isSubtype(r,ℤt(false))) return ℕt(r.isClassical());

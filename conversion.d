@@ -529,11 +529,8 @@ Ret!witness ℤtoFixed(bool witness)(Expression from,Expression to,TypeAnnotatio
 			if(zmod.isStar){
 				if(annotationType>=TypeAnnotationType.coercion){
 					static if(witness){
-						auto ce=cast(CallExp)to;
-						auto id=cast(Identifier)ce.e;
-						assert(!!id);
-						import ast.semantic_:getℤmodTy;
-						auto nstar=getℤmodTy(zmod.N,false,true,to.loc,id.scope_);
+						import ast.semantic_:getℤmodTy,preludeTyScope;
+						auto nstar=getℤmodTy(zmod.N,false,true,to.loc,preludeTyScope(to));
 						return trans(typeExplicitConversion!witness(from,nstar,annotationType),
 						             typeExplicitConversion!witness(nstar,to,annotationType));
 					}else return true;
@@ -794,11 +791,8 @@ Ret!witness zmodVsUint(bool witness)(Expression from,Expression to,TypeAnnotatio
 				if(uintFrom.isClassical || !zmodTo.isClassical){
 					if(zmodTo.isStar){
 						if(uintFrom.isClassical/+||annotationType>=TypeAnnotationType.punning+/){
-							auto ce=cast(CallExp)from;
-							auto id=cast(Identifier)ce.e;
-							assert(!!id);
-							import ast.semantic_:getℤmodTy;
-							auto nstar=getℤmodTy(zmodTo.N,false,uintFrom.isClassical,to.loc,id.scope_);
+							import ast.semantic_:getℤmodTy,preludeTyScope;
+							auto nstar=getℤmodTy(zmodTo.N,false,uintFrom.isClassical,to.loc,preludeTyScope(from));
 							static if(witness){
 								return trans(typeExplicitConversion!witness(from,nstar,annotationType),
 								             typeExplicitConversion!witness(nstar,to,annotationType));
@@ -824,11 +818,8 @@ Ret!witness zmodVsUint(bool witness)(Expression from,Expression to,TypeAnnotatio
 		if(auto uintTo=isFixedIntTy(to)){
 			if(!uintTo.isSigned && (zmodFrom.isClassical || !uintTo.isClassical)){
 				if(zmodFrom.isStar){
-					auto ce=cast(CallExp)from;
-					auto id=cast(Identifier)ce.e;
-					assert(!!id);
-					import ast.semantic_:getℤmodTy;
-					auto nstar=getℤmodTy(zmodFrom.N,false,zmodFrom.isClassical,to.loc,id.scope_);
+					import ast.semantic_:getℤmodTy,preludeTyScope;
+					auto nstar=getℤmodTy(zmodFrom.N,false,zmodFrom.isClassical,to.loc,preludeTyScope(from));
 					static if(witness){
 						return trans(typeExplicitConversion!witness(from,nstar,TypeAnnotationType.annotation),
 						             typeExplicitConversion!witness(nstar,to,annotationType));

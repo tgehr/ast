@@ -2169,10 +2169,8 @@ class CallExp: Expression{
 				}
 				auto zmod1=isℤmodTy(this),zmod2=isℤmodTy(rcall);
 				if(zmod1&&zmod2&&zmod1.isStar!=zmod2.isStar&&zmod1.N==zmod2.N){
-					auto id=cast(Identifier)this.e;
-					assert(!!id);
-					import ast.semantic_:getℤmodTy;
-					return getℤmodTy(zmod1.N,false,zmod1.isClassical&&zmod2.isClassical,loc,id.scope_);
+					import ast.semantic_:getℤmodTy,preludeTyScope;
+					return getℤmodTy(zmod1.N,false,zmod1.isClassical&&zmod2.isClassical,loc,preludeTyScope(this));
 				}
 			}
 		}
