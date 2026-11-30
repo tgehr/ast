@@ -479,7 +479,26 @@ final class LastUse{
 		if(cancelableRecorded) return; // (an implicit `dup` that is cancelled later consumes at the time of the `dup`)
 		cancelableRecorded=true;
 		static bool version_(Declaration x,Declaration y){ return x is y||x.isSplitFrom(y)||y.isSplitFrom(x)||mergedVersion(y,x)||mergedVersion(x,y); } // (also a version that a merge has on one of its paths, e.g., the version of `w` before `if k { w:=X(w); }` for the merged one: through the `else` branch)
-		Declaration[] reached=[decl];
+		// the versions `x` with `version_(x,y)` for some reached `y`, by the cases of `version_`:
+		SetX!Declaration reached,reachedSplits,reachedMerged,reachedMergedSplits; // (the reached `y`, the versions they are split from, the versions `m` their merges have on their paths, and the versions those are split from)
+		void reach(Declaration y){
+			reached.insert(y);
+			foreach(a;y.splitSequence) reachedSplits.insert(a);
+			foreach(m;y.mergedFrom){
+				reachedMerged.insert(m);
+				foreach(a;m.splitSequence) reachedMergedSplits.insert(a);
+			}
+		}
+		bool versionOfReached(Declaration x){
+			if(x in reachedSplits||x in reachedMergedSplits) return true; // (`y.isSplitFrom(x)`, or `m.isSplitFrom(x)` for `mergedVersion(y,x)`)
+			foreach(a;x.splitSequence) if(a in reached||a in reachedMerged) return true; // (`x.isSplitFrom(y)`, or `x.isSplitFrom(m)` for `mergedVersion(y,x)`)
+			foreach(m;x.mergedFrom){ // (`mergedVersion(x,y)`)
+				if(m in reachedSplits) return true; // (`y.isSplitFrom(m)`)
+				foreach(a;m.splitSequence) if(a in reached) return true; // (`m.isSplitFrom(y)`)
+			}
+			return false;
+		}
+		reach(decl);
 		LastUse[] indirect;
 		auto candidates=scope_.lastUses.orderedCancelCandidates(scope_);
 		for(bool changed=true;changed;){
@@ -487,15 +506,15 @@ final class LastUse{
 			foreach(d;candidates){
 				auto lu=scope_.lastUses.here(d);
 				while(lu.forwardTo) lu=lu.forwardTo;
-				if(lu is this||lu.dep.isTop||reached.canFind(d)) continue;
+				if(lu is this||lu.dep.isTop||d in reached) continue;
 				bool viaReached=false,direct=false;
 				foreach(x;lu.dep.dependencies){
-					if(reached.any!(y=>version_(x,y))) viaReached=true;
+					if(versionOfReached(x)) viaReached=true;
 					if(version_(x,decl)) direct=true;
 				}
 				if(!viaReached) continue;
 				if(!direct) indirect~=lu;
-				reached~=d;
+				reach(d);
 				changed=true;
 			}
 		}
