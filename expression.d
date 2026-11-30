@@ -380,6 +380,14 @@ mixin template VariableFree(){
 		return combineTypes(this,rhs,meet)!is null;
 	}
 }
+mixin template AtomicType(){ // (a type without components that is its own copy and its own value, e.g., `𝔹`)
+	override typeof(this) copyImpl(CopyArgs args){ return this; }
+	override bool isConstant(){ return true; }
+	override bool isTotal(){ return true; }
+	override Expression evalImpl(){ return this; }
+	mixin VariableFree;
+	override int componentsImpl(scope int delegate(Expression) dg){ return 0; }
+}
 
 enum TypeAnnotationType{
 	annotation,

@@ -267,9 +267,6 @@ class NumericTy: Type{
 		assert(ty !is this);
 		return nty <= ty.nty && classical >= ty.classical;
 	}
-	override NumericTy copyImpl(CopyArgs args){
-		return this;
-	}
 	override string toString(){
 		size_t i = 1;
 		static if(language==silq) {
@@ -285,14 +282,8 @@ class NumericTy: Type{
 			case NumericType.ℂ: return "!ℂ"[i..$];
 		}
 	}
-	override bool isConstant(){ return true; }
-	override bool isTotal(){ return true; }
-	override Expression evalImpl(){ return this; }
 	override bool isLeafType(){ return true; }
-	mixin VariableFree;
-	override int componentsImpl(scope int delegate(Expression) dg){
-		return 0;
-	}
+	mixin AtomicType;
 }
 static if(language==silq) private NumericTy[2][7] theNumeric;
 else private NumericTy[7] theNumeric;
@@ -353,9 +344,6 @@ class AggregateTy: Type{
 		this.type=typeTy(); // TODO
 		setSemEvaluated();
 	}
-	override AggregateTy copyImpl(CopyArgs args){
-		return this;
-	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		if(auto r=cast(AggregateTy)rhs)
 			return decl is r.decl && classical==r.classical;
@@ -364,8 +352,6 @@ class AggregateTy: Type{
 	override string toString(){
 		return decl&&decl.name?decl.name.name:"<anonymous aggregate>";
 	}
-	override bool isConstant(){ return true; }
-	override bool isTotal(){ return true; }
 	override AggregateTy getClassical(){
 		static if(language==silq) return classicalTy;
 		else return this;
@@ -375,11 +361,7 @@ class AggregateTy: Type{
 		else return this;
 	}
 
-	override Expression evalImpl(){ return this; }
-	mixin VariableFree;
-	override int componentsImpl(scope int delegate(Expression) e){
-		return 0;
-	}
+	mixin AtomicType;
 }
 
 class ContextTy: Type{
@@ -390,11 +372,6 @@ class ContextTy: Type{
 		this.type = classical ? ctypeTy() : typeTy();
 		setSemEvaluated();
 	}
-	override ContextTy copyImpl(CopyArgs args){
-		return this;
-	}
-	override bool isConstant(){ return true; }
-	override bool isTotal(){ return true; }
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto r=cast(ContextTy)rhs;
 		return r&&r.classical==classical;
@@ -406,12 +383,8 @@ class ContextTy: Type{
 	override ContextTy getClassical(){
 		return contextTy(true);
 	}
-	override Expression evalImpl(){ return this; }
 	override bool isLeafType(){ return true; }
-	mixin VariableFree;
-	override int componentsImpl(scope int delegate(Expression) e){
-		return 0;
-	}
+	mixin AtomicType;
 }
 static if(language==silq) private ContextTy[2] theContextTy;
 else private ContextTy theContextTy;
@@ -426,14 +399,9 @@ class BottomTy: Type{
 		type = etypeTy;
 		setSemEvaluated();
 	}
-	override BottomTy copyImpl(CopyArgs args){
-		return this;
-	}
 	override string toString(){
 		return "⊥";
 	}
-	override bool isConstant(){ return true; }
-	override bool isTotal(){ return true; }
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		return !!cast(BottomTy)rhs;
 	}
@@ -446,12 +414,8 @@ class BottomTy: Type{
 	override BottomTy getClassical(){
 		return this;
 	}
-	override Expression evalImpl(){ return this; }
 	override bool isLeafType(){ return true; }
-	mixin VariableFree;
-	override int componentsImpl(scope int delegate(Expression) e){
-		return 0;
-	}
+	mixin AtomicType;
 }
 private BottomTy theBottomTy;
 BottomTy bottom(){
@@ -888,21 +852,12 @@ class StringTy: Type{
 		this.type=typeOfStringTy(classical);
 		setSemEvaluated();
 	}
-	override StringTy copyImpl(CopyArgs args){
-		return this;
-	}
 	override string toString(){
 		static if(language==silq) return classical?"!string":"string";
 		else return "string";
 	}
-	override bool isConstant(){ return true; }
-	override bool isTotal(){ return true; }
-	override Expression evalImpl(){ return this; }
 	override bool isLeafType(){ return true; }
-	mixin VariableFree;
-	override int componentsImpl(scope int delegate(Expression) dg){
-		return 0;
-	}
+	mixin AtomicType;
 }
 
 StringTy stringTy(bool classical=true){
