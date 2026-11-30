@@ -1262,6 +1262,9 @@ static if(language==silq)
 Expression unfoldTypeVariables(Expression e,scope bool delegate(Declaration) which=null){ // (`e` with the values of the local type variables that it mentions, e.g., `𝔹^n` for `t` after `t:=𝔹^n`, see `typeVariableValue`; `which`: only those)
 	import ast.type:freeIdentifiers;
 	if(!e||e.isLeafType()||!e.isSemCompleted()) return e;
+	bool any=false; // (usually, there is no type variable: then nothing is allocated)
+	foreach(id;e.freeIdentifiers) if((!which||id.meaning&&which(id.meaning))&&id.typeVariableValue()){ any=true; break; }
+	if(!any) return e;
 	MapSX!(Id,Expression) subst;
 	SetX!Id other;
 	foreach(id;e.freeIdentifiers){
