@@ -542,13 +542,15 @@ abstract class Scope{
 			if(nsc.parent.rnsymtab.get(decl.getId,null) is decl) add(nsc.parent);
 	}
 	final Declaration[] typeMentioning(){ // (the declarations of `rnsymtab` whose types may mention variables, in the order of `rnsymtab`)
-		Q!(size_t,Declaration)[] r;
+		auto r=new Q!(size_t,Declaration)[](typeMentioning_.length); // (not appended one by one, as in `LastUses.orderedCancelCandidates`)
+		size_t n=0;
 		Declaration[] gone;
 		foreach(d;typeMentioning_){
 			size_t pos;
 			if(rnsymtab.get(d.getId,null) !is d||!mayMentionInType(d)||!rnsymtab.tryGetPosition(d.getId,pos)){ gone~=d; continue; }
-			r~=q(pos,d);
+			r[n++]=q(pos,d);
 		}
+		r=r[0..n];
 		foreach(d;gone) typeMentioning_.remove(d);
 		numTypeMentioningAtPrune=typeMentioning_.length;
 		sort!"a[0]<b[0]"(r);

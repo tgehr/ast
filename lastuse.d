@@ -2513,11 +2513,13 @@ struct LastUses{
 			pruneCancelCandidates(sc);
 			numCancelCandidates=cancelCandidates.length;
 		}
-		Q!(size_t,Declaration)[] r;
+		auto r=new Q!(size_t,Declaration)[](cancelCandidates.length); // (not appended one by one: each append asks the garbage collector for the capacity of the array)
+		size_t n=0;
 		foreach(d;cancelCandidates){
 			size_t pos;
-			if(lastUses.tryGetPosition(d,pos)) r~=q(pos,d);
+			if(lastUses.tryGetPosition(d,pos)) r[n++]=q(pos,d);
 		}
+		r=r[0..n];
 		sort!"a[0]<b[0]"(r);
 		return r.map!(x=>x[1]).array;
 	}
