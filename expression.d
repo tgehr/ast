@@ -235,7 +235,7 @@ abstract class Expression: Node{
 	final bool unify(Expression rhs,ref MapSX!(Id,UnificationResult) subst, bool meet){ // (`rhs` can be unevaluated, e.g., a stated type, see `ast.type.statedType`)
 		if(unifyImpl(rhs,subst,meet)) return true;
 		auto l=eval(),r=rhs.eval();
-		if(l.unifyImpl(r,subst,meet) || isSubtype(r,l)) return true;
+		if((l !is this||r !is rhs)&&l.unifyImpl(r,subst,meet) || isSubtype(r,l)) return true; // (not the same attempt again: it would double the work at each level of the type)
 		static if(language==silq){
 			auto ur=unfoldTypeVariables(r);
 			if(ur !is r) return unify(ur,subst,meet);
