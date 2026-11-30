@@ -1320,6 +1320,14 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 		for(auto ns=cast(NestedScope)s;ns;ns=cast(NestedScope)ns.parent) if(cast(TypeScope)ns) return true;
 		return false;
 	}
+	static bool withinFunctionOf(Scope s,Declaration d){ // (a parameter of a function that was analyzed again, which declares its parameters in a scope of its own, see `ast.semantic_.reanalyzePassiveFunction`, e.g., in the return type of the function of a lowered loop, which the previous analysis determined)
+		static if(language==silq){
+			auto fs=cast(FunctionScope)d.scope_;
+			if(!fs||!cast(Parameter)d) return false;
+			for(;s;s=s.parentScope()) if(auto sfs=cast(FunctionScope)s) if(sfs.fd is fs.fd) return true;
+		}
+		return false;
+	}
 	Scope[] twinned=[root]; // (function scopes whose declarations are twinned)
 	bool inTwinned(Scope s){
 		foreach(t;twinned) if(s is t||t&&s.isNestedIn(t)) return true;
@@ -1385,7 +1393,7 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			// declarations lexically outer to the substituted function are
 			// substituted away; others (e.g. from inserted values) stay
 			auto outer=let?root:fd.scope_||!fd.fscope_?fd.scope_:fd.fscope_.parent; // (for a function analyzed in a type, the scope of the analysis, as for the twin)
-			if(d.scope_&&outer&&(outer.isNestedIn(d.scope_)||carried(outer))){ // (a `let` expression carried by a type finds its free variables by name)
+			if(d.scope_&&outer&&(outer.isNestedIn(d.scope_)||carried(outer)||withinFunctionOf(outer,d))){ // (a `let` expression carried by a type finds its free variables by name)
 				if(auto id=cast(Identifier)*pe) if(id.meaning){
 					if(!let||id.meaning.canonicalSource is d.canonicalSource) return id.meaning; // (in a `let` expression, only the twin of the same variable is a renaming)
 				}
