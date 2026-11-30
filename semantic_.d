@@ -4589,7 +4589,9 @@ Expression defineLhsSemanticImpl(SliceExp slc,DefineLhsContext context){
 	return defineLhsSemanticImplCurrentlyUnsupported(slc,context);
 }
 
-Expression defineLhsSemanticImpl(TupleExp tpl,DefineLhsContext context){
+Expression defineLhsSemanticImpl(T)(T agg,DefineLhsContext context)if(is(T==TupleExp)||is(T==VectorExp)){ // TODO: do we even keep this for `VectorExp`?
+	enum isTuple=is(T==TupleExp);
+	enum what=isTuple?"tuple":"vector";
 	auto ctype=unfoldTypeVariable(context.type); // (the structure of the value of a type variable)
 	auto at=cast(ArrayTy)ctype;
 	auto vt=cast(VectorTy)ctype;
@@ -4598,13 +4600,13 @@ Expression defineLhsSemanticImpl(TupleExp tpl,DefineLhsContext context){
 	if(auto te=cast(TupleExp)context.initializer) es=te.e;
 	if(auto ve=cast(VectorExp)context.initializer) es=ve.e;
 	bool isBottom=context.type&&isEmpty(context.type);
-	foreach(i,ref e;tpl.e){
+	foreach(i,ref e;agg.e){
 		auto ttype=at?at.next:vt?vt.next:tt&&i<tt.length?tt[i]:isBottom?bottom:null;
 		auto ninit=i<es.length?es[i]:null;
 		e=defineLhsSemantic!isPresemantic(e,context.nest(context.constResult,ttype,ninit));
-		propErr(e,tpl);
+		propErr(e,agg);
 	}
-	static if(!isPresemantic) static if(language==silq) foreach(e;tpl.e){ // (a later component can make a new version of the aggregate of an earlier one, e.g., `(x[3],x[k]):=(x[k],x[3])` with `x:!𝔹×!ℕ×!ℕ×!ℕ`, which the second one makes `!ℕ^4`: the earlier one also writes that version)
+	static if(isTuple&&!isPresemantic) static if(language==silq) foreach(e;agg.e){ // (a later component can make a new version of the aggregate of an earlier one, e.g., `(x[3],x[k]):=(x[k],x[3])` with `x:!𝔹×!ℕ×!ℕ×!ℕ`, which the second one makes `!ℕ^4`: the earlier one also writes that version)
 		auto idx=cast(IndexExp)e;
 		if(!idx||!idx.byRef||idx.isSemError()) continue;
 		auto id=getIdFromIndex(idx);
@@ -4619,99 +4621,53 @@ Expression defineLhsSemanticImpl(TupleExp tpl,DefineLhsContext context){
 			if(!idx.type) idx.setSemError();
 		}
 		updateIndexTypes(idx);
-		propErr(idx,tpl);
+		propErr(idx,agg);
 	}
 	static if(!isPresemantic){
 		auto sc=context.sc;
 		if(context.type){
 			if(tt){
-				if(tpl.length!=tt.length){
-					if(context.erroneousInitializer) tpl.setSemError();
-					else specificityErrorOrDefer(sc,text("inconsistent number of tuple entries for definition: ",tpl.length," vs. ",tt.length),tpl.loc,tpl);
+				if(agg.e.length!=tt.length){
+					if(context.erroneousInitializer) agg.setSemError();
+					else specificityErrorOrDefer(sc,text("inconsistent number of ",what," entries for definition: ",agg.e.length," vs. ",tt.length),agg.loc,agg);
 				}
 			}else if(vt){
 				// TODO: technically this violates type refinement
-				auto lit=LiteralExp.makeInteger(tpl.e.length);
+				auto lit=LiteralExp.makeInteger(agg.e.length);
 				Expression neq=new NeqExp(lit,vt.num);
 				neq=expressionSemantic(neq,context.expSem.nestConst);
 				assert(neq.isSemCompleted());
 				if(neq.eval()==LiteralExp.makeBoolean(1)){
-					if(context.erroneousInitializer) tpl.setSemError();
-					else specificityErrorOrDefer(sc,text("inconsistent number of tuple entries for definition: ",tpl.e.length," vs. ",vt.num.eval),tpl.loc,tpl);
+					if(context.erroneousInitializer) agg.setSemError();
+					else specificityErrorOrDefer(sc,text("inconsistent number of ",what," entries for definition: ",agg.e.length," vs. ",vt.num.eval),agg.loc,agg);
 				}
 			}else if(!at&&!isBottom){
 				if(!(context.erroneousInitializer&&cast(UnionTy)ctype)){ // (error recovery: the definition opens a union only if its initializer has no error, see `openUnions`)
-					sc.error(format("cannot unpack type `%s` as a tuple",context.type),tpl.loc);
-					explainUnpacking(tpl,context.initializer,context.type,sc);
+					sc.error(format("cannot unpack type `%s` as a %s",context.type,what),agg.loc);
+					static if(isTuple) explainUnpacking(agg,context.initializer,context.type,sc);
 				}
-				tpl.setSemError();
+				agg.setSemError();
 			}
 		}else{
-			if(!sc.inferenceMode) tpl.setSemError(); // TODO: ok?
+			if(!sc.inferenceMode) agg.setSemError(); // TODO: ok?
 			else markDeferredSpecificityCheck(sc);
 		}
-		if(isBottom) tpl.type=bottom;
-		else if(tpl.e.all!(e=>!!e.type))
-			tpl.type=tupleTy(tpl.e.map!(e=>e.type).array);
-	}
-	return tpl;
-}
-Expression defineLhsSemanticImpl(VectorExp vec,DefineLhsContext context){
-	// TODO: do we even keep this?
-	auto ctype=unfoldTypeVariable(context.type); // (the structure of the value of a type variable)
-	auto at=cast(ArrayTy)ctype;
-	auto vt=cast(VectorTy)ctype;
-	auto tt=!at&&!vt&&ctype?ctype.isTupleTy:null;
-	Expression[] es=[];
-	if(auto te=cast(TupleExp)context.initializer) es=te.e;
-	if(auto ve=cast(VectorExp)context.initializer) es=ve.e;
-	bool isBottom=context.type&&isEmpty(context.type);
-	foreach(i,ref e;vec.e){
-		auto ttype=at?at.next:vt?vt.next:tt&&i<tt.length?tt[i]:isBottom?bottom:null;
-		auto ninit=i<es.length?es[i]:null;
-		auto ncontext=context.nest(context.constResult,ttype,ninit);
-		e=defineLhsSemantic!isPresemantic(e,ncontext);
-		propErr(e,vec);
-	}
-	static if(!isPresemantic){
-		auto sc=context.sc;
-		if(context.type){
-			if(tt){
-				if(vec.e.length!=tt.length){
-					if(context.erroneousInitializer) vec.setSemError();
-					else specificityErrorOrDefer(sc,text("inconsistent number of vector entries for definition: ",vec.e.length," vs. ",tt.length),vec.loc,vec);
-				}
-			}else if(vt){
-				// TODO: technically this violates type refinement
-				auto lit=LiteralExp.makeInteger(vec.e.length);
-				Expression neq=new NeqExp(lit,vt.num);
-				neq=expressionSemantic(neq,context.expSem.nestConst);
-				assert(neq.isSemCompleted());
-				if(neq.eval()==LiteralExp.makeBoolean(1)){
-					if(context.erroneousInitializer) vec.setSemError();
-					else specificityErrorOrDefer(sc,text("inconsistent number of vector entries for definition: ",vec.e.length," vs. ",vt.num.eval),vec.loc,vec);
-				}
-			}else if(!at&&!isBottom){ // (`⊥`: as for a tuple)
-				if(!(context.erroneousInitializer&&cast(UnionTy)ctype)) sc.error(format("cannot unpack type `%s` as a vector",context.type),vec.loc); // (see above)
-				vec.setSemError();
-			}
-		}else{
-			if(!sc.inferenceMode) vec.setSemError(); // TODO: ok?
-			else markDeferredSpecificityCheck(sc);
-		}
-		if(isBottom) vec.type=bottom;
-		if(vec.e.all!(e=>!!e.type)){
+		if(isBottom) agg.type=bottom;
+		static if(isTuple){
+			if(!isBottom&&agg.e.all!(e=>!!e.type))
+				agg.type=tupleTy(agg.e.map!(e=>e.type).array);
+		}else if(agg.e.all!(e=>!!e.type)){ // (also for `⊥`)
 			Expression t=bottom;
-			foreach(e;vec.e){
+			foreach(e;agg.e){
 				t=joinTypes(t,e.type);
 				if(!t) break;
 			}
-			if(t) vec.type=vectorTy(t, vec.e.length);
-			else if(vec.e.length) vec.type=tupleTy(vec.e.map!(e=>e.type).array);
-			else vec.type=vectorTy(bottom, 0);
+			if(t) agg.type=vectorTy(t, agg.e.length);
+			else if(agg.e.length) agg.type=tupleTy(agg.e.map!(e=>e.type).array);
+			else agg.type=vectorTy(bottom, 0);
 		}
 	}
-	return vec;
+	return agg;
 }
 Expression defineLhsSemanticImpl(VectorForExp vfe,DefineLhsContext context){
 	return vfe; // handled by `lowerDefine`
