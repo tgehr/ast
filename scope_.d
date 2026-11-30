@@ -526,8 +526,7 @@ abstract class Scope{
 		numTypeMentioningAtPrune=typeMentioning_.length;
 	}
 	static bool mayMentionInType(Declaration decl){ // (or its type is still to be determined)
-		import ast.semantic_: typeForDeclNoAnalyze;
-		auto type=typeForDeclNoAnalyze(decl);
+		auto type=decl.typeNoAnalyze();
 		if(!type) return cast(VarDecl)decl||cast(FunctionDef)decl; // (e.g., `addVariable` determines the type after the insertion)
 		return decl.typeWithoutMentions !is type&&!(type.isSemEvaluated()&&!type.freeIdentifiers.any!(id=>isVariableMention(id)));
 	}
@@ -937,8 +936,7 @@ abstract class Scope{
 	}
 	static if(language==silq)
 	final void pinTypeMentions(Declaration meaning){ // (the variables that the type of `meaning` mentions are live where it is used)
-		import ast.semantic_: typeForDeclNoAnalyze;
-		if(auto type=typeForDeclNoAnalyze(meaning)) pinMentions(type);
+		if(auto type=meaning.typeNoAnalyze()) pinMentions(type);
 	}
 	static if(language==silq)
 	final void pinMentions(Expression type){ // (the variables that `type` mentions are live here, also through the values of type variables, e.g., `n` for `x:a` after `a:=𝔹^n`, see `unfoldTypeVariables`)

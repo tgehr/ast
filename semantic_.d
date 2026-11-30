@@ -5852,7 +5852,7 @@ private bool mayHaveSortType(Expression e,Scope sc,bool whole=false){ // (before
 static if(language==silq)
 private bool mayBeSortType(Expression type){ // (whether the values of `type` can be types, or `type` can be empty, e.g., `*` or `⊥`, or `T` for a type variable `T`)
 	return isTypeTy(type)||isEmptyTy(type)||type.freeIdentifiers.any!((id){
-		auto t=id.meaning?typeForDeclNoAnalyze(id.meaning):null;
+		auto t=id.meaning?id.meaning.typeNoAnalyze():null;
 		return !t||isTypeTy(t);
 	});
 }
@@ -6670,16 +6670,11 @@ Scope.DeclProp.ComponentReplacement[][] unnestComponentReplacements(Scope.DeclPr
 	return result;
 }
 
-Expression typeForDeclNoAnalyze(Declaration decl){
-	// like typeForDecl, but never triggers further semantic analysis
-	return decl.typeNoAnalyze();
-}
-
 private bool mentionsVersionOf(Expression e,Declaration decl){
 	return e.freeIdentifiers.any!(id=>id.meaning&&id.meaning.canonicalSource is decl.canonicalSource);
 }
 private bool isLiveTypeDependent(Declaration d,Declaration decl){
-	auto type=typeForDeclNoAnalyze(d);
+	auto type=d.typeNoAnalyze();
 	if(!type||d.typeWithoutMentions is type) return false;
 	if(cast(DeadDecl)d) return false;
 	if(d.isSemError()) return false;
@@ -6714,16 +6709,13 @@ string typeDependency(Declaration dependent,Declaration decl){ // (the type of `
 	}
 	return format("type `%s`",type);
 }
-Declaration liveTypeDependent(Declaration decl,SymbolTable rnsymtab){
-	foreach(_,d;rnsymtab) if(isLiveTypeDependent(d,decl)) return d;
+private Declaration eachLiveTypeDependent(Declaration decl,SymbolTable rnsymtab,scope bool delegate(Declaration) dg){ // (the live declarations whose types depend on `decl`, until `dg` returns `true`: those of the table, and then of the scope of `decl`)
+	foreach(_,d;rnsymtab) if(isLiveTypeDependent(d,decl)&&dg(d)) return d;
 	if(decl.scope_&&decl.scope_.rnsymtab!is rnsymtab)
-		foreach(_,d;decl.scope_.rnsymtab) if(isLiveTypeDependent(d,decl)) return d;
+		foreach(_,d;decl.scope_.rnsymtab) if(isLiveTypeDependent(d,decl)&&dg(d)) return d;
 	return null;
 }
-Declaration liveTypeDependent(Declaration decl,Scope sc){ // (as `liveTypeDependent(decl,sc.rnsymtab)`, and then among the declarations of the scopes between `sc` and the scope of `decl`, e.g., of the body of a loop that contains a closure that captures `decl`, but only of those whose types may mention variables)
-	return eachLiveTypeDependent(decl,sc,(Declaration d)=>true);
-}
-private Declaration eachLiveTypeDependent(Declaration decl,Scope sc,scope bool delegate(Declaration) dg){ // (until `dg` returns `true`, see `liveTypeDependent`)
+private Declaration eachLiveTypeDependent(Declaration decl,Scope sc,scope bool delegate(Declaration) dg){ // (as for `sc.rnsymtab`, and then among the declarations of the scopes between `sc` and the scope of `decl`, e.g., of the body of a loop that contains a closure that captures `decl`, but only of those whose types may mention variables)
 	foreach(d;sc.typeMentioning) if(isLiveTypeDependent(d,decl)&&dg(d)) return d;
 	if(decl.scope_&&decl.scope_ !is sc&&decl.scope_.rnsymtab !is sc.rnsymtab)
 		foreach(d;decl.scope_.typeMentioning) if(isLiveTypeDependent(d,decl)&&dg(d)) return d;
@@ -6741,29 +6733,17 @@ private Declaration eachLiveTypeDependent(Declaration decl,Scope sc,scope bool d
 	}
 	return null;
 }
-
-Declaration[] liveTypeDependents(Declaration decl,Scope sc){ // (all of them, see `liveTypeDependent`)
-	Declaration[] r;
-	eachLiveTypeDependent(decl,sc,(Declaration d){ if(!r.canFind(d)) r~=d; return false; });
-	return r;
+Declaration liveTypeDependent(T)(Declaration decl,T where)if(is(T:Scope)||is(T==SymbolTable)){ // (the first one, see `eachLiveTypeDependent`)
+	return eachLiveTypeDependent(decl,where,(Declaration d)=>true);
 }
-Declaration[] liveTypeDependents(Declaration decl,SymbolTable rnsymtab){
+Declaration[] liveTypeDependents(T)(Declaration decl,T where)if(is(T:Scope)||is(T==SymbolTable)){ // (all of them)
 	Declaration[] r;
-	void scan(SymbolTable rnsymtab){
-		foreach(_,d;rnsymtab)
-			if(isLiveTypeDependent(d,decl)&&!r.canFind(d)) r~=d;
-	}
-	scan(rnsymtab);
-	if(decl.scope_&&decl.scope_.rnsymtab!is rnsymtab)
-		scan(decl.scope_.rnsymtab);
+	eachLiveTypeDependent(decl,where,(Declaration d){ if(!r.canFind!((a,b)=>a is b)(d)) r~=d; return false; });
 	return r;
 }
 
-bool typeConstBlocked(Declaration decl,SymbolTable rnsymtab){
-	return decl.typeConstBlocker!is null||!!liveTypeDependent(decl,rnsymtab);
-}
-bool typeConstBlocked(Declaration decl,Scope sc){
-	return decl.typeConstBlocker!is null||!!liveTypeDependent(decl,sc);
+bool typeConstBlocked(T)(Declaration decl,T where)if(is(T:Scope)||is(T==SymbolTable)){
+	return decl.typeConstBlocker!is null||!!liveTypeDependent(decl,where);
 }
 bool typeConstBlockedInState(Declaration decl,SymbolTable rnsymtab){ // (`rnsymtab` is a state of the scope of `decl`, which may differ from its current state, e.g., before a loop)
 	return decl.typeConstBlocker!is null||rnsymtab.anyValue(d=>isLiveTypeDependent(d,decl));

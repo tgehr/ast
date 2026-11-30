@@ -53,7 +53,7 @@ abstract class Declaration: Expression{
 	bool isLinear(){ return true; }
 	bool isConst(){ return false; }
 	bool isPinned(){ return false; } // `const` parameters
-	Expression typeNoAnalyze(){ return null; } // (see `typeForDeclNoAnalyze`)
+	Expression typeNoAnalyze(){ return null; } // (as `ast.semantic_.typeForDecl`, but never triggers further semantic analysis)
 	Expression typeWithoutMentions; // (its type, if that mentions no variable, see `isLiveTypeDependent`)
 
 	override Expression evalImpl(){ return this; }
