@@ -11495,38 +11495,36 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 	return e;
 }
 
-Expression expressionSemanticImpl(AddExp ae,ExpSemContext context){
-	return handleBinary!(arithmeticType!false)("addition",ae,ae.e1,ae.e2,context);
+private template binaryOperator(T,string name_,alias type_){ // (a binary operator: the kind of expression, how diagnostics call it, and the type of its result for the types of its operands)
+	alias Exp=T;
+	enum name=name_;
+	alias type=type_;
 }
-Expression expressionSemanticImpl(SubExp se,ExpSemContext context){
-	return handleBinary!subtractionType("subtraction",se,se.e1,se.e2,context);
-}
-Expression expressionSemanticImpl(NSubExp nse,ExpSemContext context){
-	return handleBinary!nSubType("natural subtraction",nse,nse.e1,nse.e2,context);
-}
-Expression expressionSemanticImpl(MulExp me,ExpSemContext context){
-	return handleBinary!(arithmeticType!(true,true))("multiplication",me,me.e1,me.e2,context);
-}
-Expression expressionSemanticImpl(DivExp de,ExpSemContext context){
-	return handleBinary!divisionType("division",de,de.e1,de.e2,context);
-}
-Expression expressionSemanticImpl(IDivExp ide,ExpSemContext context){
-	return handleBinary!iDivType("integer division",ide,ide.e1,ide.e2,context);
-}
-Expression expressionSemanticImpl(ModExp me,ExpSemContext context){
-	return handleBinary!moduloType("modulo",me,me.e1,me.e2,context);
-}
-Expression expressionSemanticImpl(PowExp pe,ExpSemContext context){
-	return handleBinary!powerType("power",pe,pe.e1,pe.e2,context);
-}
-Expression expressionSemanticImpl(BitOrExp boe,ExpSemContext context){
-	return handleBinary!bitwiseType("bitwise or",boe,boe.e1,boe.e2,context);
-}
-Expression expressionSemanticImpl(BitXorExp bxe,ExpSemContext context){
-	return handleBinary!bitwiseType("bitwise xor",bxe,bxe.e1,bxe.e2,context);
-}
-Expression expressionSemanticImpl(BitAndExp bae,ExpSemContext context){
-	return handleBinary!bitAndType("bitwise and",bae,bae.e1,bae.e2,context);
+alias binaryOperators=AliasSeq!(
+	binaryOperator!(AddExp,"addition",arithmeticType!false),
+	binaryOperator!(SubExp,"subtraction",subtractionType),
+	binaryOperator!(NSubExp,"natural subtraction",nSubType),
+	binaryOperator!(MulExp,"multiplication",arithmeticType!(true,true)),
+	binaryOperator!(DivExp,"division",divisionType),
+	binaryOperator!(IDivExp,"integer division",iDivType),
+	binaryOperator!(ModExp,"modulo",moduloType),
+	binaryOperator!(PowExp,"power",powerType),
+	binaryOperator!(BitOrExp,"bitwise or",bitwiseType),
+	binaryOperator!(BitXorExp,"bitwise xor",bitwiseType),
+	binaryOperator!(BitAndExp,"bitwise and",bitAndType),
+	binaryOperator!(OrExp,"disjunction",logicType),
+	binaryOperator!(XorExp,"xor",logicType),
+	binaryOperator!(AndExp,"conjunction",logicType),
+	binaryOperator!(LtExp,"`<`",cmpType),
+	binaryOperator!(LeExp,"`≤`",cmpType),
+	binaryOperator!(GtExp,"`>`",cmpType),
+	binaryOperator!(GeExp,"`≥`",cmpType),
+	binaryOperator!(EqExp,"`=`",cmpType!true),
+	binaryOperator!(NeqExp,"`≠`",cmpType!true)
+);
+static foreach(op;binaryOperators)
+Expression expressionSemanticImpl(op.Exp e,ExpSemContext context){
+	return handleBinary!(op.type)(op.name,e,e.e1,e.e2,context);
 }
 
 Expression handleLogic(string name,ALogicExp e,ref Expression e1,ref Expression e2,ExpSemContext context){
@@ -11570,35 +11568,6 @@ Expression expressionSemanticImpl(AndThenExp ae,ExpSemContext context){
 }
 Expression expressionSemanticImpl(OrElseExp oe,ExpSemContext context){
 	return handleLogic("shortcut disjunction",oe,oe.e1,oe.e2,context);
-}
-
-Expression expressionSemanticImpl(OrExp boe,ExpSemContext context){
-	return handleBinary!logicType("disjunction",boe,boe.e1,boe.e2,context);
-}
-Expression expressionSemanticImpl(XorExp bxe,ExpSemContext context){
-	return handleBinary!logicType("xor",bxe,bxe.e1,bxe.e2,context);
-}
-Expression expressionSemanticImpl(AndExp bae,ExpSemContext context){
-	return handleBinary!logicType("conjunction",bae,bae.e1,bae.e2,context);
-}
-
-Expression expressionSemanticImpl(LtExp le,ExpSemContext context){
-	return handleBinary!cmpType("`<`",le,le.e1,le.e2,context);
-}
-Expression expressionSemanticImpl(LeExp le,ExpSemContext context){
-	return handleBinary!cmpType("`≤`",le,le.e1,le.e2,context);
-}
-Expression expressionSemanticImpl(GtExp ge,ExpSemContext context){
-	return handleBinary!cmpType("`>`",ge,ge.e1,ge.e2,context);
-}
-Expression expressionSemanticImpl(GeExp ge,ExpSemContext context){
-	return handleBinary!cmpType("`≥`",ge,ge.e1,ge.e2,context);
-}
-Expression expressionSemanticImpl(EqExp eq,ExpSemContext context){
-	return handleBinary!(cmpType!true)("`=`",eq,eq.e1,eq.e2,context);
-}
-Expression expressionSemanticImpl(NeqExp ne,ExpSemContext context){
-	return handleBinary!(cmpType!true)("`≠`",ne,ne.e1,ne.e2,context);
 }
 
 Expression concatType(Expression t1,Expression t2){
