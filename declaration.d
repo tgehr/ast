@@ -55,6 +55,20 @@ abstract class Declaration: Expression{
 	bool isPinned(){ return false; } // `const` parameters
 	Expression typeNoAnalyze(){ return null; } // (as `ast.semantic_.typeForDecl`, but never triggers further semantic analysis)
 	Expression typeWithoutMentions; // (its type, if that mentions no variable, see `isLiveTypeDependent`)
+	private Expression identifiersOfType; // (the type that `typeIdentifiers_` was collected from)
+	private Identifier[] typeIdentifiers_;
+	final Identifier[] typeIdentifiers(Expression type)in{ // (the free identifiers of the evaluated type `type` of this declaration, see `ast.type.freeIdentifiers`: an evaluated type does not change, so they are collected once for the queries that look for the variables it mentions)
+		assert(type&&type.isSemEvaluated());
+	}do{
+		if(identifiersOfType !is type){
+			import ast.type:freeIdentifiers;
+			Identifier[] ids;
+			foreach(id;type.freeIdentifiers) ids~=id;
+			typeIdentifiers_=ids;
+			identifiersOfType=type;
+		}
+		return typeIdentifiers_;
+	}
 
 	override Expression evalImpl(){ return this; }
 

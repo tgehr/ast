@@ -528,7 +528,7 @@ abstract class Scope{
 	static bool mayMentionInType(Declaration decl){ // (or its type is still to be determined)
 		auto type=decl.typeNoAnalyze();
 		if(!type) return cast(VarDecl)decl||cast(FunctionDef)decl; // (e.g., `addVariable` determines the type after the insertion)
-		return decl.typeWithoutMentions !is type&&!(type.isSemEvaluated()&&!type.freeIdentifiers.any!(id=>isVariableMention(id)));
+		return decl.typeWithoutMentions !is type&&!(type.isSemEvaluated()&&!decl.typeIdentifiers(type).any!(id=>isVariableMention(id)));
 	}
 	final void noteType(Declaration decl){ // (its type changed: it may be in the tables of the nested scopes as well)
 		if(!mayMentionInType(decl)) return;

@@ -6542,17 +6542,22 @@ Scope.DeclProp.ComponentReplacement[][] unnestComponentReplacements(Scope.DeclPr
 private bool mentionsVersionOf(Expression e,Declaration decl){
 	return e.freeIdentifiers.any!(id=>id.meaning&&id.meaning.canonicalSource is decl.canonicalSource);
 }
+private bool mentionsVersionOf(Identifier[] ids,Declaration decl){ // (`ids`: the free identifiers of the expression)
+	return ids.any!(id=>id.meaning&&id.meaning.canonicalSource is decl.canonicalSource);
+}
 private bool isLiveTypeDependent(Declaration d,Declaration decl){
 	auto type=d.typeNoAnalyze();
 	if(!type||d.typeWithoutMentions is type) return false;
 	if(cast(DeadDecl)d) return false;
 	if(d.isSemError()) return false;
-	if(type.isSemEvaluated()&&!type.freeIdentifiers.any!(id=>isVariableMention(id))){ // (e.g., `𝔹`: an analyzed type does not come to mention a variable, see `liveTypeDependent`)
+	auto ids=type.isSemEvaluated()?d.typeIdentifiers(type):null; // (collected once, as each query for a variable looks at the types of all the others)
+	if(type.isSemEvaluated()&&!ids.any!(id=>isVariableMention(id))){ // (e.g., `𝔹`: an analyzed type does not come to mention a variable, see `liveTypeDependent`)
 		d.typeWithoutMentions=type;
 		return false;
 	}
-	if(!mentionsVersionOf(type,decl)){
+	if(!(type.isSemEvaluated()?mentionsVersionOf(ids,decl):mentionsVersionOf(type,decl))){
 		static if(language==silq){ // (or the values of the type variables that it mentions, e.g., `x:t` after `t:=𝔹^n`, see `unfoldTypeVariables`)
+			if(type.isSemEvaluated()&&!ids.any!(id=>!!id.typeVariableValue())) return false; // (it mentions no type variable with a value: `unfoldTypeVariables` would return it)
 			auto utype=unfoldTypeVariables(type);
 			if(utype is type||!mentionsVersionOf(utype,decl)) return false;
 		}else return false;
