@@ -1287,6 +1287,24 @@ Expression openUnions(Expression lhs,Expression rhs,ref VarDecl[] witnesses,ref 
 	if(!pattern(lhs)) return type;
 	return declareWitnesses(type,rhs.loc,witnesses,opened,names,sc,opensArray(lhs,sc),carried);
 }
+static if(language==silq)
+Expression openPatternComponents(Expression lhs,Expression rhs,ExpSemContext context){ // (the components of a tuple of unions that the left-hand side destructures are opened, as a definition opens a value of a union type, see `openUnions`, e.g., `merge(…)` in `((s,c),(r,rc)):=((u,v),merge(…))` with `merge(…):⋃[n:!ℕ][n':!ℕ]. (!ℕ^2)^n × !ℂ^n'`)
+	auto ltpl=cast(TupleExp)lhs,rtpl=cast(TupleExp)rhs;
+	if(!ltpl||!rtpl||ltpl.e.length!=rtpl.e.length||!rtpl.isSemCompleted()) return rhs;
+	bool changed=false;
+	foreach(i,ref e;rtpl.e){
+		auto l=ltpl.e[i];
+		if(!cast(TupleExp)l&&!cast(VectorExp)l) continue;
+		auto type=e.type;
+		auto n=openPatternComponents(l,e,context);
+		if(cast(UnionTy)n.type) n=openOperand(n,context);
+		if(n is e&&n.type is type) continue;
+		e=n;
+		changed=true;
+	}
+	if(changed&&rtpl.e.all!(e=>!!e.type)) rtpl.type=tupleTy(rtpl.e.map!(e=>e.type).array);
+	return rhs;
+}
 bool mayOverlap(Expression t1,Expression t2){ // (the types have common values, where vectors whose lengths mention witnesses may have any length, as arrays, e.g., `𝔹^n₍₁₎` for `x:=e` with `e:𝔹[]` and `𝔹^3`, see `openUnions`)
 	static Expression unknownLengths(Expression t){
 		if(auto vt=cast(VectorTy)t){
@@ -1589,6 +1607,7 @@ bool writesVariable(Expression body_,Id name){ // (whether the statements assign
 		if(auto id=cast(Identifier)x) return id.id==name;
 		if(auto tpl=cast(TupleExp)x) return tpl.e.any!named;
 		if(auto vec=cast(VectorExp)x) return vec.e.any!named;
+		if(auto cat=cast(CatExp)x) return named(cat.e1)||named(cat.e2); // (e.g., `[s]~a`)
 		if(auto ce=cast(CallExp)x) return named(ce.arg); // (a reversed call)
 		return false;
 	}
@@ -5895,6 +5914,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 	void updateLhs(){
 		if(be.e2.type){
 			static if(language==silq) be.e2=openedAsArray(be.e2,be.openedArray,context);
+			static if(language==silq) if(!be.e2.isSemError()) be.e2=openPatternComponents(be.e1,be.e2,context.nestConsumed);
 			auto initializer=be.e2;
 			if(initializer.isSemCompleted()&&initializer.isConstant())
 				if(auto folded=initializer.eval()) initializer=folded;
