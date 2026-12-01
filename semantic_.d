@@ -1883,14 +1883,16 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	}
 	auto rhs=mk!TypeAnnotationExp(loc,variables(),packed,TypeAnnotationType.annotation);
 	auto decay=mk!DefineExp(loc,variables(),rhs);
+	decay.decay=true;
 	auto r=statementSemantic(decay,sc,flags,resetConst);
-	void mark(Expression e){
-		if(auto v=cast(Identifier)e){ if(auto vd=cast(VarDecl)v.meaning) vd.decayed=true; } // (see `Scope.tryPrepareRedefine`)
-		else if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) mark(c);
-	}
-	mark(decay.e1);
+	markDecayed(decay.e1);
 	if(decay.witnesses.length==1) decay.witnesses[0].knownValue=knownValueOf(decl); // (the old value, e.g., `32` for `x:!int[n]` after `n:=32`)
 	return [r];
+}
+static if(language==silq)
+void markDecayed(Expression e){ // (the versions that a decay defines, see `decayDependents` and `Scope.tryPrepareRedefine`)
+	if(auto v=cast(Identifier)e){ if(auto vd=cast(VarDecl)v.meaning) vd.decayed=true; }
+	else if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) markDecayed(c);
 }
 static if(language==silq)
 Identifier[] closureUpdates(Expression e){ // (the variables from outside that the closures in the statement `e` update, as far as their code shows, which the closures consume by capturing them, see `Scope.addCapture` and `Scope.checkCaptureRedefinition`: assignments, definitions after uses, `move`; not those of the statements nested in `e`, which are analyzed on their own)
@@ -2567,6 +2569,7 @@ Expression statementSemanticImpl(DefineExp de,Scope sc,ref StmFlags flags,bool r
 		bool hoisted=false;
 		auto r=hoistingAliasedConstReads(de,sc,flags,containsIndexLookup(de.e1)&&containsIndexLookup(de.e2),()=>defineSemantic(de,sc,flags,resetConst:resetConst),&hoisted);
 		if(!hoisted&&de.decays) if(auto id=cast(Identifier)de.e1) if(auto vd=cast(VarDecl)id.meaning) vd.decayed=!vd.vtype||vd.vtype.isClassical(); // (as for the decay itself, see `decayTypeMentions`: not a quantum one, as a definition does not forget the version after the loop that it stands for, which the decay does not define, see `Scope.unusedSinceDecay`)
+		if(!hoisted&&de.decay) markDecayed(de.e1); // (a copy of a decay, see `DefineExp.decay`)
 		return r;
 	}else return defineSemantic(de,sc,flags,resetConst:resetConst);
 }

@@ -4142,6 +4142,33 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(logs[li].stored!is logs[li].type&&!mentionsLocalWitness(logs[li].type)) v=setLoc(new TypeAnnotationExp(v,cp(logs[li].type,names),TypeAnnotationType.coercion));
 			return [define(mkId(t),v),inc(c)];
 		}
+		static if(language==silq) Expression[] coerceRecomputed(SliceNode n,Expression[] parts,Id[Id] names){ // (the recomputed quantum values that the statement reads, whose types mention values that it reads from the logs, where their recomputations read other copies of those values, e.g., `q` in `(v,q):=(v,q):⋃[n:!ℕ]. !𝔹^n × 𝔹^n` after a `do`-`while` loop whose body defines `q:=vector(n,dup(x))` after `n:=3`, while the statement reads `v` with a type that mentions the copy of `n` that it reads: they are coerced to their types with the values that the statement reads, so that the types agree)
+			Expression[] r;
+			if(!S.reads[n.id].length) return r;
+			SetX!Id again,done;
+			foreach(x;S.reads[n.id]) again.insert(x[0]);
+			SetX!Expression targets; // (the variables that the statement defines)
+			foreach(e;parts) walkShallow(e,(Expression x){
+				Expression l=null;
+				if(auto de=cast(DefineExp)x) l=de.e1;
+				else if(auto ae=cast(AAssignExp)x) l=ae.e1;
+				if(l) walkShallow(l,(Expression y){ targets.insert(y); });
+			});
+			foreach(e;parts) walkShallow(e,(Expression x){
+				auto id=cast(Identifier)x;
+				if(!id||id in targets||!isVar(id)||!id.type||id.type.isClassical()||!recomputed(id)) return;
+				auto v=varName(id);
+				if(v in done||v in again) return;
+				bool stale=false;
+				id.type.freeVarsImpl((Identifier y){ if(varName(y) in again) stale=true; return 0; });
+				if(!stale) return;
+				done.insert(v);
+				auto use=mkId(names.get(v,v));
+				use.moved=true;
+				r~=define(mkId(names.get(v,v)),setLoc(new TypeAnnotationExp(use,cp(id.type,names),TypeAnnotationType.coercion)));
+			});
+			return r;
+		}
 		Id[Id] without(Id[Id] names,SetX!Id vars){
 			names=names.dup;
 			foreach(u;vars) names.remove(u);
@@ -4181,14 +4208,17 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							}
 						}
 						if(parts.length==n.comps.length||!n.comps.length){
+							static if(language==silq) r~=coerceRecomputed(n,[n.e],nnames);
 							r~=cpX(n.e,calls,temps,nnames);
 							break;
 						}
-						Expression[] ls,rs;
+						Expression[] ls,rs,used;
 						foreach(j,c;n.comps) if(S.compKept[n.id][j]){
 							ls~=n.lhs[j].copy();
 							rs~=cpX(n.rhs[j],calls,temps,null);
+							used~=n.rhs[j];
 						}
+						static if(language==silq) r~=coerceRecomputed(n,used,nnames);
 						auto def=ls.length==1?define(ls[0],rs[0]):define(setLoc(new TupleExp(ls)),setLoc(new TupleExp(rs)));
 						def.loc=n.e.loc;
 						r~=rename(def,nnames);
