@@ -2644,31 +2644,14 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		SetX!Id exitLifted;
 		MapSX!(Id,Expression) exitTypes;
 		SetX!Id replayed; // (carried variables whose definitions at the exit the lowering computes again after the loop, see `liftedExitDefinitions`)
+		Q!(Id,Expression,DefineExp)[] replays; // (also of the other definitions, see `redefinedExits`)
 		{
 			SetX!Id changed;
 			foreach(d;chain(loop.exitScope.mergedVars,loop.bdy.blscope_.mergedVars)) if(d.mergedInto.name) changed.insert(d.mergedInto.name.id);
-			foreach(r;liftedExitDefinitions(loop,sc,carriedNames,changed,&carriedNames,true)) replayed.insert(r[0]);
+			replays=liftedExitDefinitions(loop,sc,carriedNames,changed,&carriedNames,true);
+			foreach(r;replays) replayed.insert(r[0]);
 		}
-		foreach(d;loop.exitScope.mergedVars){
-			auto decl=d.mergedInto;
-			if(!decl||!decl.name||decl.name.id in liftedNames||decl.name.id in exitLifted||!definedInLoop(d)) continue;
-			if(decl.name.id in carriedNames&&decl.name.id in replayed) continue;
-			auto type=typeForDecl(decl);
-			if(!type||type.isClassical()||!sc.canSplit(decl)||!sc.dependencyTracked(decl)) continue;
-			auto dep=sc.getDependency(decl);
-			if(dep.isTop) continue;
-			exitLifted.insert(decl.name.id);
-			exitTypes[decl.name.id]=type;
-			size_t c=classDeps.length;
-			foreach(j,ref cd;classDeps) if(sameDeps(cd,dep)){ c=j; break; }
-			if(c==classDeps.length){
-				classDeps~=dep;
-				classVars~=null;
-				classExits~=null;
-			}
-			classExits[c]~=decl.name.id;
-		}
-		if(!liftedNames.length&&!exitLifted.length) return null;
+		SetX!Id redefinedExits; // (definitions whose types cannot be coerced, see `coercible`, but which the lowering of the loop could compute again after the loop, e.g., `g` for `g:=λ()qfree⇒dup(x)` with `x:𝔹^n₍₂₃₎`: they are not lifted, the main loop computes copies of them, which are forgotten after it, and they are defined again after the coercions of the recomputed values that they read)
 		SetX!Declaration definedBy; // (the versions of the variables that the loop defines or changes, also after it)
 		foreach(d;loop.exitScope.mergedVars){
 			definedBy.insert(d);
@@ -2686,6 +2669,35 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				subst[id.id]=fresh;
 			}
 			return !subst.length||!!typeExplicitConversion(type.substitute(subst),type,TypeAnnotationType.coercion);
+		}
+		foreach(d;loop.exitScope.mergedVars){
+			auto decl=d.mergedInto;
+			if(!decl||!decl.name||decl.name.id in liftedNames||decl.name.id in exitLifted||!definedInLoop(d)) continue;
+			if(decl.name.id in carriedNames&&decl.name.id in replayed) continue;
+			auto type=typeForDecl(decl);
+			if(!type||type.isClassical()||!sc.canSplit(decl)||!sc.dependencyTracked(decl)) continue;
+			auto dep=sc.getDependency(decl);
+			if(dep.isTop) continue;
+			if(!coercible(type)&&decl.name.id in replayed&&decl.name.id !in carriedNames){ // (see `redefinedExits`)
+				redefinedExits.insert(decl.name.id);
+				continue;
+			}
+			exitLifted.insert(decl.name.id);
+			exitTypes[decl.name.id]=type;
+			size_t c=classDeps.length;
+			foreach(j,ref cd;classDeps) if(sameDeps(cd,dep)){ c=j; break; }
+			if(c==classDeps.length){
+				classDeps~=dep;
+				classVars~=null;
+				classExits~=null;
+			}
+			classExits[c]~=decl.name.id;
+		}
+		if(!liftedNames.length&&!exitLifted.length) return null;
+		if(redefinedExits.length&&!liftedNames.length){ // (the lowering of the loop computes the other ones again after the loop as well, see `liftedExitDefinitions`, e.g., `x` for `x:=vector(n,0:𝔹); def g()qfree⇒dup(x);` after `n:=k+m;`, which loop slicing would compute again after the loop instead)
+			bool allReplayed=true;
+			foreach(v;exitLifted) if(v !in replayed) allReplayed=false;
+			if(allReplayed) return null;
 		}
 		foreach(v;exitLifted) if(!coercible(exitTypes[v])) return null;
 		foreach(v;liftedNames) foreach(d;loop.exitScope.mergedVars) if(d.mergedInto&&d.mergedInto.name&&d.mergedInto.name.id==v) if(!coercible(typeForDecl(d.mergedInto))) return null;
@@ -3922,6 +3934,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		copyOf[v]=freshName(); // (defined by the main loop)
 		if(v in carriedNames) stmts~=define(mkId(copyOf[v]),mkId(v)); // (the main loop runs on the carried variable itself)
 	}
+	static if(isDoWhile) foreach(v;sorted(redefinedExits)) copyOf[v]=freshName(); // (defined by the main loop, see `redefinedExits`)
 	foreach(ref l;logs) stmts~=define(mkId(l.name),annot(setLoc(new VectorExp([])),arrayTy(l.stored)));
 	auto mRebuild=new bool[](nodes.length);
 	bool computeRebuild(SliceNode n){
@@ -4064,6 +4077,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			auto ml=setLoc(new DoWhileExp(mbdy,cp(loop.cond,copyOf),mrst));
 			ml.noSplit=true;
 			stmts~=ml;
+			foreach(v;sorted(redefinedExits)) stmts~=forgetOf(copyOf[v]); // (it reads the copies, see `redefinedExits`)
 		}else if(mbdy.s.length) stmts~=mkLoop(mbdy);
 	}
 	bool mentionsLocalWitness(Expression t){ // (the witnesses that the loop declares are not available to the recomputations, see `ast.semantic_.openUnions`: the logged value keeps its weakened type)
@@ -4289,6 +4303,16 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		auto type=exitTypes[v];
 		if(type.freeIdentifiers.any!(id=>true)) // (the recomputation may express the type in terms of logged values)
 			stmts~=define(mkId(v),setLoc(new TypeAnnotationExp(mkId(v),cp(type,null),TypeAnnotationType.coercion)));
+	}
+	static if(isDoWhile) foreach(r;replays) if(r[0] in redefinedExits){ // (see `redefinedExits`)
+		Expression value=r[1];
+		if(auto fd=cast(FunctionDef)value){
+			import ast.reverse:functionValue;
+			value=functionValue(fd,true);
+		}
+		Expression.CopyArgs rargs;
+		static if(language==silq) rargs.analyzedLambdas=true; // (as for the definitions that the lowering of a loop computes again after it, see `lowerLoopImpl`)
+		stmts~=define(mkId(r[0]),value.copy(rargs));
 	}
 	auto lowered=mk!CompoundExp(loc,stmts);
 	auto before=sc.rnsymtab.dup;
@@ -4771,7 +4795,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		Q!(Identifier,Expression,Expression)[] exitLocals; // (name, type, type in the result of the function)
 		SetX!Id paramNames,changed; // (`changed`: names of the values that the loop defines or changes)
 		foreach(p;allParams) paramNames.insert(p[1].name.id);
-		Q!(Id,Expression)[] replays; // (definitions of the body that are computed again after the loop, see `liftedExitDefinitions`)
+		Q!(Id,Expression,DefineExp)[] replays; // (definitions of the body that are computed again after the loop, see `liftedExitDefinitions`)
 		if(auto xsc=loop.exitScope){ // (no exit if the body returns)
 			foreach(d;chain(xsc.mergedVars,loop.bdy.blscope_.mergedVars)) if(d.mergedInto.name) changed.insert(d.mergedInto.name.id);
 			if(!continuation){
@@ -5420,6 +5444,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				static if(language==silq) rargs.analyzedLambdas=true; // (the free variables of the analyzed definition are available after the loop, see `liftedExitDefinitions`, but those of the sources of its lambdas may not be, e.g., `x` for `g:=λ(y:!𝔹^(x.length)). y.length` before `forget(x)` with `x:!𝔹^n₍₂₎`)
 				auto value=r[1].copy(rargs);
 				static if(language==silq) foreach(x;value.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnessNames.length&&oe.witnessNames.all!(w=>exitLocals.any!(e=>e[0].id==w))) oe.declares=false; // (the call declares the witnesses of the values that the definition opens in the last iteration, with which the replay opens them, see `ast.semantic_.openWithKnownWitnesses`)
+				static if(language==silq) if(auto de=r[2]) if(de.witnesses.length&&de.witnesses.all!(w=>exitLocals.any!(e=>e[0].id==w.getId))){ // (as the value of a definition that opens it, e.g., `x:=bits(m+j) as 𝔹[]`, whose witness the other replays mention, e.g., `y:=dup[𝔹^n₍₃₃₎](x)`)
+					auto oe=mk!OpenExp(value.loc,value);
+					oe.witnessNames=de.witnesses.map!(w=>w.getId).array;
+					oe.openedArray=!!cast(ArrayTy)de.opened[de.witnesses.length-1];
+					oe.declares=false;
+					value=oe;
+				}
 				auto rdef=new DefineExp(new Identifier(r[0]),value);
 				rdef.loc=rdef.e1.loc=loop.loc;
 				if(isEarly[i]){
@@ -5567,8 +5598,8 @@ bool hasLoopWithReturn(Expression e,bool exiting=false){ // (`exiting`: one that
 // after it as well, which the rest of the body and the condition do not change: they are computed again after the recursive function
 // returns instead of being returned (the result of the function is not lifted)
 static if(language==silq)
-Q!(Id,Expression)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id paramNames,ref SetX!Id changed,SetX!Id* movedNames=null,bool namesOnly=false){ // (`namesOnly`: the values of function definitions are not converted)
-	Q!(Id,Expression)[] r;
+Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id paramNames,ref SetX!Id changed,SetX!Id* movedNames=null,bool namesOnly=false){ // (`namesOnly`: the values of function definitions are not converted; the definition, if it is not a function definition, e.g., for the witnesses of the values that it opens)
+	Q!(Id,Expression,DefineExp)[] r;
 	auto xsc=loop.exitScope;
 	MapSX!(Id,Declaration) exitDecls;
 	foreach(d;xsc.mergedVars) if(d.mergedInto.name) exitDecls[d.mergedInto.name.id]=d.mergedInto;
@@ -5606,11 +5637,13 @@ Q!(Id,Expression)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id p
 		scope(exit) writes(st);
 		Id name;
 		Expression value;
+		DefineExp def;
 		if(auto de=cast(DefineExp)st){
 			auto id=cast(Identifier)de.e1;
 			if(!id||!id.meaning) continue;
 			name=varName(id);
 			value=de.e2;
+			def=de;
 		}else if(auto fd=cast(FunctionDef)st){
 			if(!fd.name||fd.isSemError()) continue;
 			name=fd.name.id;
@@ -5623,7 +5656,7 @@ Q!(Id,Expression)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id p
 		bool typeValue=isTypeTy(type)||isQNumeric(type); // (a use needs the value, e.g., `x coerce a` with `a:=𝔹^n`)
 		bool dependentFunction=cast(FunTy)type&&!weakenedExitType(type,changed)&&(type.isClassical()||sc.dependencyTracked(decl)&&!sc.getDependency(decl).isTop); // (its type cannot be expressed in the result of the function; a quantum one is forgotten in the function, e.g., `def g()⇒dup(x)` for `x:𝔹^n`)
 		if(!typeValue&&!dependentFunction&&(type.isClassical()||!sc.dependencyTracked(decl)||sc.getDependency(decl).isTop)) continue;
-		if(cast(FunctionDef)value&&!dependentFunction) continue;
+		if(cast(FunctionDef)value&&!dependentFunction&&type.isClassical()) continue; // (one that captures quantum values is computed again, as a closure is, e.g., `def g()qfree⇒dup(x)` for `x:=vector(2,1:𝔹)`)
 		bool ok=true;
 		visitStm(loop.cond,(Expression x){ if(auto cid=cast(Identifier)x) if(varName(cid)==name) ok=false; });
 		foreach(fv;value.freeIdentifiers){
@@ -5637,7 +5670,7 @@ Q!(Id,Expression)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id p
 			import ast.reverse:functionValue;
 			value=functionValue(fd,true); // (`let { def fresh(…)…; } in fresh`, whose lambdas are copied from their analyzed definitions, as are those of the other definitions, see `lowerLoopImpl`)
 		}
-		r=q(name,value)~r;
+		r=q(name,value,def)~r;
 	}
 	return r;
 }
