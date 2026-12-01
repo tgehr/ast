@@ -3776,6 +3776,12 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(n;body_~reset_) mark(n);
 		}
 	}
+	static if(isDoWhile){ // (a closure that captures quantum values is lifted only if the lowering of its recomputation computes it again after its loop from the recomputed values, see `liftedExitDefinitions`, which it captures in its quantum register, as the copy of the main loop does that is forgotten with it: as a result of the function of the recomputation, which is `qfree` and called with classical arguments, it would be classical, and HQIR has the values that a classical closure captures in its classical part, e.g., for `g:=λ()qfree⇒dup(x); x[1]:=X(x[1]);`; the recomputation reads the classical values that it does not recompute from its logs)
+		SetX!Id loopChanged,recomputedAgain;
+		foreach(d;chain(loop.exitScope.mergedVars,loop.bdy.blscope_.mergedVars)) if(d.mergedInto.name) loopChanged.insert(d.mergedInto.name.id);
+		foreach(r;liftedExitDefinitions(loop,sc,carriedNames,loopChanged,&carriedNames,true,&liftedVars)) recomputedAgain.insert(r[0]);
+		foreach(v;exitLifted) if(auto t=exitTypes[v]) if(cast(FunTy)unfoldTypeVariables(t)&&!t.isClassical()&&v !in recomputedAgain) return null;
+	}
 	// emission
 	auto loc=loop.loc;
 	E setLoc(E:Expression)(E e){ e.loc=loc; return e; }
@@ -5598,7 +5604,7 @@ bool hasLoopWithReturn(Expression e,bool exiting=false){ // (`exiting`: one that
 // after it as well, which the rest of the body and the condition do not change: they are computed again after the recursive function
 // returns instead of being returned (the result of the function is not lifted)
 static if(language==silq)
-Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id paramNames,ref SetX!Id changed,SetX!Id* movedNames=null,bool namesOnly=false){ // (`namesOnly`: the values of function definitions are not converted; the definition, if it is not a function definition, e.g., for the witnesses of the values that it opens)
+Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id paramNames,ref SetX!Id changed,SetX!Id* movedNames=null,bool namesOnly=false,SetX!Id* recomputed=null){ // (`namesOnly`: the values of function definitions are not converted; the definition, if it is not a function definition, e.g., for the witnesses of the values that it opens; `recomputed`: the definitions that the lowering of a recomputation of loop slicing computes again, which reads the other classical values from its logs, see `sliceLoop`)
 	Q!(Id,Expression,DefineExp)[] r;
 	auto xsc=loop.exitScope;
 	MapSX!(Id,Declaration) exitDecls;
@@ -5662,6 +5668,7 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 		foreach(fv;value.freeIdentifiers){
 			if(fv.meaning&&fv.meaning.isToplevelDeclaration()) continue;
 			auto v=varName(fv);
+			if(recomputed&&fv.type&&fv.type.isClassical()&&!cast(FunTy)fv.type&&!isTypeTy(fv.type)&&!isQNumeric(fv.type)&&v !in *recomputed) continue; // (logged, see `recomputed`)
 			bool outer=fv.meaning&&fv.meaning.scope_&&!fv.meaning.scope_.isNestedIn(loop.bdy.blscope_)&&v !in changed; // (a variable from before the loop that the loop does not change, which the function captures, e.g., `m` for `b:=𝔹^m`)
 			if(v==name||v in later||v !in paramNames&&v !in exitDecls&&!outer) ok=false; // (`v==name`: the definition consumes the previous version)
 		}
