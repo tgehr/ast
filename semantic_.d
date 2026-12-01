@@ -2637,8 +2637,10 @@ struct FixedPointIterState{
 		prevFlags=nextFlags;
 		prevBdy=nextBdy;
 	}
+	Q!(BlockScope,BlockScope)[] earlierScopes; // (the scopes of the earlier iterations, see `pinnedLoopMergeForgetCandidates`)
 	BlockScope makeScopes(Scope sc){
 		foreach(s;only(loopScope,forgetScope)) if(s) s.supersededIteration=true; // (the next iteration replaces the copy of the body)
+		if(loopScope&&forgetScope) earlierScopes~=q(loopScope,forgetScope);
 		auto restriction_=prevFlags&StmFlags.quantumReturn?Annotation.mfree:Annotation.none;
 		auto restrictionCause=restriction_&&prevBdy?findQuantumReturn(prevBdy,false):RestrictionCause.init;
 		restrictionCause.laterIterations=true;
@@ -2856,13 +2858,14 @@ Declaration[] loopConstForgetCandidates(Scope sc,NestedScope bodyScope){ // (tho
 }
 
 // anchor variables that are redefined within a loop body by giving them a last use just after the loop terminates
-Declaration[] pinnedLoopMergeForgetCandidates(Scope sc,BlockScope loopScope,BlockScope forgetScope){
+Declaration[] pinnedLoopMergeForgetCandidates(Scope sc,BlockScope loopScope,BlockScope forgetScope,Q!(BlockScope,BlockScope)[] earlier=null){
 	alias LastUse=imported!"ast.lastuse".LastUse;
 	Declaration[] result;
 	if(!loopScope||!forgetScope) return result;
+	auto iterations=earlier~q(loopScope,forgetScope); // (also the merges of the earlier iterations, whose versions the later ones can keep, e.g., where the type of a variable decays in the first iteration only, see `decayTypeMentions`)
 	Q!(size_t,Declaration)[] merged; // (only the merges of the scopes of the loop have last uses whose nested scopes are those, in the order of the table)
-	foreach(lu;loopScope.mergeLastUses){
-		if(!lu.decl||!lu.nestedScopes.any!(nsc=>nsc is forgetScope)) continue;
+	foreach(it;iterations) foreach(lu;it[0].mergeLastUses){
+		if(!lu.decl||!lu.nestedScopes.any!(nsc=>nsc is it[1])) continue;
 		size_t pos;
 		if(sc.rnsymtab.tryGetPosition(lu.decl.getId,pos)) merged~=q(pos,sc.rnsymtab.get(lu.decl.getId,null));
 	}
@@ -2877,8 +2880,7 @@ Declaration[] pinnedLoopMergeForgetCandidates(Scope sc,BlockScope loopScope,Bloc
 		auto lastUse=sc.lastUses.here(decl);
 		while(lastUse&&lastUse.kind==LastUse.Kind.lazySplitSink) lastUse=lastUse.forwardTo; // (e.g., from the nested scopes of the condition of a `while` loop on the path that exits it, e.g., `false||k<2`)
 		if(!lastUse||lastUse.kind!=LastUse.Kind.constPinned) continue;
-		if(!lastUse.nestedScopes.any!(nsc=>nsc is loopScope)) continue;
-		if(!lastUse.nestedScopes.any!(nsc=>nsc is forgetScope)) continue;
+		if(!iterations.any!(it=>lastUse.nestedScopes.any!(nsc=>nsc is it[0])&&lastUse.nestedScopes.any!(nsc=>nsc is it[1]))) continue;
 		if(!sc.canSplit(decl)) continue;
 		if(!sc.dependencyTracked(decl)) continue;
 		if(sc.getDependency(decl).isTop) continue; // uncomputation would not be possible here either
@@ -2902,7 +2904,7 @@ Declaration[] discardedLoopForgetCandidates(Scope sc){
 	}
 	return result;
 }
-Expression anchorLoopConstForgets(Scope sc,Expression loopExp,scope Declaration[] candidates,BlockScope loopScope=null,BlockScope forgetScope=null,bool lowered=false){
+Expression anchorLoopConstForgets(Scope sc,Expression loopExp,scope Declaration[] candidates,BlockScope loopScope=null,BlockScope forgetScope=null,bool lowered=false,Q!(BlockScope,BlockScope)[] earlier=null){
 	CompoundExp wrapper=null;
 	SetX!Id consumedByError; // (error recovery: the variables that erroneous expressions in the loop consume and that it does not define again without errors are not anchored and are erroneous after it, e.g., `x` in `repeat 1 { g(x); }` for an undefined `g`, also where it defines them again with errors, e.g., `x` in `repeat 3 { x:=tqx(x); }`)
 	if(loopExp.isSemError()){
@@ -2940,7 +2942,7 @@ Expression anchorLoopConstForgets(Scope sc,Expression loopExp,scope Declaration[
 		sc.lastUses.constUse(use,parent,true,false);
 	}
 	foreach(decl;candidates) anchor(decl);
-	foreach(decl;pinnedLoopMergeForgetCandidates(sc,loopScope,forgetScope)) anchor(decl);
+	foreach(decl;pinnedLoopMergeForgetCandidates(sc,loopScope,forgetScope,earlier)) anchor(decl);
 	if(lowered) foreach(decl;discardedLoopForgetCandidates(sc)) anchor(decl);
 	return wrapper?wrapper:loopExp;
 }
@@ -3245,7 +3247,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	if(fe.isSemCompleted()&&shouldLowerLoop(sc))
 		result=lowerLoop(fe,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
-		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is fe);
+		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is fe,state.earlierScopes);
 	return result;
 }
 
@@ -3368,7 +3370,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	if(we.isSemCompleted()&&shouldLowerLoop(sc))
 		result=lowerLoop(we,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
-		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is we);
+		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is we,state.earlierScopes);
 	return result;
 }
 
@@ -3417,7 +3419,7 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	if(re.isSemCompleted()&&shouldLowerLoop(sc))
 		result=lowerLoop(re,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
-		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is re);
+		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is re,state.earlierScopes);
 	return result;
 }
 
@@ -3602,7 +3604,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 	if(dw.isSemCompleted()&&shouldLowerLoop(sc))
 		result=lowerLoop(dw,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
-		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is dw);
+		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is dw,state.earlierScopes);
 	return result;
 }
 

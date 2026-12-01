@@ -4174,6 +4174,27 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(u;vars) names.remove(u);
 			return names;
 		}
+		static if(language==silq) Expression[] resetStateTypes(SliceNode n,DoWhileExp dw){ // (the lifted variables that a nested `do`-`while` loop recomputes end its iterations with the types of its state where these are unions, as in the main loop, see `stateTypes`: the recomputation reads the values that the loop changes from the logs, e.g., `t` for `q:=vector(t[0],dup(x))` in the reset after `t=[3,1]` in the body, and the next iteration would weaken the type of `q`, which mentions the logged value, see `weakenedExitType`)
+			Expression[] r;
+			if(!dw.bdy.blscope_) return r;
+			SetX!Id defined;
+			void collect(SliceNode m){
+				if(!S.kept[m.id]) return;
+				foreach(d;m.defs) defined.insert(d);
+				foreach(c;m.a~m.b) collect(c);
+			}
+			foreach(c;n.a~n.b) collect(c);
+			foreach(v;classVars[S.cls]){
+				if(v !in defined) continue;
+				Expression type=null;
+				foreach(d;dw.bdy.blscope_.splitVars) if(d.name&&d.name.id==v&&d.splitFrom) type=typeForDecl(d.splitFrom);
+				if(!type||!type.subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(type,true)) continue;
+				auto use=mkId(v);
+				use.moved=true;
+				r~=define(mkId(v),annot(use,type.copy()));
+			}
+			return r;
+		}
 		Expression[] emitS(SliceNode[] ns,Id[Id] names,Id[Id]* namesAfter=null){ // (`namesAfter`: the names at the end, e.g., for the reset of a `do`-`while` loop)
 			Expression[] r;
 			names=names.dup;
@@ -4270,7 +4291,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 								r~=define(mkId(c),zero());
 								auto nb=emitS(n.a,bnames,&after);
 								auto nr=emitS(n.b,after);
-								r~=setLoc(new DoWhileExp(block(nb),setLoc(new BinaryExp!(Tok!"<")(mkId(c),mkId(t))),block(inc(c)~nr)));
+								r~=setLoc(new DoWhileExp(block(nb),setLoc(new BinaryExp!(Tok!"<")(mkId(c),mkId(t))),block(inc(c)~nr~resetStateTypes(n,dw))));
 							}
 							break;
 						}
