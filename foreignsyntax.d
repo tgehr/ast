@@ -389,10 +389,7 @@ mixin template ForeignSyntax(){
 	}
 	CompoundExp parseElif(){
 		pitfall(format("`%s` is not a keyword",tok.name),tok.loc,"use `else if`",tok.loc);
-		Expression o=parseIte(true);
-		auto r=New!CompoundExp([o]);
-		r.loc=o.loc;
-		return r;
+		return elseBranch(parseIte(true));
 	}
 	/// whether the `for` loop at the current token has a header as in Python, e.g., `for i in range(n):`
 	bool isPythonForHeader(){

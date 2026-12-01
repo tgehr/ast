@@ -1021,6 +1021,12 @@ Expression distributionTy(Expression base,Scope sc){
 }
 
 Expression builtIn(Identifier id,Scope sc){
+	static if(language==silq) if(id.name==imported!"ast.parser".arithmeticName){ // (the arithmetic that was selected on the command line, see `astopt.arithmetic`: its value replaces the constant, so that later stages do not see it, e.g., the code generator; a conditional on it is decided by the parser, see `ast.parser.evalArithmeticCondition`)
+		auto r=LiteralExp.makeInteger(cast(int)astopt.arithmetic);
+		r.type=ℕt(true);
+		r.loc=id.loc;
+		return r;
+	}
 	Expression t=null;
 	switch(id.name){
 		static if(language==psi){

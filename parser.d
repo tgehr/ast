@@ -36,6 +36,53 @@ bool isRelationalOp(TokenType op){
 bool isArrow(TokenType t){ return t==Tok!"→"||t==Tok!"->"; }
 bool isCaptureAnnotation(TokenType t){ return util.among(t,Tok!"const",Tok!"moved",Tok!"once",Tok!"spent"); }
 
+static if(language==silq){
+	// The built-in constant `__arithmetic` is the arithmetic that was selected on the command line (see `astopt.arithmetic`).
+	// A condition that consists only of this constant, integer literals, comparisons and logical connectives, e.g.,
+	// `__arithmetic=1` or `__arithmetic≠0&&__arithmetic≠2`, is decided by the parser: the conditional is replaced by
+	// the branch that it selects, at the top level of a module, in a block or in an expression. The other branch is
+	// parsed, but not analyzed, and no later stage sees the conditional, e.g., the code generator.
+	// (Any other use of the constant is replaced by its value, see `ast.semantic_.builtIn`.)
+	enum arithmeticName="__arithmetic";
+	private bool evalArithmeticCondition(Expression e,out ℤ value,ref bool mentions){
+		if(auto id=cast(Identifier)e){
+			if(id.name!=arithmeticName) return false;
+			mentions=true;
+			value=ℤ(cast(int)astopt.arithmetic);
+			return true;
+		}
+		if(auto le=cast(LiteralExp)e){
+			auto v=le.asIntegerConstant();
+			if(!v) return false;
+			value=v.get();
+			return true;
+		}
+		if(auto ne=cast(UNotExp)e){
+			ℤ v;
+			if(!evalArithmeticCondition(ne.e,v,mentions)) return false;
+			value=ℤ(v==0?1:0);
+			return true;
+		}
+		static foreach(op;["=","≠","<","≤",">","≥","&&","||","∧","∨"]){
+			if(auto be=cast(BinaryExp!(Tok!op))e){
+				ℤ v1,v2;
+				if(!evalArithmeticCondition(be.e1,v1,mentions)||!evalArithmeticCondition(be.e2,v2,mentions)) return false;
+				static if(op=="=") auto r=v1==v2;
+				else static if(op=="≠") auto r=v1!=v2;
+				else static if(op=="<") auto r=v1<v2;
+				else static if(op=="≤") auto r=v1<=v2;
+				else static if(op==">") auto r=v1>v2;
+				else static if(op=="≥") auto r=v1>=v2;
+				else static if(op=="&&"||op=="∧") auto r=v1!=0&&v2!=0;
+				else auto r=v1!=0||v2!=0;
+				value=ℤ(r?1:0);
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
 // expression parser:
 
 // left binding power
@@ -986,7 +1033,7 @@ struct Parser{
 		while(ttype!=Tok!"}" && ttype!=Tok!"EOF"){
 			auto e=tryParseForeignStatement(); // e.g., `var x = 3;`
 			if(!e) e=parseExpression(0,true,true);
-			s.put(e);
+			putStatement(s,e);
 			if(!e.isCompound()&&ttype!=Tok!"}"||ttype==Tok!";")
 			   expect(Tok!";");
 			if(auto r=cast(ReturnExp)e){
@@ -1214,13 +1261,47 @@ struct Parser{
 		}
 		return parseExpression();
 	}
-	IteExp parseIte(bool foreignKeyword=false){
+	static if(language==silq){
+		CompoundExp arithmeticBranch=null; // (the branch that the last conditional on the arithmetic selection selected, see `evalArithmeticCondition`: its statements replace the conditional in the enclosing block, see `putStatement`)
+		Expression selectArithmetic(IteExp ite,bool isExpression){
+			ℤ value;
+			bool mentions=false;
+			if(!evalArithmeticCondition(ite.cond,value,mentions)||!mentions) return ite;
+			auto branch=value!=0?ite.then:ite.othw;
+			if(isExpression) return branch.s[0];
+			if(!branch){
+				branch=New!CompoundExp((Expression[]).init);
+				branch.loc=ite.cond.loc;
+			}
+			return arithmeticBranch=branch;
+		}
+	}
+	void putStatement(ref Appender!(Expression[]) s,Expression e){
+		static if(language==silq) if(e&&e is arithmeticBranch){
+			arithmeticBranch=null;
+			foreach(x;(cast(CompoundExp)e).s) s.put(x);
+			return;
+		}
+		s.put(e);
+	}
+	CompoundExp elseBranch(Expression o){ // (of `else if`)
+		static if(language==silq) if(o&&o is arithmeticBranch){
+			arithmeticBranch=null;
+			return cast(CompoundExp)o;
+		}
+		auto r=New!CompoundExp([o]);
+		r.loc=o.loc;
+		return r;
+	}
+	Expression parseIte(bool foreignKeyword=false){
 		mixin(SetLoc!IteExp);
 		if(foreignKeyword) nextToken(); // (e.g., `elif`, see `parseElif`)
 		else expect(Tok!"if");
 		auto cond=isPythonBlockHeader()?parsePythonBlockHeader("if"):parseCondition(); // e.g., `if c:`
 		CompoundExp then,othw=null;
+		bool isExpression=false;
 		if(ttype==Tok!"then"){
+			isExpression=true;
 			nextToken();
 			auto thenExp = parseExpression();
 			expect(Tok!"else");
@@ -1234,14 +1315,13 @@ struct Parser{
 			if(ttype == Tok!"else"){
 				nextToken();
 				skipPythonElseColon(); // e.g., `else:`
-				if(ttype==Tok!"if"){
-					Expression o=parseIte();
-					othw=New!CompoundExp([o]);
-					othw.loc=o.loc;
-				}else othw=parseCompoundExp();
+				if(ttype==Tok!"if") othw=elseBranch(parseIte());
+				else othw=parseCompoundExp();
 			}else if(isElif()) othw=parseElif(); // e.g., `elif c { … }` from Python
 		}
-		return res=New!IteExp(cond,then,othw);
+		res=New!IteExp(cond,then,othw);
+		static if(language==silq) return selectArithmetic(res,isExpression);
+		else return res;
 	}
 	static if(language==silq) WithExp parseWith(){
 		mixin(SetLoc!WithExp);
@@ -1445,7 +1525,7 @@ Expression[] parseSource(Source source, ErrorHandler handler){
 		auto e=p.tryParseForeignStatement(); // e.g., `fn main(){ … }`
 		if(!e) e=p.parseExpression();
 		if(!e.isCompound()) p.expect(Tok!";");
-		s.put(e);
+		p.putStatement(s,e);
 	}
 	return s.data;
 }
