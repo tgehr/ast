@@ -203,11 +203,11 @@ private bool dependsTransitivelyOnLoopState(ref FixedPointIterState state,Scope 
 	return false;
 }
 
-// (for diagnostics, the variables after a lowered loop are linked to those of the analysis of the loop itself)
+// (for diagnostics, and for redefinitions, the variables after a lowered loop are linked to those of the analysis of the loop itself, also through the loops that its lowering produces, e.g., the recomputations of loop slicing)
 private void linkLoweredVariables(Scope sc,ref SymbolTable before){
 	foreach(id,d;sc.rnsymtab)
 		if(auto vd=cast(VarDecl)d) if(auto od=cast(VarDecl)before.get(id,null))
-			if(od !is vd&&!vd.loweredFrom&&!vd.typeSource&&!od.isSemError()) vd.loweredFrom=od;
+			if(od !is vd&&!vd.typeSource&&!od.isSemError()) vd.loweredFrom=od;
 	foreach(id,d;before)
 		if(auto dd=cast(DeadDecl)d) if(id !in sc.rnsymtab) sc.symtabInsert(dd); // (explains uses of a variable that the loop does not produce)
 }

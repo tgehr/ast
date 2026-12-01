@@ -436,7 +436,7 @@ abstract class Scope{
 	}
 	final bool tryPrepareRedefine(Declaration newDecl,Declaration oldDecl){
 		static if(language==silq) if(blockedRedefinitionError(newDecl,oldDecl)) return false;
-		static if(language==silq) auto decayed=cast(VarDecl)oldDecl.canonicalSource&&(cast(VarDecl)oldDecl.canonicalSource).decayed&&!lastUses.canRedefine(oldDecl)&&lastUses.canForget(oldDecl,false,false); // (forgotten after its last use, as if it had been forgotten early instead of its decay, see `ast.semantic_.decayTypeMentions`)
+		static if(language==silq) auto decayed=(cast(VarDecl)oldDecl.canonicalSource&&(cast(VarDecl)oldDecl.canonicalSource).decayed||keptAtLoopExit(oldDecl,lastUses.get(oldDecl,false)))&&!lastUses.canRedefine(oldDecl)&&lastUses.canForget(oldDecl,false,false); // (forgotten after its last use, as if it had been forgotten early instead of its decay, see `ast.semantic_.decayTypeMentions`, or as if the implicit `dup` that the exit of a loop keeps had been cancelled, see `keptAtLoopExit`)
 		else enum decayed=false;
 		if(oldDecl.scope_&&(decayed||lastUses.canRedefine(oldDecl))){
 			static if(language==silq) if(consumesOutsideType(oldDecl,letTypeBoundary())){ // (the previous version is forgotten)
@@ -450,6 +450,29 @@ abstract class Scope{
 		if(!oldDecl.isSemError()&&!newDecl.isSemError()) redefinitionError(newDecl, oldDecl);
 		newDecl.setSemError();
 		return false;
+	}
+	static if(language==silq) private static bool keptAtLoopExit(Declaration decl,LastUse use){ // (the version after a `do`-`while` loop of a variable of its body whose last use in the body is an implicit `dup` that the analysis keeps for the version at the exit, which a definition after the same statements without the loop cancels, e.g., `x` for `do{ x:=vector(m,1:𝔹); w:=measure(x); j+=1; }while j<2;`, also after the lowered loop, where the code after the loop does not use it: `use` is the one at the loop, see `ast.semantic_.anchorLoopConstForgets`, or in the code of the lowered loop, at its location, or the definition after the lowered loop)
+		while(decl.splitFrom) decl=decl.splitFrom; // (e.g., in a branch)
+		if(auto vd=cast(VarDecl)decl) if(vd.loweredFrom) return keptAtLoopExit(vd.loweredFrom,use);
+		if(decl.mergedFrom.length!=1) return false;
+		auto x=decl.mergedFrom[0];
+		auto xsc=cast(BlockScope)x.scope_;
+		if(!xsc||!xsc.isDoWhileExit) return false;
+		auto lu=xsc.lastUses.here(x);
+		if(!lu||!lu.splitFrom) return false;
+		bool kept=false;
+		for(auto b=lu.splitFrom;b;b=b.forwardTo) if(b.use&&b.use.implicitDup) kept=true;
+		if(!kept) return false;
+		while(use){
+			if(use.kind==LastUse.Kind.lazySplit&&use.splitFrom) use=use.splitFrom;
+			else if(use.forwardTo) use=use.forwardTo;
+			else break;
+		}
+		if(!use) return false;
+		if(use.kind==LastUse.Kind.definition) return true;
+		if(!use.use) return false;
+		auto l=use.use.loc.rep,at=decl.loc.rep; // (the location of the loop contains that of the version)
+		return l.ptr<=at.ptr&&at.ptr+at.length<=l.ptr+l.length;
 	}
 	final void redefinitionError(Declaration decl, Declaration prev) in{
 		assert(decl&&prev);
@@ -5241,6 +5264,7 @@ class BlockScope: NestedScope{
 	bool isLetBody=false;
 	bool isLoopReset=false; // (of a `do`-`while` loop)
 	bool isDoWhileBody=false;
+	bool isDoWhileExit=false; // (the scope of the exit of a `do`-`while` loop, see `statementSemanticImpl(DoWhileExp)`)
 	CompoundExp block; // (its statements, see `continuesToNextIteration`)
 	CompoundExp[] outerForgetBlocks; // (of a reset: the blocks from the forgets of variables from outside the loop to the reset, see `statementSemanticImpl(DoWhileExp)`)
 	bool restrictOuterForgets=false; // (of a reset, see `tryUncomputeTypeDependents`)

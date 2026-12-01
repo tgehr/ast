@@ -3382,6 +3382,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 		rsc.isLoopReset=true;
 		rsc.restrictOuterForgets=restrictOuterForgets;
 		xsc=new BlockScope(lsc);
+		xsc.isDoWhileExit=true;
 		foreach(_,d;xsc.rnsymtab.dup) // (the state at the exit is not affected by the reset)
 			if(d.scope_ is lsc&&!cast(DeadDecl)d&&!d.isSemError()) xsc.forkSplit(d);
 		rst.blscope_=rsc;
