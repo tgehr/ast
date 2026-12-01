@@ -1206,7 +1206,10 @@ string[] similarNames(string name,Scope sc,bool inType=false){
 	}
 	Scope top=sc;
 	for(auto s=sc;s;s=s.parentScope()) visit(top=s);
-	if(auto tsc=cast(TopScope)top) foreach(imp;tsc.importedScopes) visit(imp);
+	if(auto tsc=cast(TopScope)top) foreach(imp;tsc.importedScopes){
+		if(auto isc=cast(TopScope)imp) isc.declareNamesLike(name);
+		visit(imp);
+	}
 	if(!inType) foreach(builtin;["true","false","pi"]) consider(builtin);
 	result.sort();
 	return result;

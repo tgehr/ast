@@ -608,6 +608,15 @@ void checkNotLinear(Expression e,Scope sc){
 
 
 Expression[] semantic(Expression[] exprs,Scope sc){
+	// (the analysis of a module can start within another analysis, e.g., of the declarations of a library that it asks for, see `ast.modules.LibraryScope`, but does not depend on its state, e.g., its errors are reported)
+	auto handler=sc.handler,suppress=handler.suppress,prevDiscardedCall=discardedCall;
+	handler.suppress=0;
+	discardedCall=null;
+	scope(exit){
+		handler.suppress=suppress;
+		discardedCall=prevDiscardedCall;
+	}
+	static if(language==silq) auto erpStart=erpStage1Functions.length; // (the functions that entered stage 1 of early-return elimination before belong to the analysis in progress, which completes them)
 	bool success=true;
 	foreach(ref expr;exprs) expr=makeDeclaration(expr,success,sc,false,true);
 	auto declared=exprs.dup;
@@ -650,8 +659,8 @@ Expression[] semantic(Expression[] exprs,Scope sc){
 	static if(language==silq){
 		// early-return elimination, stage 2 for functions that remained in stage 1 (e.g., generic instances)
 		for(;;){
-			auto pending=erpStage1Functions;
-			erpStage1Functions=[];
+			auto pending=erpStage1Functions[erpStart..$];
+			erpStage1Functions=erpStage1Functions[0..erpStart];
 			bool any=false;
 			foreach(fd;pending){
 				if(fd.erpStage!=1||fd.isSemError()||!fd.scope_) continue;
@@ -9928,7 +9937,8 @@ bool hoistAliasedConstRead(Scope hsc,IndexExp idx,Scope sc){ // TODO: replace wi
 	auto defs=statementSemanticImpl(ce,sc,fl,resetConst:false);
 	sc.restoreLocalComponentReplacements(creplsCtx);
 	if(defs.isSemError()){
-		freshNameCounter=savedFreshNameCounter;
+		import ast.modules: freshNamesOfLibraries;
+		freshNameCounter=max(savedFreshNameCounter,freshNamesOfLibraries()); // (not the names that declarations of libraries took meanwhile, which stay analyzed)
 		return false;
 	}
 	defs.setSemCompleted();

@@ -618,20 +618,20 @@ struct Lexer{
 		assert(numAnchors||firstAnchor==size_t.max);
 	}+/
 	//pure: phobos ...
-	this(Source src){
+	this(Source src){ this(src,src.code.ptr,src.code.ptr+src.code.length,1,4096); }
+	this(Source src,immutable(char)* begin,immutable(char)* end,int firstLine,size_t initsize=64){ // (lexes the part `begin[0..end-begin]` of the code of `src`, which starts in line `firstLine` and ends where a token ends; `initsize`: of the buffer, a power of two)
 		source = src;
-		code = src.code.ptr[0..src.code.length+4]; // rely on 4 padding zero bytes
-		eof = src.code.ptr+src.code.length;
+		code = begin[0..src.code.ptr+src.code.length+4-begin]; // rely on 4 padding zero bytes
+		eof = end;
 		if(src.code.length > int.max){ // (LocationInfo uses int byte offsets)
 			errors~=tokError("no support for sources exceeding 2GB",null);
 			code = eof[0..4]; // lex only the padding, i.e., produce just an EOF token
 		}
-		enum initsize=4096;//685438;//
 		buffer = new Token[](initsize);//
 		//buffer = (cast(Token*)malloc(Token.sizeof*initsize))[0..initsize];//
 		numAnchors=0;
 		firstAnchor=size_t.max;
-		line=1;
+		line=firstLine;
 		n=s=0;
 		e=lexTo(buffer);
 		m=e&buffer.length-1;
@@ -698,7 +698,7 @@ private:
 
 	size_t lexTo(Token[] res)in{assert(res.length);}do{
 		import std.array: appender;
-		if(code.length<=4){ // only padding left: keep producing EOF tokens without consuming anything
+		if(code.ptr>=eof){ // only padding (or the code after the part to lex) left: keep producing EOF tokens without consuming anything
 			res[0].type = Tok!"EOF";
 			res[0].loc.rep=(eof+1)[0..1];
 			res[0].loc.line = line;
@@ -728,6 +728,14 @@ private:
 		loop: while(res.length) { // breaks on EOF or buffer full
 			auto begin=p; // start of a token's representation
 			auto sline=line;
+			if(p>=eof){ // (the end of the part to lex, which need not be the end of the code)
+				res[0].type = Tok!"EOF";
+				res[0].loc.rep=(eof+1)[0..1];
+				res[0].loc.line = line;
+				res=res[1..$];
+				num++;
+				break loop;
+			}
 		Lswitch:switch(*p++){
 				// whitespace
 				case 0, 0x1A:

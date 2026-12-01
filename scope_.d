@@ -4649,6 +4649,7 @@ class TopScope: Scope{
 		// TODO: allow symbol lookup by full path
 	}
 	final Scope[] importedScopes(){ return imports; }
+	void declareNamesLike(string name){} // (the declarations whose names equal `name` up to case, where they are only made when they are asked for, see `ast.modules.LibraryScope`)
 	override Declaration lookupImpl(Identifier ident,bool rnsym,bool lookupImports,Lookup kind,Scope origin,DeadDecl[]* failures){
 		if(auto decl=super.lookupImpl(ident,rnsym,lookupImports,kind,origin,failures)) return decl;
 		if(lookupImports){

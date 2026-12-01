@@ -1518,6 +1518,30 @@ CompoundExp parseCompoundExp(Source source, ErrorHandler handler){
 	return Parser(lex(source),handler).parseCompoundExp();
 }
 
+Expression parseDeclaration(Source source,immutable(char)* begin,immutable(char)* end,int line){ // (the top-level expression that is the part `begin[0..end-begin]` of the code of `source`, see the constructor of `Lexer`; `null` if that part is not exactly one, e.g., a conditional on `__arithmetic`, see `arithmeticSelection`, or if it has errors, which are not reported: the caller parses the whole code instead)
+	auto handler=new class ErrorHandler{};
+	auto p=Parser(Lexer(source,begin,end,line),handler);
+	auto e=p.tryParseForeignStatement();
+	if(!e) e=p.parseExpression();
+	static if(language==silq) if(e is p.arithmeticBranch) return null;
+	if(!e.isCompound()) p.expect(Tok!";");
+	return p.ttype==Tok!"EOF"&&!handler.nerrors?e:null;
+}
+
+static if(language==silq)
+int arithmeticSelection(Source source,immutable(char)* begin,int line,out immutable(char)* block){ // (for the conditional at `begin`: 1 if the parser selects its first branch, see `Parser.selectArithmetic`, 0 if it selects the other one, -1 if it does not decide it; `block`: where the first branch starts)
+	auto handler=new class ErrorHandler{};
+	auto p=Parser(Lexer(source,begin,source.code.ptr+source.code.length,line),handler);
+	p.expect(Tok!"if");
+	auto cond=p.parseCondition();
+	if(handler.nerrors||p.ttype!=Tok!"{") return -1;
+	block=p.tok.loc.rep.ptr;
+	ℤ value;
+	bool mentions=false;
+	if(!evalArithmeticCondition(cond,value,mentions)||!mentions) return -1;
+	return value!=0;
+}
+
 Expression[] parseSource(Source source, ErrorHandler handler){
 	auto p=Parser(lex(source),handler);
 	auto s=appender!(Expression[])();
