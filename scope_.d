@@ -698,6 +698,7 @@ abstract class Scope{
 			foreach(id;accesses){ // TODO: avoid considering the same access multiple times in different scopes
 				// foreach(id,decl;declProps.accesses.map!(x=>x)) hangs the compiler
 				//imported!"util.io".writeln("ADJUSTING: ",id.loc," ",id.meaning is splitFrom," ",id.meaning is splitInto);
+				if(id.meaning&&id.meaning !is splitInto&&id.meaning.isSplitFrom(splitInto)) continue; // (already a split of it into a nested scope, e.g., after a lazy consumption there, see `LastUse.consume`, when a loop updates the snapshot of its state, see `updateStateSnapshot`)
 				id.meaning=splitInto;
 				//if(id.scope_) id.scope_.lastUses.replaceDecl(splitFrom,splitInto);
 			}

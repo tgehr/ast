@@ -3976,6 +3976,27 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		foreach(li;logsAt[n.id]) if(logs[li].key==key&&logs[li].var==var) return li;
 		return size_t.max;
 	}
+	static if(language==silq) Expression[] mainResetStateTypes(SliceNode n,DoWhileExp dw){ // (the copies that a nested `do`-`while` loop of the main loop defines end its iterations with the types of its state where these are unions, as the lifted variables do in the recomputations, see `resetStateTypes`: the main loop runs a copy of the analyzed body, whose type arguments the analysis inferred for the types of the state, e.g., `dup[⋃[t:!ℕ^2]. 𝔹^t[0]](z)`, while the next iteration would weaken the type of a copy that the reset defines, see `weakenedExitType`)
+		Expression[] r;
+		if(!dw.bdy.blscope_) return r;
+		SetX!Id defined;
+		void collect(SliceNode m){
+			if(!mKept[m.id]) return;
+			foreach(d;m.defs) defined.insert(d);
+			foreach(c;m.a~m.b) collect(c);
+		}
+		foreach(c;n.a~n.b) collect(c);
+		foreach(v;liftedOrder){
+			if(v !in defined) continue;
+			Expression type=null;
+			foreach(d;dw.bdy.blscope_.splitVars) if(d.name&&d.name.id==v&&d.splitFrom) type=typeForDecl(d.splitFrom);
+			if(!type||!type.subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(type,true)) continue;
+			auto use=mkId(copyOf[v]);
+			use.moved=true;
+			r~=define(mkId(copyOf[v]),annot(use,type.copy()));
+		}
+		return r;
+	}
 	Expression[] emitM(SliceNode[] ns){
 		Expression[] r;
 		foreach(n;ns){
@@ -4032,7 +4053,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					}
 					bool empty=!bdy.s.length&&!n.nonQfree&&!mayFail[n.id]; // (only the header is logged)
 					static if(language==silq) if(auto dw=cast(DoWhileExp)n.e){
-						auto rst=block(emitM(n.b));
+						auto rst=block(emitM(n.b)~mainResetStateTypes(n,dw));
 						auto cl=logAt(n,LogKey.count);
 						Id cnt;
 						if(cl!=size_t.max){ // (the number of resets)
@@ -4089,6 +4110,25 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}
 		return r;
 	}
+	static if(isDoWhile) Expression[] mainStateTypes(){ // (the copies that the reset of the main loop defines end its iterations with the types of the loop state where these are unions, as the lifted variables do in the recomputations, see `stateTypes`: the main loop runs a copy of the analyzed body, whose type arguments the analysis inferred for the types of the state, e.g., `dup[⋃[t:!ℕ^2]. 𝔹^t[0]](z)`, while the next iteration would weaken the type of a copy that the reset defines, see `weakenedExitType`)
+		Expression[] r;
+		SetX!Id defined;
+		void collect(SliceNode m){
+			if(!mKept[m.id]) return;
+			foreach(d;m.defs) defined.insert(d);
+			foreach(c;m.a~m.b) collect(c);
+		}
+		foreach(c;reset_) collect(c);
+		static if(language==silq) foreach(v;liftedOrder){
+			if(v !in defined) continue;
+			auto p=liftedParams[v];
+			if(!p[2]||!p[2].subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(p[2],true)) continue;
+			auto use=mkId(copyOf[v]);
+			use.moved=true;
+			r~=define(mkId(copyOf[v]),annot(use,p[2].copy()));
+		}
+		return r;
+	}
 	{
 		auto mbdy=block(emitM(body_));
 		mbdy.loc=loop.bdy.loc;
@@ -4098,7 +4138,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			ml.noSplit=true;
 			stmts~=ml;
 		}else static if(isDoWhile){
-			auto mrst=block(inc(num)~emitM(reset_));
+			auto mrst=block(inc(num)~emitM(reset_)~mainStateTypes());
 			mrst.loc=loop.reset.loc;
 			auto ml=setLoc(new DoWhileExp(mbdy,cp(loop.cond,copyOf),mrst));
 			ml.noSplit=true;
