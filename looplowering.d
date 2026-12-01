@@ -2819,6 +2819,25 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		bool newlyLogged(Identifier id){ return id in assigned&&recomputed(id)&&!definesRecomputed(id); } // (a classical version of a variable whose previous version is recomputed: defined within the statement, as by a definition)
 		SetX!Id fresh;
 		foreach(id;targets) if(isVar(id)&&!recomputed(id)) fresh.insert(varName(id));
+		SetX!Declaration within; // (versions that the statement defines)
+		foreach(id;targets) if(id.meaning) within.insert(id.meaning);
+		Scope[] inner;
+		visitStm(s,(Expression x){
+			if(auto ce=cast(CompoundExp)x) if(ce.blscope_) inner~=ce.blscope_;
+			if(auto ae=cast(AAssignExp)x) foreach(r;ae.replacements) if(r.new_) within.insert(r.new_);
+		});
+		bool definedWithin(Identifier id){ // (derived only from versions that the statement defines, through splits and merges, e.g., a local of the transformation of a `with` in its body, not from a previous version)
+			if(!id.meaning) return true;
+			SetX!Declaration visited;
+			bool rec(Declaration d){
+				if(d in within||d in visited) return true;
+				visited.insert(d);
+				if(d.splitFrom) return rec(d.splitFrom);
+				if(d.mergedFrom.length) return d.mergedFrom.all!(m=>rec(m));
+				return d.scope_&&inner.any!(isc=>d.scope_.isNestedIn(isc));
+			}
+			return rec(id.meaning);
+		}
 		foreach(id;assigned) if(isVar(id)&&newlyLogged(id)) fresh.insert(varName(id));
 		visitStmSkip(s,(Expression x){
 			if(x in extSet){
@@ -2867,7 +2886,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					return true;
 				}
 				if(id in partial) n.cdefs.insert(name);
-				if(name in fresh) return true; // (defined within the statement)
+				if(name in fresh&&definedWithin(id)) return true; // (defined within the statement, not the previous version, e.g., `w` in `(t,w):=(t,w):⋃[j:!ℕ]. 𝔹^(m+j)×!𝔹^(m+j)`)
 				n.cuses.insert(name);
 				if(name !in n.ctypes) n.ctypes[name]=id.type;
 			}
@@ -3913,6 +3932,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					}
 					exitNames[v]=freshName();
 				}
+				foreach(v;sorted(bodyDefs)) if(v !in carriedNames&&!outputs.canFind(v)&&v !in exitNames&&v !in loopVarNames) exitNames[v]=freshName(); // (also those that are not available after the loop, e.g., `x` for `x:=vector(m+j,1:𝔹); t:=dup(x); w:=measure(x);`: the main loop defines it as well, and the definition in the body of the recomputation, which is nested, cannot redefine it)
 				auto c=freshName();
 				rst.s=inc(c)~rst.s;
 				auto r=setLoc(new DoWhileExp(b,setLoc(new BinaryExp!(Tok!"<")(mkId(c),mkId(num))),rst));
