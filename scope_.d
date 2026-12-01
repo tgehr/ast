@@ -436,7 +436,7 @@ abstract class Scope{
 	}
 	final bool tryPrepareRedefine(Declaration newDecl,Declaration oldDecl){
 		static if(language==silq) if(blockedRedefinitionError(newDecl,oldDecl)) return false;
-		static if(language==silq) auto decayed=(cast(VarDecl)oldDecl.canonicalSource&&(cast(VarDecl)oldDecl.canonicalSource).decayed||keptAtLoopExit(oldDecl,lastUses.get(oldDecl,false)))&&!lastUses.canRedefine(oldDecl)&&lastUses.canForget(oldDecl,false,false); // (forgotten after its last use, as if it had been forgotten early instead of its decay, see `ast.semantic_.decayTypeMentions`, or as if the implicit `dup` that the exit of a loop keeps had been cancelled, see `keptAtLoopExit`)
+		static if(language==silq) auto decayed=forgottenAtDefinition(oldDecl)&&!lastUses.canRedefine(oldDecl)&&lastUses.canForget(oldDecl,false,false);
 		else enum decayed=false;
 		if(oldDecl.scope_&&(decayed||lastUses.canRedefine(oldDecl))){
 			static if(language==silq) if(consumesOutsideType(oldDecl,letTypeBoundary())){ // (the previous version is forgotten)
@@ -451,9 +451,9 @@ abstract class Scope{
 		newDecl.setSemError();
 		return false;
 	}
-	static if(language==silq) private static bool keptAtLoopExit(Declaration decl,LastUse use){ // (the version after a `do`-`while` loop of a variable of its body whose last use in the body is an implicit `dup` that the analysis keeps for the version at the exit, which a definition after the same statements without the loop cancels, e.g., `x` for `do{ x:=vector(m,1:𝔹); w:=measure(x); j+=1; }while j<2;`, also after the lowered loop, where the code after the loop does not use it: `use` is the one at the loop, see `ast.semantic_.anchorLoopConstForgets`, or in the code of the lowered loop, at its location, or the definition after the lowered loop)
+	static if(language==silq) private static bool keptAtLoopExit(Declaration decl,LastUse use,VarDecl replayed=null){ // (the version after a `do`-`while` loop of a variable of its body whose last use in the body is an implicit `dup` that the analysis keeps for the version at the exit, which a definition after the same statements without the loop cancels, e.g., `x` for `do{ x:=vector(m,1:𝔹); w:=measure(x); j+=1; }while j<2;`, also after the lowered loop, where the code after the loop does not use it: `use` is the one at the loop, see `ast.semantic_.anchorLoopConstForgets`, or in the code of the lowered loop, at its location, or the definition after the lowered loop)
 		while(decl.splitFrom) decl=decl.splitFrom; // (e.g., in a branch)
-		if(auto vd=cast(VarDecl)decl) if(vd.loweredFrom) return keptAtLoopExit(vd.loweredFrom,use);
+		if(auto vd=cast(VarDecl)decl) if(vd.loweredFrom) return keptAtLoopExit(vd.loweredFrom,use,replayed?replayed:vd);
 		if(decl.mergedFrom.length!=1) return false;
 		auto x=decl.mergedFrom[0];
 		auto xsc=cast(BlockScope)x.scope_;
@@ -464,15 +464,65 @@ abstract class Scope{
 		for(auto b=lu.splitFrom;b;b=b.forwardTo) if(b.use&&b.use.implicitDup) kept=true;
 		if(!kept) return false;
 		while(use){
-			if(use.kind==LastUse.Kind.lazySplit&&use.splitFrom) use=use.splitFrom;
+			if((use.kind==LastUse.Kind.lazySplit||use.kind==LastUse.Kind.constPinned&&!use.use)&&use.splitFrom) use=use.splitFrom; // (also where a consumption in another branch pinned it, see `LastUse.pin`)
 			else if(use.forwardTo) use=use.forwardTo;
 			else break;
 		}
 		if(!use) return false;
-		if(use.kind==LastUse.Kind.definition) return true;
+		if(use.kind==LastUse.Kind.definition||replayed&&use.decl is replayed&&use.kind==LastUse.Kind.constPinned&&!use.use) return true; // (also where a loop around a later use pinned it, see `LastUse.pin`)
 		if(!use.use) return false;
 		auto l=use.use.loc.rep,at=decl.loc.rep; // (the location of the loop contains that of the version)
 		return l.ptr<=at.ptr&&at.ptr+at.length<=l.ptr+l.length;
+	}
+	static if(language==silq) private bool forgottenAtDefinition(Declaration decl){ // (forgotten after its last use by a definition of its name, as if it had been forgotten early instead of its decay, see `ast.semantic_.decayTypeMentions`, or as if the implicit `dup` that the exit of a loop keeps had been cancelled, see `keptAtLoopExit`)
+		auto source=cast(VarDecl)decl.canonicalSource;
+		if(source&&source.decayed&&(!decl.isLinear()||!source.loweredFrom&&unusedSinceDecay(decl))) return true; // (not a quantum version after a lowered loop, as the version after the loop that it stands for is used in the loop after its decay, see `unusedSinceDecay`)
+		return keptAtLoopExit(decl,lastUses.get(decl,false));
+	}
+	static if(language==silq) private LastUse previousOnPath(LastUse lu){ // (the last use of the version before `lu` on the path to this scope, through the splits into nested scopes and the consumptions in other branches, or `null` where `lu` is a use on this path or where the walk cannot continue)
+		if(lu.isConsumption()){ // (in another branch: on this path, the version would not be available, but a use before the split that a consumption in a branch marks keeps its identifier, see `LastUse.markConsumed`)
+			if(lu.use){
+				if(!lu.use.scope_) return null;
+				for(Scope s=this;s;s=s.parentScope()) if(s is lu.use.scope_) return null;
+			}
+			return lu.forwardTo;
+		}
+		if(lu.use) return null;
+		if((lu.kind==LastUse.Kind.lazySplit||lu.kind==LastUse.Kind.constPinned)&&lu.splitFrom) return lu.splitFrom; // (also where a consumption in another branch pinned it, see `LastUse.pin`)
+		if(lu.kind==LastUse.Kind.lazySplitSink||lu.kind==LastUse.Kind.constPinned) return lu.forwardTo; // (where it continues into a nested scope, e.g., a nested loop or a conditional)
+		return null;
+	}
+	static if(language==silq) private bool unusedSinceDecay(Declaration decl){ // (a quantum version that the decay of its type defines, which the code since the decay has not used on the path to this scope: the same statements without the uses on other paths forget it at its last use before the update instead, see `ast.semantic_.decayDependents`, e.g., `x` for `if s>0 { x:=vector(m+1,0:𝔹); … }` after `x:=vector(m+j,1:𝔹); w:=measure(x); j+=1;`, where the code after the conditional uses it)
+		for(auto lu=lastUses.get(decl,false);lu;lu=previousOnPath(lu))
+			if(!lu.use&&!lu.splitFrom&&!lu.forwardTo&&(lu.kind==LastUse.Kind.definition||lu.kind==LastUse.Kind.constPinned)) return lu.decl is decl.canonicalSource; // (also where a loop around a later use pinned it, see `LastUse.pin`)
+		return false;
+	}
+	static if(language==silq) final bool keptAtLoopEntry(Declaration decl){ // (the version at the start of a later iteration of a loop around this scope, which merges the version before the loop with those of the earlier iterations, which the body does not use before this point, where a definition would forget the version before the loop after its last use, see `forgottenAtDefinition` and `ast.semantic_.forgetsBeforeLoopRedefinition`)
+		auto root=decl; // (also where a consumption in another branch split it, see `LastUse.removeFromUnusedSiblings`)
+		while(root.splitFrom) root=root.splitFrom;
+		bool loop=false;
+		for(auto lu=lastUses.get(decl,false);;lu=previousOnPath(lu)){
+			if(!lu) return false;
+			if(lu.scope_ is root.scope_) break;
+			if(auto bs=cast(BlockScope)lu.scope_) if(bs.isLoopBody) loop=true;
+		}
+		if(!loop||root.mergedFrom.length<=1) return false; // (in the first iteration, the definition forgets it, see `tryPrepareRedefine`)
+		for(decl=root;;){ // (the state that an iteration starts from merges the one before the previous iteration with the one after it, see `ast.semantic_.FixedPointIterState`)
+			Declaration entry=null; // (the version from the path that skips the body)
+			foreach(d;decl.mergedFrom){
+				auto bs=cast(BlockScope)d.scope_;
+				if(!bs||!bs.isLoopEntry&&!bs.isLoopBody) return false;
+				if(bs.isLoopEntry){
+					if(entry) return false;
+					entry=d;
+				}
+			}
+			if(!entry) return false;
+			auto source=entry;
+			while(source.splitFrom) source=source.splitFrom;
+			if(source.mergedFrom.length<=1) return entry.scope_.forgottenAtDefinition(entry);
+			decl=source;
+		}
 	}
 	final void redefinitionError(Declaration decl, Declaration prev) in{
 		assert(decl&&prev);

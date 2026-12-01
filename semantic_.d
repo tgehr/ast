@@ -1701,10 +1701,28 @@ bool mentionedAfter(Declaration decl,Scope sc){ // (whether the code that can ru
 		else if(auto tpl=cast(TupleExp)lhs) foreach(y;tpl.e) collect(y,defined);
 		else if(auto cat=cast(CatExp)lhs){ collect(cat.e1,defined); collect(cat.e2,defined); }
 	}
-	int scan(Expression e,scope bool delegate(Identifier) counts){ // (1: it mentions `decl`; -1: the code after it does not, as it defines a variable of its name, which that code mentions instead, or as it does not continue; 0: neither)
+	bool defines(Expression s){ // (whether the statement `s` defines a variable of the name)
+		while(auto ce=cast(CompoundExp)s){
+			if(ce.blscope_||!ce.s.length) break;
+			s=ce.s[0];
+		}
+		auto de=cast(DefineExp)s;
+		if(!de) return false;
+		SetX!Identifier lhs;
+		collect(de.e1,lhs);
+		foreach(y;lhs) if(named(y)) return true;
+		return false;
+	}
+	int scan(Expression e,scope bool delegate(Identifier) counts,bool after=false){ // (1: it mentions `decl`; -1: the code after it does not, as it defines a variable of its name, which that code mentions instead, or as it does not continue; 0: neither; `after`: `e` runs after the update)
 		SetX!Identifier defined;
 		foreach(x;e.subexpressions) if(auto de=cast(DefineExp)x) collect(de.e1,defined);
-		foreach(x;e.subexpressions) if(auto y=cast(Identifier)x) if(y !in defined&&named(y)&&counts(y)) return 1;
+		SetX!Identifier shadowed; // (in a block of `e`, after the definition of a variable of the name at its top level, e.g., `x` in `measure(x)` for `repeat 2 { x:=vector(m+1,0:𝔹); s+=measure(x).length; }`)
+		if(after) foreach(x;e.subexpressions) if(auto ce=cast(CompoundExp)x) foreach(i,s;ce.s){
+			if(!defines(s)) continue;
+			foreach(t;ce.s[i+1..$]) foreach(y;t.subexpressions) if(auto id=cast(Identifier)y) shadowed.insert(id);
+			break;
+		}
+		foreach(x;e.subexpressions) if(auto y=cast(Identifier)x) if(y !in defined&&y !in shadowed&&named(y)&&counts(y)) return 1;
 		bool inClosure(Expression b){ // (the bodies of closures, which capture `decl`, e.g., `x` for `f:=λ(){ return x; };`)
 			foreach(x;b.subexpressions){
 				if(auto y=cast(Identifier)x) if(named(y)&&counts(y)) return true;
@@ -1724,12 +1742,7 @@ bool mentionedAfter(Declaration decl,Scope sc){ // (whether the code that can ru
 			if(ce.blscope_||!ce.s.length) break;
 			u=ce.s[0];
 		}
-		if(definitelyReturns(e)||isFalseAssert(u)) return -1;
-		if(auto de=cast(DefineExp)u){
-			SetX!Identifier lhs;
-			collect(de.e1,lhs);
-			foreach(y;lhs) if(named(y)) return -1;
-		}
+		if(definitelyReturns(e)||isFalseAssert(u)||defines(u)) return -1;
 		return 0;
 	}
 	bool nextIteration(Expression loop,bool fromReset){ // (whether the rest of the iteration of the loop and the next one mention `decl`, before they define its name again at the top level or do not continue, as the later iterations mention their own variables of that name, e.g., `y` for `y:=dup(x)` in the body)
@@ -1746,7 +1759,7 @@ bool mentionedAfter(Declaration decl,Scope sc){ // (whether the code that can ru
 			if(dw.reset) rs=dw.reset.s;
 			parts=fromReset?dw.bdy.s~dw.cond~rs:dw.cond~rs~dw.bdy.s;
 		}else return scan(loop,y=>true)>0;
-		foreach(x;parts) if(auto r=scan(x,y=>true)) return r>0;
+		foreach(x;parts) if(auto r=scan(x,y=>true,true)) return r>0;
 		return false;
 	}
 	CompoundExp inner=null; // (the block of the statements that the scan has seen, which the statement under analysis in the current scope contains)
@@ -1767,7 +1780,7 @@ bool mentionedAfter(Declaration decl,Scope sc){ // (whether the code that can ru
 				}
 				if(auto r=scan(p[0].s[p[1]],y=>all||!y.isSemCompleted()&&!y.isSemError()&&y !in skipped)) return r>0; // (otherwise, the parts that the analysis has seen ran before the update)
 			}
-			foreach(x;p[0].s[p[1]+1..$]) if(auto r=scan(x,y=>true)) return r>0;
+			foreach(x;p[0].s[p[1]+1..$]) if(auto r=scan(x,y=>true,true)) return r>0;
 			inner=p[0];
 			passed=[];
 		}
@@ -1775,6 +1788,27 @@ bool mentionedAfter(Declaration decl,Scope sc){ // (whether the code that can ru
 		passed~=s;
 	}
 	return false;
+}
+static if(language==silq)
+Expression[] forgetsBeforeLoopRedefinition(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (before a definition in the body of a loop of a variable from outside the loop that the body does not use before it: in the analysis of the later iterations, the version at the start of the iteration is forgotten by a synthesized `forget` where it merges the version before the loop that the definition forgets after its last use with those of the earlier iterations, see `Scope.keptAtLoopEntry`, e.g., `x` for `repeat 2 { x:=vector(m+1,0:𝔹); s+=measure(x).length; }` after `do{ x:=vector(m,1:𝔹); w:=measure(x); j+=1; }while j<2;`: the analyzed `forget` statements)
+	auto de=cast(DefineExp)e;
+	if(!de) return [];
+	Identifier[] targets;
+	void collect(Expression lhs){
+		while(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
+		if(auto id=cast(Identifier)lhs) targets~=id;
+		else if(auto tpl=cast(TupleExp)lhs) foreach(y;tpl.e) collect(y);
+	}
+	collect(de.e1);
+	Expression[] r;
+	foreach(id;targets){
+		auto probe=mk!Identifier(id.loc,id.id);
+		auto decl=cast(VarDecl)sc.lookup(probe,false,true,Lookup.probing,null);
+		if(!decl||!decl.vtype||decl.vtype.isClassical()||sc.lastUses.canRedefine(decl)||!sc.keptAtLoopEntry(decl)||!sc.dependencyTracked(decl)||!sc.canForget(decl,true)) continue;
+		auto fe=mk!ForgetExp(id.loc,mk!Identifier(id.loc,id.id),null);
+		r~=statementSemantic(fe,sc,flags,resetConst);
+	}
+	return r;
 }
 static if(language==silq)
 Expression[] decayTypeMentions(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (before a statement that updates a classical variable that the types of live variables mention, e.g., `n=3` for `x:!ℕ^n`, those types decay into the unions over the variable that they are members of, which keep its old value as their witness, by the definition `(x,…):=(x,…):⋃[n:!ℕ]. …`, which opens them, see `openUnions`: the analyzed definitions)
@@ -1851,7 +1885,7 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	auto decay=mk!DefineExp(loc,variables(),rhs);
 	auto r=statementSemantic(decay,sc,flags,resetConst);
 	void mark(Expression e){
-		if(auto v=cast(Identifier)e){ if(auto vd=cast(VarDecl)v.meaning) vd.decayed=!vd.vtype||vd.vtype.isClassical(); } // (a quantum version is redefined as any other, see `Scope.tryPrepareRedefine`)
+		if(auto v=cast(Identifier)e){ if(auto vd=cast(VarDecl)v.meaning) vd.decayed=true; } // (see `Scope.tryPrepareRedefine`)
 		else if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) mark(c);
 	}
 	mark(decay.e1);
@@ -2532,7 +2566,7 @@ Expression statementSemanticImpl(DefineExp de,Scope sc,ref StmFlags flags,bool r
 	static if(language==silq){
 		bool hoisted=false;
 		auto r=hoistingAliasedConstReads(de,sc,flags,containsIndexLookup(de.e1)&&containsIndexLookup(de.e2),()=>defineSemantic(de,sc,flags,resetConst:resetConst),&hoisted);
-		if(!hoisted&&de.decays) if(auto id=cast(Identifier)de.e1) if(auto vd=cast(VarDecl)id.meaning) vd.decayed=!vd.vtype||vd.vtype.isClassical(); // (as for the decay itself, see `decayTypeMentions`)
+		if(!hoisted&&de.decays) if(auto id=cast(Identifier)de.e1) if(auto vd=cast(VarDecl)id.meaning) vd.decayed=!vd.vtype||vd.vtype.isClassical(); // (as for the decay itself, see `decayTypeMentions`: not a quantum one, as a definition does not forget the version after the loop that it stands for, which the decay does not define, see `Scope.unusedSinceDecay`)
 		return r;
 	}else return defineSemantic(de,sc,flags,resetConst:resetConst);
 }
@@ -3606,7 +3640,8 @@ Expression statementSemantic(Expression e,Scope sc,ref StmFlags flags,bool reset
 }do{
 	if(e.isSemCompleted()) return e;
 	static if(language==silq) if(auto r=openUpdatedVariable(e,sc,flags,resetConst)) return r;
-	static if(language==silq) auto decays=decayTypeMentions(e,sc,flags,resetConst);
+	static if(language==silq) auto decays=forgetsBeforeLoopRedefinition(e,sc,flags,resetConst);
+	static if(language==silq) decays~=decayTypeMentions(e,sc,flags,resetConst);
 	static if(language==silq) auto typeConstBlockSave=sc.saveTypeConstBlocks();
 	e = e.dispatchStm!(statementSemanticImpl,statementSemanticImplDefault,true)(sc,flags,resetConst);
 	if(!e.type) e.type=unit;

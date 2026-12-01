@@ -202,7 +202,7 @@ class VarDecl: Declaration{
 	bool outOfScopeKeptValue; // (the merge of versions that keep the value, see `OutOfScopeDecl.keptValue`)
 	bool outOfScopeKeptAfterAbort; // (see `OutOfScopeDecl.keptAfterAbort`)
 	bool mergeWitness; // (declared by the merge of a conditional, see `ast.scope_.Scope.mergeWitnesses`)
-	bool decayed; // (a classical version that the decay of its type defines, which a redefinition can forget, see `ast.semantic_.decayTypeMentions`)
+	bool decayed; // (a version that the decay of its type defines, which a redefinition can forget: a classical one after its last use, a quantum one where the code since the decay has not used it, see `ast.semantic_.decayTypeMentions` and `ast.scope_.Scope.tryPrepareRedefine`)
 	void setTemporary(bool isTemporary){
 		this.isTemporary=isTemporary;
 		if(isTemporary) name.meaning=this;
