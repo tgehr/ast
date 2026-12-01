@@ -2725,6 +2725,16 @@ abstract class Scope{
 			return r;
 		}else return null;
 	}
+	private static Identifier divergedConsumption(NestedScope[] diverged,Declaration decl){ // (a use of the variable that a branch that diverges under quantum control consumes, which explains the merged dependencies, see `continuedAfterDivergence`)
+		static if(language==silq){
+			import ast.looplowering:visitStm;
+			Identifier r=null;
+			foreach(sc;diverged) if(auto bs=cast(BlockScope)sc) if(!continuedAfterDivergence(bs)) visitStm(bs.block,(Expression y){
+				if(auto id=cast(Identifier)y) if(!r&&id.meaning&&id.meaning.getId==decl.getId&&!id.constLookup&&!id.implicitDup) r=id;
+			});
+			return r;
+		}else return null;
+	}
 	final void pushDependencies(Declaration decl,bool keep,Identifier consumedAt=null,bool mergesBranches=false,bool onDivergingPath=false,bool notesOnly=false){ // (`mergesBranches`: the merge of several branches pushes their versions, also of one branch whose merged versions do not depend on each other, see `unknownAfterMerge` in `merge`; `onDivergingPath`: a nested scope consumed it on a path that does not reach the end of this scope, see `NestedScope.consumeImpl`: it only notes the versions that it makes unavailable on that path, without cancelling their implicit `dup`s for the paths that continue; `notesOnly`: without changing the dependencies, see `NestedScope.consumeImpl`)
 		static if(language==psi) return; // (in PSI, all data is classical: dependencies are not tracked)
 		if(!notesOnly){
@@ -2783,8 +2793,12 @@ abstract class Scope{
 
 	static bool reportUncomputableCondition(Declaration decl,Identifier dupUse,Identifier cause){ // (the merge of a quantum conditional uncomputes its condition, which needs the variables it reads: if a branch consumes a dependency of one of them that an implicit `dup` keeps, it cannot go out of scope there, e.g., `p` for `m:=measure(p); if p { w:=X(w); }` with `p:=dup(w)`: the error is at the condition, not at the uses after the conditional)
 		if(!cause||!cause.scope_) return false;
+		bool diverged=false;
 		for(auto nsc=cast(NestedScope)cause.scope_;nsc;nsc=cast(NestedScope)nsc.parent){
-			if(nsc.diverges) return false; // (the path of the consumption does not reach the merge)
+			auto continued=nsc.diverges&&continuedAfterDivergence(nsc);
+			if(diverged&&nsc.quantumControlled&&!continued) diverged=false; // (see `divergesWithin`)
+			if(continued) diverged=true;
+			if(diverged) continue; // (the path of the consumption does not reach the merge)
 			auto bsc=cast(BlockScope)nsc;
 			auto ite=bsc&&bsc.isBranch?cast(IteExp)bsc.conditional:null;
 			if(!ite||!ite.cond||!ite.cond.type||ite.cond.type.isClassical()) continue;
@@ -2848,8 +2862,7 @@ abstract class Scope{
 	private Q!(Declaration,Identifier,Identifier,Identifier,bool)[] deadOnPaths; // (the variables that a consumption in a nested scope makes unavailable on its path, also through the variables that depend on them, with the uses whose implicit `dup`s it would cancel, as in straight-line code, e.g., `y0` after `x:=H(x)` in `y1:=y0; if c { x:=H(x); w:=!y0; }`)
 	private void forgetDeadSplits(){ // (the versions that this branch does not use and that its consumptions make unavailable on its path: forgotten at the split, also when the other branches return, e.g., `v` for `e:=v; if c { a:=X(a); } else { return (a,e); }`)
 		bool returned(Scope sc){ // (the consumption is on a path that returns before the end of this branch)
-			for(;sc&&sc !is this;sc=sc.parentScope()) if(sc.diverges) return true;
-			return false;
+			return divergesWithin(sc,this);
 		}
 		foreach(e;deadOnPaths){
 			if(returned(e[3].scope_)) continue;
@@ -2865,8 +2878,7 @@ abstract class Scope{
 	}
 	private void keepDeadOnPaths(Q!(Declaration,Identifier,Identifier,Identifier,bool)[] entries){ // (those of the variables that the merge keeps, as it did not cancel their implicit `dup`s: unavailable after the consumption on its path, e.g., `p` for `m:=measure(p); if c { u:=!p; forget(u); } if p { w:=X(w); }`)
 		bool continues(Scope sc){
-			for(;sc&&sc !is this;sc=sc.parentScope()) if(sc.diverges) return false;
-			return true;
+			return !divergesWithin(sc,this);
 		}
 		foreach(e;entries){
 			if(e[4]||e[3].scope_ is this||!continues(e[3].scope_)||e[0].isSemError()||rnsymtab.get(e[0].getId,null) !is e[0]) continue;
@@ -2906,8 +2918,22 @@ abstract class Scope{
 		return !use||!divergesWithin(use.scope_,this);
 	}
 	static bool divergesWithin(Scope sc,Scope outer){ // (a scope nested in `outer` that contains `sc` returns or aborts on all of its paths, which do not reach the code after it)
-		for(;sc&&sc !is outer;sc=sc.parentScope()) if(auto nsc=cast(NestedScope)sc) if(nsc.diverges) return true;
-		return false;
+		bool diverged=false;
+		for(;sc&&sc !is outer;sc=sc.parentScope()) if(auto nsc=cast(NestedScope)sc){
+			auto continued=nsc.diverges&&continuedAfterDivergence(nsc);
+			if(diverged&&nsc.quantumControlled&&!continued) diverged=false; // (the code generator splits the variables that the scopes under quantum control consume on all of their paths, see `continuedAfterDivergence`)
+			if(continued) diverged=true;
+		}
+		return diverged;
+	}
+	static bool continuedAfterDivergence(Scope sc){ // (where `sc` returns or aborts on all of its paths, the code after it continues the other paths, which its consumptions do not change: under quantum control, the code generator splits the variables that a conditional consumes on all of its paths, and merges them after it, see `implStmt(IteExp)` in hqir.d, unless `sc` is a branch of a quantum conditional, which then returns or aborts as a whole, or a branch of a classical conditional that returns on all of its paths, after which it continues the other branch, see `ItePartialReturn`)
+		static if(language==silq){
+			if(!sc.quantumControlled) return true;
+			auto bs=cast(BlockScope)sc;
+			auto ite=bs&&bs.isBranch?cast(IteExp)bs.conditional:null;
+			if(!ite||!ite.cond||!ite.cond.type) return false;
+			return !ite.cond.type.isClassical()||bs.returns;
+		}else return true;
 	}
 	Declaration forgetting; // (a variable that is forgotten at a last use, see `LastUse.consume`: before the split into nested scopes that are being analyzed or merged, its dependency there does not include their consumptions, which the table already does, so they do not cancel the implicit `dup`s of the variables that depend on it; the nested scopes and the code after them check those, e.g., `e:=v1` for `v0:=X(dup(a)); t:=measure(v0); v1:=!v0; e:=v1; if k { a:=X(a); } else { u:=!v1; forget(u); }`; otherwise, if it is not recomputable, the variables that depend on it are not recomputable after the consumption that made it so, not after the forget, e.g., `v2` for `v1:=X(dup(v0)); v2:=dup(v1); x:=X(x); m1:=measure(v2); m2:=measure(v2);` with `v0:=X(dup(x))`)
 	private bool deferDupCancels(){
@@ -3267,7 +3293,11 @@ abstract class Scope{
 		else enum loweredReturns=false;
 		Expression loweredConditional=null; // (for the explanations, see `returnConsumption`)
 		static if(language==silq) if(loweredReturns) loweredConditional=scopes.map!(sc=>cast(BlockScope)sc).filter!(bs=>bs&&bs.loweredReturns).front.conditional;
-		if(scopes.any!(sc=>sc.diverges))
+		static if(language==silq) auto uncontinued=scopes.any!(sc=>sc.diverges&&!continuedAfterDivergence(sc)); // (a branch that diverges under quantum control: the code after the conditional does not continue the other branch, see `continuedAfterDivergence`)
+		else enum uncontinued=false;
+		auto diverged=scopes.filter!(sc=>sc.diverges).array;
+		Identifier lossCause(Declaration d){ return loweredReturns?returnConsumption(loweredConditional,d):uncontinued?divergedConsumption(diverged,d):null; } // (for the explanations)
+		if(diverged.length)
 			scopes=scopes.filter!(sc=>!sc.diverges).array;
 		if(!scopes.length) return false;
 		static if(language==silq) bool unknownAfterMerge=scopes.length>1||!continued; // (the merged versions do not depend on each other: the merge of several branches, and of one branch after branches that diverge, unless the code after the conditional continues it, see below)
@@ -3275,7 +3305,7 @@ abstract class Scope{
 		SetX!Id keptLost; // (kept values whose own dependency a branch lost, as a value that it depends on was consumed there)
 		bool keptContinuation(NestedScope sc,Declaration sym,ref Dependencies deps){ // (the merged version has the value of the version from before the conditional, as all branches keep it, see `BlockScope.keptValues`, e.g., `a` for `if k { if l { x:=(a,true); assert(false); } }`: the values that depend on the versions of the branches depend on it, unless the uncomputations of the values that depend on it report a consumption, see `keptLost`)
 			auto bs=cast(BlockScope)sc;
-			if(!bs||scopes.length<2||sym.getId !in bs.keptValues||sym.getId in keptLost) return false;
+			if(!bs||quantumControl||scopes.length<2||sym.getId !in bs.keptValues||sym.getId in keptLost) return false; // (not for a quantum conditional, whose branches the code generator does not continue with the code after it, see `continuesBoth` in hqir.d)
 			if(deps.mentioning(sym).length) foreach(m;mergingScopes) if(auto mb=cast(BlockScope)m) mb.keptContinued=true;
 			return true;
 		}
@@ -3487,9 +3517,9 @@ abstract class Scope{
 				auto dep=getDependency(sym);
 				dep.joinWith(nestedControlDependency);
 				addDependency(var,dep);
-				if(scopes.length==1&&!loweredReturns||sym.getId in eagerIds) continueDependencies(sym,var); // (the only branch that reaches the merge, e.g., `o` in `o:=dup(x); if n>0 { assert(false); } forget(o);`, or values computed from it depend on the merged version, see `eagerIds`)
+				if(scopes.length==1&&!loweredReturns&&!uncontinued||sym.getId in eagerIds) continueDependencies(sym,var); // (the only branch that reaches the merge, e.g., `o` in `o:=dup(x); if n>0 { assert(false); } forget(o);`, or values computed from it depend on the merged version, see `eagerIds`)
 				else if(keptContinuation(scopes[0],sym,dependencies)) continueDependencies(sym,var);
-				else pushDependencies(sym,false,returnConsumption(loweredConditional,sym));
+				else pushDependencies(sym,false,lossCause(sym));
 				if(sym.isSemError())
 					var.setSemForceError();
 				sym=var;
@@ -3610,7 +3640,7 @@ abstract class Scope{
 							if(auto bs=cast(BlockScope)sc) bs.eagerMerges~=sym;
 							sc.continueDependencies(osym,sym);
 						}else if(!unknownAfterMerge||keptContinuation(sc,osym,sc.dependencies)) sc.continueDependencies(osym,sym); // (the code after the conditional continues the branch: the merged version has the value of the version of the branch, e.g., `a` for `v:=dup(a); if k { return a; } else { t:=measure(v); } forget(v);`)
-						else sc.pushDependencies(osym,false,returnConsumption(loweredConditional,osym),unknownAfterMerge);
+						else sc.pushDependencies(osym,false,lossCause(osym),unknownAfterMerge);
 					}
 					if(!cast(DeadDecl)sym){
 						if(auto mtype=typeForDecl(sym)){
@@ -4858,7 +4888,7 @@ class NestedScope: Scope{
 		if(remove){
 			assert(odecl is ndecl);
 			auto bs=cast(BlockScope)this;
-			auto divergingPath=diverges||LastUse.isBranch(this)&&(bs&&(bs.abortsOnEveryPath||bs.returnsBeforeContinuation)||onDivergingPath); // (the consumption is on a path that does not reach the end of this branch, also in a nested conditional, e.g., `x:=(a,true)` in `if l { if m { x:=(a,true); assert(false); } }`)
+			auto divergingPath=(diverges||LastUse.isBranch(this)&&(bs&&(bs.abortsOnEveryPath||bs.returnsBeforeContinuation)||onDivergingPath))&&(!quantumControlled||diverges&&continuedAfterDivergence(this)); // (the consumption is on a path that does not reach the end of this branch, also in a nested conditional, e.g., `x:=(a,true)` in `if l { if m { x:=(a,true); assert(false); } }`)
 			Declaration consumeInParent(){
 				auto prev=parent.consumedOnDivergingPath;
 				parent.consumedOnDivergingPath=divergingPath;
