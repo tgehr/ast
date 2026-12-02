@@ -3548,17 +3548,25 @@ void markDecayedAtExit(Scope sc,ref FixedPointIterState state){ // (the classica
 		auto source=cast(VarDecl)m.canonicalSource;
 		return source&&source.decayed&&!source.loweredFrom&&m.scope_&&m.scope_.unusedSinceDecay(m);
 	}
+	bool passedThrough(Declaration vd){ // (the last pass of the analysis passes the version at the start of the iteration to its end without using it: the later iterations keep the value of the earlier ones, e.g., `q` for `repeat 2 { n+=1; }`, which only the first iteration decays, as the type of the version that it defines does not mention `n`, see `Scope.unusedOnPathFrom`)
+		auto ls=state.loopScope;
+		auto x=ls?ls.rnsymtab.get(vd.getId,null):null;
+		if(!x||cast(DeadDecl)x) return false;
+		auto root=x;
+		while(root.splitFrom) root=root.splitFrom;
+		return root is vd&&ls.unusedOnPathFrom(x,sc);
+	}
 	foreach(_,d;sc.rnsymtab){
 		auto vd=cast(VarDecl)d;
 		if(!vd||vd.decayed||vd.mergedFrom.length<2||vd.canonicalSource !is vd) continue;
-		bool fromBody=false,steady=!vd.isLinear(); // (a quantum version also at the ends of the iterations of the last pass of the analysis, which stand for the later iterations, e.g., not `q` for `repeat 2 { t:=dup(q); forget(t); n+=1; }`, where only the first iteration decays it, as the type of the version that it defines does not mention `n`, and the later ones use that version)
+		bool fromBody=false,steady=!vd.isLinear(); // (a quantum version also at the ends of the iterations of the last pass of the analysis, which stand for the later iterations, e.g., not `q` for `repeat 2 { t:=dup(q); forget(t); n+=1; }`, where only the first iteration decays it, as the type of the version that it defines does not mention `n`, and the later ones use that version; or one that the last pass passes through, see `passedThrough`)
 		foreach(m;vd.mergedFrom){
 			if(ofIteration(m.scope_,true)) continue;
 			fromBody=ofIteration(m.scope_,false)&&(vd.isLinear()?decayedUnused(m):Scope.decayedValue(m));
 			if(!fromBody) break;
 			if(m.scope_ is state.loopScope) steady=true;
 		}
-		if(fromBody&&steady) vd.decayed=true;
+		if(fromBody&&(steady||passedThrough(vd))) vd.decayed=true;
 	}
 }
 static if(language==silq)

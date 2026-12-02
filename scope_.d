@@ -541,6 +541,10 @@ abstract class Scope{
 		if(lu.kind==LastUse.Kind.lazySplitSink||lu.kind==LastUse.Kind.constPinned) return lu.forwardTo; // (where it continues into a nested scope, e.g., a nested loop or a conditional)
 		return null;
 	}
+	static if(language==silq) final bool unusedOnPathFrom(Declaration decl,Scope outer){ // (the code of this scope and of the scopes between it and `outer` around it does not use `decl` on the path, see `previousOnPath`, e.g., the version at the start of the iteration of the last pass of the analysis of a loop body, which the body passes to its end, see `ast.semantic_.markDecayedAtExit`)
+		for(auto lu=lastUses.get(decl,false);lu;lu=previousOnPath(lu)) if(lu.scope_ is outer) return true;
+		return false;
+	}
 	static if(language==silq) static bool decayedAtExit(Declaration decl){ // (a quantum version after a loop that runs at least once, which decays define at the ends of all iterations of its body, see `ast.semantic_.markDecayedAtExit`, or at the end of the body of a `do`-`while` loop, which the rest of the body does not use, see `unusedSinceDecay`)
 		auto root=decl;
 		while(root.splitFrom) root=root.splitFrom;
@@ -578,22 +582,74 @@ abstract class Scope{
 			if(auto bs=cast(BlockScope)lu.scope_) if(bs.isLoopBody) loop=true;
 		}
 		if(!loop||root.mergedFrom.length<=1) return false; // (in the first iteration, the definition forgets it, see `tryPrepareRedefine`)
+		bool decaysBefore(Declaration d){ // (the type of the version mentions a variable that the iteration updates on all paths to this point, which decays the version, see `ast.semantic_.decayDependents`, e.g., `q` for `repeat 2 { n+=1; q:=vector(n,dup(x)); }`, whose version from the previous iteration the update decays)
+			import ast.semantic_: typeForDecl;
+			auto type=typeForDecl(d);
+			if(!type) return false;
+			foreach(id;type.freeIdentifiers){
+				if(!id.meaning||!id.meaning.name) continue;
+				auto here=rnsymtab.get(id.meaning.getId,null);
+				if(!here) continue;
+				SetX!Declaration seen;
+				bool before(Declaration v){ // (a version from before the iteration flows into `v` on some path, without an update)
+					if(!v.scope_||v.scope_ is root.scope_||!v.scope_.isNestedIn(root.scope_)) return true;
+					if(v in seen) return false;
+					seen.insert(v);
+					if(v.splitFrom&&before(v.splitFrom)) return true;
+					if(auto vd=cast(VarDecl)v) if(vd.loweredFrom&&before(vd.loweredFrom)) return true;
+					return v.mergedFrom.any!(m=>before(m));
+				}
+				if(!before(here)) return true;
+			}
+			return false;
+		}
 		for(decl=root;;){ // (the state that an iteration starts from merges the one before the previous iteration with the one after it, see `ast.semantic_.FixedPointIterState`)
 			Declaration entry=null; // (the version from the path that skips the body)
+			Declaration[] ends; // (the versions at the end of the body)
 			foreach(d;decl.mergedFrom){
 				auto bs=cast(BlockScope)d.scope_;
 				if(!bs||!bs.isLoopEntry&&!bs.isLoopBody) return false;
 				if(bs.isLoopEntry){
 					if(entry) return false;
 					entry=d;
-				}
+				}else ends~=d;
 			}
 			if(!entry) return false;
 			auto source=entry;
 			while(source.splitFrom) source=source.splitFrom;
-			if(source.mergedFrom.length<=1) return entry.scope_.forgottenAtDefinition(entry);
+			if(!ends.all!(d=>redefinedAtNextIteration(d,source,&decaysBefore))) return false;
+			if(source.mergedFrom.length<=1) return entry.scope_.forgottenAtDefinition(entry)||decaysBefore(entry); // (also the version from before the loop that the iteration decays before the definition, as in the first iteration)
 			decl=source;
 		}
+	}
+	static if(language==silq) private static bool redefinedAtNextIteration(Declaration decl,Declaration start,scope bool delegate(Declaration) decaysBefore){ // (the version at the end of the body of an earlier iteration, whose version at its start is `start`, which reaches the definition of `keptAtLoopEntry` in the next one: where a definition after it in straight-line code would forget it, see `tryPrepareRedefine`, e.g., not `x` for `repeat 2 { x:=vector(n,0:𝔹); }` after `x:=vector(n,0:𝔹); n+=1;`, whose later iterations define again the version of the previous one, which no decay defines; also where it merges such versions, e.g., of the branches of a conditional, which the code after the merge does not use, or of the iterations of a nested loop, also one that `--remove-loops` lowers, and where it is `start` on a path that does not use it, as the walk of `keptAtLoopEntry` checks the earlier iterations; or one that the iteration decays before the definition, see `decaysBefore`)
+		SetX!Declaration visited; // (stops cycles through `VarDecl.loweredFrom`, see `decayedValue`)
+		bool rec(Declaration decl){
+			auto sc=decl.scope_;
+			if(!sc||decl in visited) return false;
+			visited.insert(decl);
+			if(sc.forgottenAtDefinition(decl)||sc.lastUses.canRedefine(decl)||decaysBefore(decl)) return true;
+			auto lu=sc.lastUses.get(decl,false);
+			if(lu&&lu.use&&!lu.isConsumption()&&decl.mergedFrom.length&&anchoredAtLoop(lu,decl)) // (the use that the analysis keeps at the nested loop that defines it, see `ast.semantic_.anchorLoopConstForgets`, which stands for its uses in that loop)
+				return decl.mergedFrom.all!(m=>rec(m));
+			if(auto source=cast(VarDecl)decl.canonicalSource) if(source.loweredFrom&&sc.unusedSinceDecay(decl,true)) // (a version after a nested loop that `--remove-loops` lowers, which stands for the version after the analyzed loop, see `VarDecl.loweredFrom`, and which the code after the call does not use)
+				return rec(source.loweredFrom);
+			for(auto v=decl;v;v=v.splitFrom){ // (`start` itself, or a version that it is split into, e.g., in a branch or at the entry of a nested loop, which no code uses, also where the iterations of the nested loop consume it)
+				if(v is start) return true;
+				auto vlu=v.scope_?v.scope_.lastUses.get(v,false):null;
+				if(vlu&&vlu.use&&!vlu.isConsumption()) break;
+			}
+			for(;lu;lu=sc.previousOnPath(lu)){ // (back to its merge or to `start`, without uses)
+				if(start.scope_&&lu.scope_ is start.scope_) return true;
+				if(lu.kind==LastUse.Kind.lazyMerge&&!lu.use){
+					auto merged=lu.decl;
+					if(!merged||!merged.mergedFrom.length||!merged.mergedFrom.all!(m=>lu.nestedScopes.canFind!((a,b)=>a is b)(m.scope_))) return false; // (its own merge, not one of a later conditional, whose branches can use it)
+					return merged.mergedFrom.all!(m=>rec(m));
+				}
+			}
+			return false;
+		}
+		return rec(decl);
 	}
 	final void redefinitionError(Declaration decl, Declaration prev) in{
 		assert(decl&&prev);
@@ -3551,7 +3607,29 @@ abstract class Scope{
 			if(!isLoop&&!quantumControl&&scopes.length<=2&&scopes.all!(sc=>LastUse.isBranch(sc)&&cast(BlockScope)sc))
 				jointTypes=mergeWitnesses(scopes,keys,&packs,&visibleType,&unfoldBranchTypeVariables,(Id id)=>!!(id in eagerIds),jointWitnesses);
 		}
-		keys.forEach(rnsymtab.dup,(Declaration psym){
+		static if(language==silq){
+			SetX!Id mergedIds; // (the variables merged so far, see `mergedLater`)
+			auto byMentions=!isLoop&&scopes.all!(s=>LastUse.isBranch(s)); // (not the iterations of a loop, whose analysis compares the types of its states, which would mention the versions of its merges, see `ScopeState`)
+		}
+		bool mergedLater(Declaration psym){ // (the types of the versions of `psym` in the branches mention versions of other variables that are merged as well, but after it, whose merged versions the type of its merged version mentions instead, see `mergeTypeSubst`, which only joins the types where those are merged first, e.g., `v` for `if c { forget(v); n+=1; v:=vector(n,1:!𝔹); } else { forget(v); n+=2; v:=vector(n,1:!𝔹); }`, which has the type `!𝔹^n` after the conditional, not `!𝔹[]`)
+			static if(language==silq){
+				import ast.semantic_: typeForDecl;
+				if(!byMentions) return false;
+				foreach(sc;scopes){
+					auto d=sc.rnsymtab.get(psym.getId,null);
+					auto type=d&&!cast(DeadDecl)d?typeForDecl(d):null;
+					if(type) foreach(id;type.freeIdentifiers){
+						auto m=id.meaning;
+						if(!m||!m.name||m.getId==psym.getId||m.getId in mergedIds||!keys.has(m.getId)) continue;
+						auto versions=scopes.map!(s=>s.rnsymtab.get(m.getId,null));
+						if(versions.any!(v=>v is m)&&versions.all!(v=>v&&!cast(DeadDecl)v)&&versions.any!(v=>v !is versions.front)) return true;
+					}
+				}
+			}
+			return false;
+		}
+		void mergeSym(Declaration psym){
+			static if(language==silq) mergedIds.insert(psym.getId);
 			auto sym=psym;
 			import ast.semantic_: typeForDecl;
 			bool symExists=true,needMerge=sym.scope_ is scopes[0];
@@ -3733,7 +3811,19 @@ abstract class Scope{
 				}
 				if(symExists) producedOuter~=sym;
 			}
+		}
+		Declaration[] deferred; // (see `mergedLater`)
+		keys.forEach(rnsymtab.dup,(Declaration psym){
+			if(mergedLater(psym)) deferred~=psym;
+			else mergeSym(psym);
 		});
+		while(deferred.length){ // (in the order of the table, each after the variables that its types mention, as far as they do not mention each other)
+			auto i=deferred.countUntil!(d=>!mergedLater(d));
+			if(i<0) i=0;
+			auto psym=deferred[i];
+			deferred=deferred[0..i]~deferred[i+1..$];
+			mergeSym(psym);
+		}
 		if(mergeTypeSubst.length) foreach(sym;producedOuter[numProducedOuter..$]){ // (the types of the merged variables mention the merged versions, independently of the order of merging)
 			auto vd=cast(VarDecl)sym;
 			if(vd&&vd.vtype&&vd.scope_ is this) vd.vtype=vd.vtype.substitute(mergeTypeSubst);
