@@ -4850,12 +4850,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		SetX!Id paramNames,changed; // (`changed`: names of the values that the loop defines or changes)
 		foreach(p;allParams) paramNames.insert(p[1].name.id);
 		Q!(Id,Expression,DefineExp)[] replays; // (definitions of the body that are computed again after the loop, see `liftedExitDefinitions`)
+		static if(language==silq) ExitSnapshot[] snapshots; // (copies of values that the body keeps for them, which the function returns)
 		if(auto xsc=loop.exitScope){ // (no exit if the body returns)
 			foreach(d;chain(xsc.mergedVars,loop.bdy.blscope_.mergedVars)) if(d.mergedInto.name) changed.insert(d.mergedInto.name.id);
 			if(!continuation){
 				SetX!Id movedNames;
 				foreach(p;movedParams) movedNames.insert(p[1].name.id);
-				replays=liftedExitDefinitions(loop,sc,paramNames,changed,&movedNames);
+				replays=liftedExitDefinitions(loop,sc,paramNames,changed,&movedNames,false,null,&snapshots);
 				foreach(r;replays) if(r[0] in movedNames) replayedParams.insert(r[0]);
 				if(replayedParams.length) returnTpl.e=returnTpl.e.filter!(e=>!(cast(Identifier)e&&(cast(Identifier)e).id in replayedParams)).array;
 			}
@@ -4868,6 +4869,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				auto rtype=type?weakenedExitType(type,changed):null;
 				exitLocals~=q(id,type,rtype?rtype:type);
 			}
+			static if(language==silq) foreach(x;snapshots) exitLocals~=q(mk!Identifier(loop.loc,x.name),x.type,x.type);
 		}
 		sort!((a,b)=>a[0].id.str<b[0].id.str)(exitLocals);
 		Q!(Id,Expression,Expression)[] strongerExits; // (parameters that the body defines with a stronger type: name, type, type in the result of the function)
@@ -5102,12 +5104,22 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	auto ce=mk!CallExp(loop.loc,cee,paramTpl,false,false);
 	//auto thene=new ReturnExp(ce); // avoid non-toplevel return
 	auto retName=mk!Identifier(loop.loc,freshName());
-	auto nbdy=loop.bdy.copy(cargsDefault);
+	auto bargs=cargsDefault;
+	static if(isDoWhile&&language==silq){
+		auto snapshotCopies=new Expression[](snapshots.length);
+		if(snapshots.length) bargs.postCopy=(Expression src,Expression cpy){ foreach(k,x;snapshots) if(x.stm is src) snapshotCopies[k]=cpy; };
+	}
+	auto nbdy=loop.bdy.copy(bargs);
 	if(dropped.length) nbdy.s=withoutForgets(nbdy.s,dropped,false);
 	// (nested blocks used as statements share the enclosing scope, e.g., when the analysis wrapped a nested loop: flatten
 	// them, so that nested loops are in the same block as the statements after them and can take continuations)
 	nbdy.s=flattenStatementBlocks(nbdy.s);
 	nbdy.s=reachableStatements(nbdy.s); // (the analysis of the loop checked the others; in the function, a `return` in a branch drops the classical variables from outside, which the code after it cannot use, see `Scope.hiddenAfterReturn`)
+	static if(isDoWhile&&language==silq) foreach(k,x;snapshots){ // (see `ExitDefinitions.snapshot`)
+		auto value=mk!CallExp(loop.loc,mk!Identifier(loop.loc,Id.s!"dup"),mk!Identifier(loop.loc,x.var),false,false);
+		auto keep=mk!DefineExp(loop.loc,mk!Identifier(loop.loc,x.name),value);
+		if(snapshotCopies[k]) insertStatement(nbdy,snapshotCopies[k],keep,x.after);
+	}
 	static if(is(T==ForExp)){
 		auto lhs=cast(Expression[])ids(loopParams,false);
 		if(loopParams[0][3]&&loopParams[0][2]!is loopVarType){
@@ -5709,6 +5721,29 @@ private Expression renameVariables(Expression c,Id[Id] names){
 // (the definitions of the body of a `do`-`while` loop that are available after it, see `liftedExitDefinitions`: for an inner loop
 // of the body of an enclosing one, `parent`, the values that are available after it are available after the enclosing loop as
 // the enclosing body has them after it, statement `index`)
+// (inserts `stm` into the block within `root` that has the statement `target`, before or after it)
+private bool insertStatement(Expression root,Expression target,Expression stm,bool after){
+	bool done=false;
+	void rec(Expression e){
+		if(done||!e||cast(FunctionDef)e||cast(LambdaExp)e) return;
+		if(auto ce=cast(CompoundExp)e) foreach(k,x;ce.s) if(x is target){
+			auto at=k+(after?1:0);
+			ce.s=ce.s[0..at]~stm~ce.s[at..$];
+			done=true;
+			return;
+		}
+		foreach(c;e.components) rec(c);
+	}
+	rec(root);
+	return done;
+}
+static if(language==silq)
+struct ExitSnapshot{ // (a copy of the value of a classical variable that the lowering of a `do`-`while` loop keeps before or after a statement of the body, for a definition that it computes again after the loop, see `ExitDefinitions.snapshot`)
+	Expression stm;
+	bool after;
+	Id var,name;
+	Expression type;
+}
 static if(language==silq)
 private final class ExitDefinitions{
 	DoWhileExp loop;
@@ -5721,6 +5756,8 @@ private final class ExitDefinitions{
 	MapSX!(Id,Id)[] witnessAt; // (witnesses of the decays after each statement of variables that do not change in between, which have their values at the statement)
 	SetX!Id[] decayedAt; // (names that those decays define)
 	SetX!Id* paramNames,changed,recomputed; // (of the outermost loop, see `liftedExitDefinitions`)
+	bool keepsSnapshots; // (of the outermost loop, see `snapshot`)
+	ExitSnapshot[] snapshots;
 	static struct Entry{ ExitDefinitions ctx; size_t k; } // (a definition of a body that is computed again for others, see `chainDefinition`)
 	bool[size_t] entryOk;
 	Id[Id][size_t] renamesAt;
@@ -5818,27 +5855,41 @@ private final class ExitDefinitions{
 		}
 		return Entry.init;
 	}
-	bool available(size_t i,Id v,Declaration meaning,ref Id[Id] renames,ref Entry[] chain,bool after=false){ // (whether the value of `v` that `stms[i]` reads, or that it has after `stms[i]`, an inner loop, is available after the outermost loop: unchanged, as the witness of a later decay, see `witnessAt`, or computed again by an earlier definition, see `chainDefinition`; `renames`: the names in the copy after the loop, `chain`: the definitions that it needs)
+	bool available(size_t i,Id v,Declaration meaning,Expression type,ref Id[Id] renames,ref Entry[] chain,bool after=false){ // (whether the value of `v` that `stms[i]` reads, or that it has after `stms[i]`, an inner loop, is available after the outermost loop: unchanged, as the witness of a later decay, see `witnessAt`, or computed again by an earlier definition, see `chainDefinition`; `renames`: the names in the copy after the loop, `chain`: the definitions that it needs)
 		bool outside=meaning&&meaning.scope_&&!meaning.scope_.isNestedIn(loop.bdy.blscope_);
 		if(v !in laterAt[i]){
 			if(!parent){
 				if(v in *paramNames||v in exitDecls||outside&&v !in *changed) return true; // (a variable from before the loop that the loop does not change, which the function captures, e.g., `m` for `b:=𝔹^m`)
-			}else if(v in exitDecls||outside) return parent.available(index,v,meaning,renames,chain,true); // (the enclosing body has it after this loop)
+			}else if(v in exitDecls||outside) return parent.available(index,v,meaning,type,renames,chain,true); // (the enclosing body has it after this loop)
 		}else if(auto w=witnessAt[i].getPtr(v)) if(*w in exitDecls&&*w !in laterAt[i]){ // (e.g., `n₍₅₎` for `n` in `x:=vector(n,1:𝔹)` before `(g,y):=(g,y):⋃[n:!ℕ]. (𝟙 → 𝔹^n) × 𝔹^n; n+=1;`)
 			if(!parent){
 				renames[v]=*w;
 				return true;
 			}
-			if(parent.available(index,*w,exitDecls[*w],renames,chain,true)){
+			if(parent.available(index,*w,exitDecls[*w],typeForDecl(exitDecls[*w]),renames,chain,true)){
 				renames[v]=renames.get(*w,*w);
 				return true;
 			}
 		}
 		auto e=chainDefinition(after?i+1:i,v);
-		if(!e.ctx) return false;
+		if(!e.ctx){
+			auto name=snapshot(i,v,type,after);
+			if(name==Id.init) return false;
+			renames[v]=name;
+			return true;
+		}
 		renames[v]=e.ctx.freshOf[e.k];
 		if(!chain.canFind(e)) chain~=e;
 		return true;
+	}
+	Id snapshot(size_t i,Id v,Expression type,bool after){ // (a copy of the classical value of `v` before or after `stms[i]`, which the function of the outermost loop returns, e.g., of `j` in `x:=vector(m+1,(j==0):𝔹)` before `j+=1`, where no type mentions `j`, so that no decay keeps its value)
+		auto root=this;
+		while(root.parent) root=root.parent;
+		if(!root.keepsSnapshots||!type||!type.isClassical()||cast(FunTy)type||isTypeTy(type)||isQNumeric(type)||type.freeIdentifiers.any!(x=>true)) return Id.init;
+		foreach(x;root.snapshots) if(x.stm is stms[i]&&x.after==after&&x.var==v) return x.name;
+		auto r=ExitSnapshot(stms[i],after,v,freshName(),type);
+		root.snapshots~=r;
+		return r.name;
 	}
 	bool readsAvailable(size_t i,Id name,Expression value,ref Id[Id] renames,ref Entry[] chain){ // (whether the values that `value` of `stms[i]` reads are available after the outermost loop, see `available`)
 		foreach(fv;value.freeIdentifiers){
@@ -5847,7 +5898,7 @@ private final class ExitDefinitions{
 			if(v in renames) continue;
 			if(!parent&&recomputed&&fv.type&&fv.type.isClassical()&&!cast(FunTy)fv.type&&!isTypeTy(fv.type)&&!isQNumeric(fv.type)&&v !in *recomputed) continue; // (logged, see `recomputed`)
 			if(v==name) return false; // (the definition consumes the previous version)
-			if(!available(i,v,fv.meaning,renames,chain)) return false;
+			if(!available(i,v,fv.meaning,fv.type,renames,chain)) return false;
 		}
 		return true;
 	}
@@ -5909,13 +5960,14 @@ private final class ExitDefinitions{
 // again by earlier definitions: they are computed again after the recursive function returns instead of being returned (the result
 // of the function is not lifted), also those of the last iterations of inner `do`-`while` loops of the body
 static if(language==silq)
-Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id paramNames,ref SetX!Id changed,SetX!Id* movedNames=null,bool namesOnly=false,SetX!Id* recomputed=null){ // (`namesOnly`: the values of function definitions are not converted; the definition, if it is not a function definition, e.g., for the witnesses of the values that it opens; `recomputed`: the definitions that the lowering of a recomputation of loop slicing computes again, which reads the other classical values from its logs, see `sliceLoop`)
+Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id paramNames,ref SetX!Id changed,SetX!Id* movedNames=null,bool namesOnly=false,SetX!Id* recomputed=null,ExitSnapshot[]* snapshots=null){ // (`namesOnly`: the values of function definitions are not converted; the definition, if it is not a function definition, e.g., for the witnesses of the values that it opens; `recomputed`: the definitions that the lowering of a recomputation of loop slicing computes again, which reads the other classical values from its logs, see `sliceLoop`; `snapshots`: the copies of values that the function of the loop keeps for the definitions, if it can, see `ExitDefinitions.snapshot`)
 	alias Entry=ExitDefinitions.Entry;
 	Q!(Id,Expression,DefineExp)[] r;
 	auto top=new ExitDefinitions(loop,null,0);
 	top.paramNames=&paramNames;
 	top.changed=&changed;
 	top.recomputed=recomputed;
+	top.keepsSnapshots=!!snapshots;
 	void consider(size_t i,Id name,Expression value,DefineExp def,Entry at){ // (`at`: the definition, `top.stms[i]` or within the inner loop `top.stms[i]`)
 		auto decl=top.exitDecls.get(name,null);
 		if(!decl||name in paramNames&&!(movedNames&&name in *movedNames)||name in top.laterAt[i]||r.canFind!(x=>x[0]==name)) return; // (a carried variable as well: its version at the exit is the definition)
@@ -5968,6 +6020,11 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 				}else consider(i,d[0],dst,null,d[1]);
 			}
 		}
+	}
+	if(snapshots){ // (those that the definitions read)
+		SetX!Id used;
+		foreach(x;r) foreach(id;x[1].freeIdentifiers) used.insert(id.id);
+		*snapshots=top.snapshots.filter!(x=>x.name in used).array;
 	}
 	return r;
 }
