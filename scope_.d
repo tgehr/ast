@@ -495,6 +495,35 @@ abstract class Scope{
 		}
 		return rec(decl);
 	}
+	static if(language==silq) static Id[] pendingDecayIds(Declaration decl){ // (the names of the variables that the types of the versions of a classical value on the paths that no decay defines it on all mention, whose updates decay it on those paths, see `ast.semantic_.pendingDecays`; `null` where decays define it on all paths)
+		MapX!(Declaration,Q!(bool,Id[])) memo; // (whether a path constrains the names, and the names; while in progress, the empty constraint, which stops cycles, see `decayedValue`)
+		Q!(bool,Id[]) meet(Q!(bool,Id[]) a,Q!(bool,Id[]) b){
+			if(!a[0]) return b;
+			if(!b[0]) return a;
+			return q(true,a[1].filter!(x=>b[1].canFind(x)).array);
+		}
+		Q!(bool,Id[]) rec(Declaration d){
+			auto source=d.canonicalSource;
+			if(source in memo) return memo[source];
+			memo[source]=q(true,(Id[]).init);
+			Q!(bool,Id[]) r=q(false,(Id[]).init);
+			auto vd=cast(VarDecl)source;
+			if(vd&&vd.loweredFrom&&vd.loweredFrom.canonicalSource !in memo) r=rec(vd.loweredFrom);
+			else if(vd&&vd.decayed){}
+			else if(source.mergedFrom.length) foreach(m;source.mergedFrom) r=meet(r,rec(m));
+			else{
+				import ast.semantic_:typeForDecl;
+				Id[] ids;
+				if(auto type=typeForDecl(source)) foreach(id;type.freeIdentifiers) if(id.meaning&&!ids.canFind(id.meaning.getId)) ids~=id.meaning.getId;
+				ids.sort!((a,b)=>a.str<b.str);
+				r=q(true,ids);
+			}
+			memo[source]=r;
+			return r;
+		}
+		auto r=rec(decl);
+		return r[0]?r[1]:null;
+	}
 	static if(language==silq) private LastUse previousOnPath(LastUse lu){ // (the last use of the version before `lu` on the path to this scope, through the splits into nested scopes and the consumptions in other branches, or `null` where `lu` is a use on this path or where the walk cannot continue)
 		if(lu.isConsumption()){ // (in another branch: on this path, the version would not be available, but a use before the split that a consumption in a branch marks keeps its identifier, see `LastUse.markConsumed`)
 			if(lu.use){
@@ -4225,7 +4254,7 @@ abstract class Scope{
 				import ast.semantic_: typeForDecl;
 				if(typeForDecl(decl)!=typeForDecl(rdecl))
 					return false;
-				static if(language==silq) if(!decl.isLinear()&&!rdecl.isLinear()&&decayedValue(decl)!=decayedValue(rdecl)) return false; // (a definition in the body forgets a classical version that decays define, see `forgottenAtDefinition`, e.g., the version before the loop in the first iteration but not the one that the body defines in the next, as for `n+=1; repeat 2 { v:=dup(w); }`)
+				static if(language==silq) if(!decl.isLinear()&&!rdecl.isLinear()&&(decayedValue(decl)!=decayedValue(rdecl)||pendingDecayIds(decl)!=pendingDecayIds(rdecl))) return false; // (a definition in the body forgets a classical version that decays define, see `forgottenAtDefinition`, e.g., the version before the loop in the first iteration but not the one that the body defines in the next, as for `n+=1; repeat 2 { v:=dup(w); }`, also after an update that decays it on the paths that no decay defines it on, see `ast.semantic_.pendingDecays`)
 				return true;
 			}
 			bool compareTables(SymbolTable symtab,SymbolTable rsymtab){ // (the entries that the tables share are equal)

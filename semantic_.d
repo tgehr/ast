@@ -1898,14 +1898,16 @@ Expression[] decayTypeMentions(Expression e,Scope sc,ref StmFlags flags,bool res
 }
 static if(language==silq)
 Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags flags,bool resetConst,bool assigned=false){ // (the decays for an update of `decl` at `loc`, see `decayTypeMentions`; `assigned`: by an assignment)
-	if(decl.isConst||decl.typeConstBlocker||!isPackable(decl)||isUnionWitness(decl)||!decl.scope_||sc.isConst(decl)||!typeConstBlocked(decl,sc)) return [];
+	if(decl.isConst||decl.typeConstBlocker||!isPackable(decl)||isUnionWitness(decl)||!decl.scope_||sc.isConst(decl)) return [];
 	auto captured=decl.scope_.getFunction() !is sc.getFunction(); // (a variable of an enclosing function that the closure updates, which captures it by that: the closure's own variables decay here, those of the enclosing function before the statement that contains the closure, see `closureUpdates`)
 	if(captured&&!assigned){ // (not a definition of a variable of its name that does not consume it, see `Scope.checkCaptureRedefinition`)
 		auto fd=sc.getFunction();
 		if(!fd||!decl.name||decl.name.id !in fd.consumingCaptures) return [];
 	}
+	Expression[] pending=captured?null:pendingDecays(decl,loc,sc,flags,resetConst);
+	if(!typeConstBlocked(decl,sc)) return pending;
 	auto dependents=liveTypeDependents(decl,sc);
-	if(!dependents.length) return [];
+	if(!dependents.length) return pending;
 	Expression[] types;
 	bool visible(Declaration d){ // (the current version, not one of an enclosing scope that this one consumed, e.g., in the body of a loop; by its name, which a lowered loop renames, see `Scope.rename`)
 		auto probe=mk!Identifier(loc,d.name.id);
@@ -1917,14 +1919,14 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 		auto type=vd?typeForDecl(vd):null;
 		if(captured&&vd&&vd.scope_&&vd.scope_.getFunction() !is sc.getFunction()) continue;
 		if(type&&!type.isClassical()&&!mentionedAfter(vd,sc)&&!sc.allowMerge&&sc.lastUses.canForget(vd,true,false)) continue;
-		if(!vd||!type||vd is decl||vd.isConst||vd.isTemporary||!vd.scope_||vd.scope_.getFunction() !is sc.getFunction()||!visible(vd)||sc.isConst(vd)||typeConstBlocked(vd,sc)||unfoldTypeVariables(type) !is type) return []; // (not a temporary, e.g., the rest of the container of a `for` loop, whose elements keep their type)
+		if(!vd||!type||vd is decl||vd.isConst||vd.isTemporary||!vd.scope_||vd.scope_.getFunction() !is sc.getFunction()||!visible(vd)||sc.isConst(vd)||typeConstBlocked(vd,sc)||unfoldTypeVariables(type) !is type) return pending; // (not a temporary, e.g., the rest of the container of a `for` loop, whose elements keep their type)
 		types~=type;
 		decaying~=vd;
 	}
-	if(!decaying.length) return [];
+	if(!decaying.length) return pending;
 	bool sameValue(Declaration d){ return d is decl||d.canonicalSource is decl.canonicalSource; } // (the versions of the variable, e.g., the one before a block of the removal of loops that consumes it on a path that returns)
 	auto packed=eliminateVariables(types.length==1?types[0]:tupleTy(types),&sameValue,&sameValue);
-	if(!packed||packed.freeIdentifiers.any!(x=>x.meaning&&sameValue(x.meaning))) return [];
+	if(!packed||packed.freeIdentifiers.any!(x=>x.meaning&&sameValue(x.meaning))) return pending;
 	Expression variables(){
 		Expression[] ids;
 		foreach(d;decaying){
@@ -1941,7 +1943,76 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	auto r=statementSemantic(decay,sc,flags,resetConst);
 	markDecayed(decay.e1);
 	if(decay.witnesses.length==1) decay.witnesses[0].knownValue=knownValueOf(decl); // (the old value, e.g., `32` for `x:!int[n]` after `n:=32`)
-	return [r];
+	return pending~r;
+}
+static if(language==silq)
+Expression[] pendingDecays(VarDecl decl,Location loc,Scope sc,ref StmFlags flags,bool resetConst){ // (for an update of `decl`, the classical variables whose types do not mention it, as merges weakened them, but whose versions on the paths that no decay defines have types that mention versions of it that reach the update, where the update decays them, e.g., `v` for `n+=1` after `while c<m { n+=1; }`, which merges the version of `v:!𝔹^n` before the loop with the one that the decay in the body defines: definitions `v:=v` of versions that decays define on all paths, see `Scope.decayedValue`)
+	bool reaches(Declaration d,Declaration origin){ // (`origin` flows into `d` on some path)
+		SetX!Declaration seen;
+		bool rec(Declaration x){
+			if(x is origin) return true;
+			if(x in seen) return false;
+			seen.insert(x);
+			if(x.splitFrom&&rec(x.splitFrom)) return true;
+			if(auto vd=cast(VarDecl)x) if(vd.loweredFrom&&rec(vd.loweredFrom)) return true;
+			return x.mergedFrom.any!(m=>rec(m));
+		}
+		return rec(d);
+	}
+	bool pending(Declaration v){
+		MapX!(Declaration,bool) memo; // (`false` while in progress, which stops cycles, see `Scope.decayedValue`)
+		bool rec(Declaration d){
+			auto source=d.canonicalSource;
+			if(source in memo) return memo[source];
+			memo[source]=false;
+			bool r;
+			auto vd=cast(VarDecl)source;
+			if(vd&&vd.loweredFrom&&vd.loweredFrom.canonicalSource !in memo) r=rec(vd.loweredFrom);
+			else if(vd&&vd.decayed) r=true;
+			else if(source.mergedFrom.length) r=source.mergedFrom.all!(m=>rec(m));
+			else{
+				auto type=typeForDecl(source);
+				r=type&&type.freeIdentifiers.any!(id=>id.meaning&&id.meaning.getId==decl.getId&&reaches(decl,id.meaning));
+			}
+			memo[source]=r;
+			return r;
+		}
+		return rec(v);
+	}
+	bool merged(Declaration v){ // (only a merge can hide a pending decay)
+		SetX!Declaration seen;
+		for(auto source=v.canonicalSource;source !in seen;){
+			seen.insert(source);
+			auto vd=cast(VarDecl)source;
+			if(!vd||!vd.loweredFrom) return !!source.mergedFrom.length;
+			source=vd.loweredFrom.canonicalSource;
+		}
+		return false;
+	}
+	VarDecl[] decaying;
+	SetX!Id seen;
+	for(auto csc=sc;csc&&csc.getFunction() is sc.getFunction();csc=csc.parentScope()){
+		foreach(_,d;csc.rnsymtab){
+			auto vd=cast(VarDecl)d;
+			if(!vd||!vd.name||vd.getId in seen) continue;
+			seen.insert(vd.getId);
+			if(vd is decl||vd.isConst||vd.isTemporary||!vd.scope_||vd.isSemError()||!merged(vd)) continue;
+			auto type=typeForDecl(vd);
+			if(!type||!type.isClassical()||unfoldTypeVariables(type) !is type) continue;
+			auto probe=mk!Identifier(loc,vd.name.id);
+			if(sc.lookup(probe,false,true,Lookup.probing,null) !is vd) continue;
+			if(sc.isConst(vd)||typeConstBlocked(vd,sc)||isLiveTypeDependent(vd,decl)||Scope.decayedValue(vd)||!pending(vd)) continue;
+			decaying~=vd;
+		}
+	}
+	Expression[] r;
+	foreach(vd;decaying){
+		auto decay=mk!DefineExp(loc,mk!Identifier(loc,vd.name.id),mk!Identifier(loc,vd.name.id));
+		decay.decay=true;
+		r~=statementSemantic(decay,sc,flags,resetConst);
+		markDecayed(decay.e1);
+	}
+	return r;
 }
 static if(language==silq)
 void markDecayed(Expression e){ // (the versions that a decay defines, see `decayDependents` and `Scope.tryPrepareRedefine`)
