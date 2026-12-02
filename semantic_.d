@@ -1711,7 +1711,7 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 	return r;
 }
 static if(language==silq)
-bool mentionedAfter(Declaration decl,Scope sc){ // (whether the code that can run after the start of the update under analysis mentions `decl`, other than as a variable that a definition defines, before a definition of its name: an over-approximation of its later uses, which the analysis has not seen yet, see `decayTypeMentions`)
+bool mentionedAfter(Declaration decl,Scope sc,bool redefined){ // (whether the code that can run after the start of the update under analysis mentions `decl`, other than as a variable that a definition defines, before a definition of its name: an over-approximation of its later uses, which the analysis has not seen yet, see `decayTypeMentions`; `redefined`: also by a definition of its name, which redefines it, as the decay does not consume it)
 	auto ids=only(decl.name.id,decl.getId); // (the later statements are not analyzed yet, and the declaration may be renamed)
 	bool named(Identifier y){ return ids.canFind(y.id)||y.meaning&&y.meaning.name&&ids.canFind(y.meaning.name.id); }
 	void collect(Expression lhs,ref SetX!Identifier defined){
@@ -1741,7 +1741,7 @@ bool mentionedAfter(Declaration decl,Scope sc){ // (whether the code that can ru
 			foreach(t;ce.s[i+1..$]) foreach(y;t.subexpressions) if(auto id=cast(Identifier)y) shadowed.insert(id);
 			break;
 		}
-		foreach(x;e.subexpressions) if(auto y=cast(Identifier)x) if(y !in defined&&y !in shadowed&&named(y)&&counts(y)) return 1;
+		foreach(x;e.subexpressions) if(auto y=cast(Identifier)x) if((redefined||y !in defined)&&y !in shadowed&&named(y)&&counts(y)) return 1;
 		bool inClosure(Expression b){ // (the bodies of closures, which capture `decl`, e.g., `x` for `f:=λ(){ return x; };`)
 			foreach(x;b.subexpressions){
 				if(auto y=cast(Identifier)x) if(named(y)&&counts(y)) return true;
@@ -1761,7 +1761,7 @@ bool mentionedAfter(Declaration decl,Scope sc){ // (whether the code that can ru
 			if(ce.blscope_||!ce.s.length) break;
 			u=ce.s[0];
 		}
-		if(definitelyReturns(e)||isFalseAssert(u)||defines(u)) return -1;
+		if(definitelyReturns(e)||isFalseAssert(u)||!redefined&&defines(u)) return -1;
 		return 0;
 	}
 	bool nextIteration(Expression loop,bool fromReset){ // (whether the rest of the iteration of the loop and the next one mention `decl`, before they define its name again at the top level or do not continue, as the later iterations mention their own variables of that name, e.g., `y` for `y:=dup(x)` in the body)
@@ -1830,41 +1830,6 @@ Expression[] forgetsBeforeLoopRedefinition(Expression e,Scope sc,ref StmFlags fl
 	return r;
 }
 static if(language==silq)
-Expression[] forgetsBeforeDecayedRedefinition(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (before a definition of a classical variable whose version a definition can forget, see `Scope.forgottenAtDefinition`, where no `forget` can follow its last use, e.g., the argument `v` of `n:=g(v,n)` after the decay of `v` for the update of `n`, whose `const` block ends at the argument, see `LastUses.constUse`: the analyzed `forget` statements, as for `n:=g(v,n); forget(v); v:=…;`, which the value does not need to be forgotten earlier for)
-	auto de=cast(DefineExp)e;
-	if(!de) return [];
-	Identifier[] targets;
-	void collect(Expression lhs){
-		while(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
-		if(auto id=cast(Identifier)lhs) targets~=id;
-		else if(auto tpl=cast(TupleExp)lhs) foreach(y;tpl.e) collect(y);
-	}
-	collect(de.e1);
-	bool mentions(Expression x,Id name){ // (syntactically, as the definition is not yet analyzed)
-		if(!x) return false;
-		if(auto i=cast(Identifier)x) return i.id==name;
-		if(auto le=cast(LambdaExp)x) return mentions(le.fd,name);
-		if(auto fd=cast(FunctionDef)x) return mentions(fd.body_,name);
-		foreach(c;x.components) if(mentions(c,name)) return true;
-		return false;
-	}
-	bool annotationsMention(Expression lhs,Id name){
-		if(auto tae=cast(TypeAnnotationExp)lhs) return mentions(tae.t,name)||annotationsMention(tae.e,name);
-		if(auto tpl=cast(TupleExp)lhs) return tpl.e.any!(y=>annotationsMention(y,name));
-		return false;
-	}
-	Expression[] r;
-	foreach(id;targets){
-		if(mentions(de.e2,id.id)||annotationsMention(de.e1,id.id)) continue; // (used by the definition, e.g., moved into a call)
-		auto probe=mk!Identifier(id.loc,id.id);
-		auto decl=cast(VarDecl)sc.lookup(probe,false,true,Lookup.probing,null);
-		if(!decl||!decl.vtype||!decl.vtype.isClassical()||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()||decl.isSemError()||sc.isConst(decl)||sc.blockingComponentReplacement(decl)||sc.lastUses.canRedefine(decl)||sc.lastUses.canForget(decl,false,false)||!sc.forgottenAtDefinition(decl)) continue;
-		auto fe=mk!ForgetExp(id.loc,mk!Identifier(id.loc,id.id),null);
-		r~=statementSemantic(fe,sc,flags,resetConst);
-	}
-	return r;
-}
-static if(language==silq)
 Expression[] decayTypeMentions(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (before a statement that updates a classical variable that the types of live variables mention, e.g., `n=3` for `x:!ℕ^n`, those types decay into the unions over the variable that they are members of, which keep its old value as their witness, by the definition `(x,…):=(x,…):⋃[n:!ℕ]. …`, which opens them, see `openUnions`: the analyzed definitions)
 	Identifier[] targets;
 	void collect(Expression lhs){
@@ -1898,16 +1863,14 @@ Expression[] decayTypeMentions(Expression e,Scope sc,ref StmFlags flags,bool res
 }
 static if(language==silq)
 Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags flags,bool resetConst,bool assigned=false){ // (the decays for an update of `decl` at `loc`, see `decayTypeMentions`; `assigned`: by an assignment)
-	if(decl.isConst||decl.typeConstBlocker||!isPackable(decl)||isUnionWitness(decl)||!decl.scope_||sc.isConst(decl)) return [];
+	if(decl.isConst||decl.typeConstBlocker||!isPackable(decl)||isUnionWitness(decl)||!decl.scope_||sc.isConst(decl)||!typeConstBlocked(decl,sc)) return [];
 	auto captured=decl.scope_.getFunction() !is sc.getFunction(); // (a variable of an enclosing function that the closure updates, which captures it by that: the closure's own variables decay here, those of the enclosing function before the statement that contains the closure, see `closureUpdates`)
 	if(captured&&!assigned){ // (not a definition of a variable of its name that does not consume it, see `Scope.checkCaptureRedefinition`)
 		auto fd=sc.getFunction();
 		if(!fd||!decl.name||decl.name.id !in fd.consumingCaptures) return [];
 	}
-	Expression[] pending=captured?null:pendingDecays(decl,loc,sc,flags,resetConst);
-	if(!typeConstBlocked(decl,sc)) return pending;
 	auto dependents=liveTypeDependents(decl,sc);
-	if(!dependents.length) return pending;
+	if(!dependents.length) return [];
 	Expression[] types;
 	bool visible(Declaration d){ // (the current version, not one of an enclosing scope that this one consumed, e.g., in the body of a loop; by its name, which a lowered loop renames, see `Scope.rename`)
 		auto probe=mk!Identifier(loc,d.name.id);
@@ -1918,15 +1881,15 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 		auto vd=cast(VarDecl)d;
 		auto type=vd?typeForDecl(vd):null;
 		if(captured&&vd&&vd.scope_&&vd.scope_.getFunction() !is sc.getFunction()) continue;
-		if(type&&!type.isClassical()&&!mentionedAfter(vd,sc)&&!sc.allowMerge&&sc.lastUses.canForget(vd,true,false)) continue;
-		if(!vd||!type||vd is decl||vd.isConst||vd.isTemporary||!vd.scope_||vd.scope_.getFunction() !is sc.getFunction()||!visible(vd)||sc.isConst(vd)||typeConstBlocked(vd,sc)||unfoldTypeVariables(type) !is type) return pending; // (not a temporary, e.g., the rest of the container of a `for` loop, whose elements keep their type)
+		if(type&&!type.isClassical()&&!mentionedAfter(vd,sc,!sc.lastUses.canRedefine(vd))&&!sc.allowMerge&&sc.lastUses.canForget(vd,true,false)) continue; // (a definition of its name after the update redefines it, unless it can cancel the last use, see `Scope.tryPrepareRedefine`)
+		if(!vd||!type||vd is decl||vd.isConst||vd.isTemporary||!vd.scope_||vd.scope_.getFunction() !is sc.getFunction()||!visible(vd)||sc.isConst(vd)||typeConstBlocked(vd,sc)||unfoldTypeVariables(type) !is type) return []; // (not a temporary, e.g., the rest of the container of a `for` loop, whose elements keep their type)
 		types~=type;
 		decaying~=vd;
 	}
-	if(!decaying.length) return pending;
+	if(!decaying.length) return [];
 	bool sameValue(Declaration d){ return d is decl||d.canonicalSource is decl.canonicalSource; } // (the versions of the variable, e.g., the one before a block of the removal of loops that consumes it on a path that returns)
 	auto packed=eliminateVariables(types.length==1?types[0]:tupleTy(types),&sameValue,&sameValue);
-	if(!packed||packed.freeIdentifiers.any!(x=>x.meaning&&sameValue(x.meaning))) return pending;
+	if(!packed||packed.freeIdentifiers.any!(x=>x.meaning&&sameValue(x.meaning))) return [];
 	Expression variables(){
 		Expression[] ids;
 		foreach(d;decaying){
@@ -1942,83 +1905,8 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	decay.decay=true;
 	decay.decayOf=decl.name.id;
 	auto r=statementSemantic(decay,sc,flags,resetConst);
-	markDecayed(decay.e1);
 	if(decay.witnesses.length==1) decay.witnesses[0].knownValue=knownValueOf(decl); // (the old value, e.g., `32` for `x:!int[n]` after `n:=32`)
-	return pending~r;
-}
-static if(language==silq)
-Expression[] pendingDecays(VarDecl decl,Location loc,Scope sc,ref StmFlags flags,bool resetConst){ // (for an update of `decl`, the classical variables whose types do not mention it, as merges weakened them, but whose versions on the paths that no decay defines have types that mention versions of it that reach the update, where the update decays them, e.g., `v` for `n+=1` after `while c<m { n+=1; }`, which merges the version of `v:!𝔹^n` before the loop with the one that the decay in the body defines: definitions `v:=v` of versions that decays define on all paths, see `Scope.decayedValue`)
-	bool reaches(Declaration d,Declaration origin){ // (`origin` flows into `d` on some path)
-		SetX!Declaration seen;
-		bool rec(Declaration x){
-			if(x is origin) return true;
-			if(x in seen) return false;
-			seen.insert(x);
-			if(x.splitFrom&&rec(x.splitFrom)) return true;
-			if(auto vd=cast(VarDecl)x) if(vd.loweredFrom&&rec(vd.loweredFrom)) return true;
-			return x.mergedFrom.any!(m=>rec(m));
-		}
-		return rec(d);
-	}
-	bool pending(Declaration v){
-		MapX!(Declaration,bool) memo; // (`false` while in progress, which stops cycles, see `Scope.decayedValue`)
-		bool rec(Declaration d){
-			auto source=d.canonicalSource;
-			if(source in memo) return memo[source];
-			memo[source]=false;
-			bool r;
-			auto vd=cast(VarDecl)source;
-			if(vd&&vd.loweredFrom&&vd.loweredFrom.canonicalSource !in memo) r=rec(vd.loweredFrom);
-			else if(vd&&vd.decayed) r=true;
-			else if(source.mergedFrom.length) r=source.mergedFrom.all!(m=>rec(m));
-			else{
-				auto type=typeForDecl(source);
-				r=type&&type.freeIdentifiers.any!(id=>id.meaning&&id.meaning.getId==decl.getId&&reaches(decl,id.meaning));
-			}
-			memo[source]=r;
-			return r;
-		}
-		return rec(v);
-	}
-	bool merged(Declaration v){ // (only a merge can hide a pending decay)
-		SetX!Declaration seen;
-		for(auto source=v.canonicalSource;source !in seen;){
-			seen.insert(source);
-			auto vd=cast(VarDecl)source;
-			if(!vd||!vd.loweredFrom) return !!source.mergedFrom.length;
-			source=vd.loweredFrom.canonicalSource;
-		}
-		return false;
-	}
-	VarDecl[] decaying;
-	SetX!Id seen;
-	for(auto csc=sc;csc&&csc.getFunction() is sc.getFunction();csc=csc.parentScope()){
-		foreach(_,d;csc.rnsymtab){
-			auto vd=cast(VarDecl)d;
-			if(!vd||!vd.name||vd.getId in seen) continue;
-			seen.insert(vd.getId);
-			if(vd is decl||vd.isConst||vd.isTemporary||!vd.scope_||vd.isSemError()||!merged(vd)) continue;
-			auto type=typeForDecl(vd);
-			if(!type||!type.isClassical()||unfoldTypeVariables(type) !is type) continue;
-			auto probe=mk!Identifier(loc,vd.name.id);
-			if(sc.lookup(probe,false,true,Lookup.probing,null) !is vd) continue;
-			if(sc.isConst(vd)||typeConstBlocked(vd,sc)||isLiveTypeDependent(vd,decl)||Scope.decayedValue(vd)||!pending(vd)) continue;
-			decaying~=vd;
-		}
-	}
-	Expression[] r;
-	foreach(vd;decaying){
-		auto decay=mk!DefineExp(loc,mk!Identifier(loc,vd.name.id),mk!Identifier(loc,vd.name.id));
-		decay.decay=true;
-		r~=statementSemantic(decay,sc,flags,resetConst);
-		markDecayed(decay.e1);
-	}
-	return r;
-}
-static if(language==silq)
-void markDecayed(Expression e){ // (the versions that a decay defines, see `decayDependents` and `Scope.tryPrepareRedefine`)
-	if(auto v=cast(Identifier)e){ if(auto vd=cast(VarDecl)v.meaning) vd.decayed=true; }
-	else if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) markDecayed(c);
+	return [r];
 }
 static if(language==silq)
 Identifier[] closureUpdates(Expression e){ // (the variables from outside that the closures in the statement `e` update, as far as their code shows, which the closures consume by capturing them, see `Scope.addCapture` and `Scope.checkCaptureRedefinition`: assignments, definitions after uses, `move`; not those of the statements nested in `e`, which are analyzed on their own)
@@ -2694,8 +2582,6 @@ Expression statementSemanticImpl(DefineExp de,Scope sc,ref StmFlags flags,bool r
 	static if(language==silq){
 		bool hoisted=false;
 		auto r=hoistingAliasedConstReads(de,sc,flags,containsIndexLookup(de.e1)&&containsIndexLookup(de.e2),()=>defineSemantic(de,sc,flags,resetConst:resetConst),&hoisted);
-		if(!hoisted&&de.decays) if(auto id=cast(Identifier)de.e1) if(auto vd=cast(VarDecl)id.meaning) vd.decayed=!vd.vtype||vd.vtype.isClassical(); // (as for the decay itself, see `decayTypeMentions`: not a quantum one, as a definition does not forget the version after the loop that it stands for, which the decay does not define, see `Scope.unusedSinceDecay`)
-		if(!hoisted&&de.decay) markDecayed(de.e1); // (a copy of a decay, see `DefineExp.decay`)
 		return r;
 	}else return defineSemantic(de,sc,flags,resetConst:resetConst);
 }
@@ -3346,7 +3232,6 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	if(!iterations.outer) runFinalLoopIteration(fe,sc,flags,state,bdy,"for",constForgets,anyDeferredSpecificityCheck,
 		(BlockScope fesc){ setupForIter(fesc); });
 	state.fixSplitMergeGraph(sc);
-	static if(language==silq) if(runsAtLeastOnce(fe)) markDecayedAtExit(sc,state);
 	static if(language==silq) recordLoopEntryConversions(state,bdy,sc);
 	fe.bdy=bdy;
 	fe.type=unit;
@@ -3395,7 +3280,6 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		collectDefinitions(we.bdy);
 	}
 	bool condReported=false; // (the errors of the condition in an earlier iteration, which the next iterations do not report again)
-	static if(language==silq) bool firstCond=true,entered=false; // (`entered`: the condition holds before the loop, see `holdsBeforeLoop`)
 	// Setup the condition and body scope for one WhileExp iteration.
 	void setupWhileIter(BlockScope wesc,ref Expression ncond){
 		FunctionDef reason;
@@ -3408,10 +3292,6 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		}
 		condReported|=ncond.isSemError();
 		static if(language==silq){
-			if(firstCond){ // (the first iteration starts from the state before the loop)
-				firstCond=false;
-				entered=holdsBeforeLoop(ncond);
-			}
 			import ast.type:freeIdentifiers;
 			foreach(id;ncond.freeIdentifiers)
 				if(id.meaning&&id.meaning.name&&id.meaning.name.id !in redefined)
@@ -3450,7 +3330,6 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 				sc.note("variable declaration may be missing in while loop body", we.loc);
 		});
 	state.fixSplitMergeGraph(sc);
-	static if(language==silq) if(entered) markDecayedAtExit(sc,state);
 	auto fcond=we.cond.copy(cargs);
 	static if(language==silq) auto numLastUses=sc.lastUses.numAdded;
 	{
@@ -3525,7 +3404,6 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	// Final mode-(b) pass: one more iteration with loopFinalPass=true.
 	if(!iterations.outer) runFinalLoopIteration(re,sc,flags,state,bdy,"repeat",constForgets,anyDeferredSpecificityCheck);
 	state.fixSplitMergeGraph(sc);
-	static if(language==silq) if(runsAtLeastOnce(re)) markDecayedAtExit(sc,state);
 	static if(language==silq) recordLoopEntryConversions(state,bdy,sc);
 	re.bdy=bdy;
 	re.type=isPositive(re.num)&&definitelyReturns(re.bdy)?bottom:unit;
@@ -3538,105 +3416,6 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	return result;
 }
 
-static if(language==silq)
-void markDecayedAtExit(Scope sc,ref FixedPointIterState state){ // (the classical versions after a loop that runs at least once, e.g., a `do`-`while` loop or `repeat 2`, that merge the ones before the loop with the ones at the ends of the iterations of the body, of which only the latter reach the exit: where decays define these on all paths, they define the value at the exit, e.g., for `v` in `v:=vector(n,0:!𝔹); do { n+=1; } while c<2;`, see `Scope.decayedValue`)
-	bool ofIteration(Scope s,bool entry){
-		if(s is (entry?state.forgetScope:state.loopScope)) return true;
-		return state.earlierScopes.any!(p=>(entry?p[1]:p[0]) is s);
-	}
-	bool decayedUnused(Declaration m){ // (a quantum version that a decay defines, which the rest of the iteration does not use, see `Scope.unusedSinceDecay`)
-		auto source=cast(VarDecl)m.canonicalSource;
-		return source&&source.decayed&&!source.loweredFrom&&m.scope_&&m.scope_.unusedSinceDecay(m);
-	}
-	bool passedThrough(Declaration vd){ // (the last pass of the analysis passes the version at the start of the iteration to its end without using it: the later iterations keep the value of the earlier ones, e.g., `q` for `repeat 2 { n+=1; }`, which only the first iteration decays, as the type of the version that it defines does not mention `n`, see `Scope.unusedOnPathFrom`)
-		auto ls=state.loopScope;
-		auto x=ls?ls.rnsymtab.get(vd.getId,null):null;
-		if(!x||cast(DeadDecl)x) return false;
-		auto root=x;
-		while(root.splitFrom) root=root.splitFrom;
-		return root is vd&&ls.unusedOnPathFrom(x,sc);
-	}
-	foreach(_,d;sc.rnsymtab){
-		auto vd=cast(VarDecl)d;
-		if(!vd||vd.decayed||vd.mergedFrom.length<2||vd.canonicalSource !is vd) continue;
-		bool fromBody=false,steady=!vd.isLinear(); // (a quantum version also at the ends of the iterations of the last pass of the analysis, which stand for the later iterations, e.g., not `q` for `repeat 2 { t:=dup(q); forget(t); n+=1; }`, where only the first iteration decays it, as the type of the version that it defines does not mention `n`, and the later ones use that version; or one that the last pass passes through, see `passedThrough`)
-		foreach(m;vd.mergedFrom){
-			if(ofIteration(m.scope_,true)) continue;
-			fromBody=ofIteration(m.scope_,false)&&(vd.isLinear()?decayedUnused(m):Scope.decayedValue(m));
-			if(!fromBody) break;
-			if(m.scope_ is state.loopScope) steady=true;
-		}
-		if(fromBody&&(steady||passedThrough(vd))) vd.decayed=true;
-	}
-}
-static if(language==silq)
-bool holdsBeforeLoop(Expression cond){ // (the condition of a `while` loop, as the first iteration of its analysis evaluates it, is true with the known values of the versions before the loop, e.g., `c<2` after `c:=0`, so that the loop runs at least once, see `markDecayedAtExit`)
-	auto r=valueBeforeLoop(cond);
-	return r&&isTrue(r);
-}
-static if(language==silq)
-Expression valueBeforeLoop(Expression e){ // (with the known values of the versions before the loop, see `holdsBeforeLoop`, `null` if not known)
-	import ast.declaration:knownValueOf;
-	import ast.type:freeIdentifiers;
-	if(!e.isSemCompleted()||hasBinders(e)) return null;
-	MapSX!(Id,Expression) subst;
-	foreach(id;e.freeIdentifiers){
-		if(!id.meaning) return null;
-		auto d=id.meaning;
-		while(d.splitFrom) d=d.splitFrom; // (into the scopes of the loop)
-		auto v=knownValueOf(d);
-		if(!v) return null;
-		if(auto p=subst.getPtr(id.id)){ if(!isEqual(*p,v,null)) return null; }
-		else subst[id.id]=v;
-	}
-	if(subst.length&&!foldable(e,subst)) return null;
-	auto r=subst.length?e.substitute(subst):e;
-	return r.eval();
-}
-static if(language==silq)
-auto integerBeforeLoop(Expression e){ // (a constant, also with the known values of the versions before the loop, e.g., `k` after `k:=2`, as in the loops that the lowering splits, see `ast.looplowering.splitLoop`)
-	import util.maybe:none;
-	if(auto c=e.asIntegerConstant()) return c;
-	auto v=valueBeforeLoop(e);
-	return v?v.asIntegerConstant():none!ℤ;
-}
-static if(language==silq)
-imported!"util.maybe".Maybe!ℤ naturalLowerBound(Expression e){ // (of the value of a classical natural number, e.g., `1` for `m+1` with `m:!ℕ`)
-	import util.maybe:none,just;
-	if(auto c=e.asIntegerConstant()) return c;
-	if(!e.type||!e.type.isClassical()||!isSubtype(e.type,ℕt(true))) return none!ℤ;
-	if(auto ae=cast(AddExp)e){
-		auto l=naturalLowerBound(ae.e1),r=naturalLowerBound(ae.e2);
-		if(l&&r) return just(l.get()+r.get());
-	}else if(auto me=cast(MulExp)e){
-		auto l=naturalLowerBound(me.e1),r=naturalLowerBound(me.e2);
-		if(l&&r) return just(l.get()*r.get());
-	}
-	return just(ℤ(0));
-}
-static if(language==silq)
-auto lowerBoundBeforeLoop(Expression e){ // (see `naturalLowerBound`, also with the known values of the versions before the loop, see `valueBeforeLoop`, e.g., `2` for `k` after `k:=2`)
-	auto r=naturalLowerBound(e);
-	if(auto v=valueBeforeLoop(e)) if(auto w=naturalLowerBound(v)) if(!r||w.get()>r.get()) r=w;
-	return r;
-}
-static if(language==silq)
-bool runsAtLeastOnce(RepeatExp re){ // (e.g., `repeat m+1` with `m:!ℕ`, see `lowerBoundBeforeLoop` and `markDecayedAtExit`)
-	auto num=lowerBoundBeforeLoop(re.num);
-	return num&&num.get()>0;
-}
-static if(language==silq)
-bool runsAtLeastOnce(ForExp fe){ // (a range whose lower bound is a constant less than a lower bound of its upper bound, e.g., `0..m+1` with `m:!ℕ`, see `integerBeforeLoop`, `lowerBoundBeforeLoop` and `markDecayedAtExit`)
-	auto r=fe.aggr.isRange();
-	if(!r||r.leftExclusive) return false;
-	if(r.step){
-		auto step=integerBeforeLoop(r.step);
-		if(!step||step.get()<=0) return false;
-	}
-	auto left=integerBeforeLoop(r.left),right=lowerBoundBeforeLoop(r.right);
-	if(!left||!right) return false;
-	return r.rightExclusive?left.get()<right.get():left.get()<=right.get();
-}
 // the loop scope has two nested scopes: the reset, which continues with the next iteration, and the exit,
 // which is merged into the enclosing scope after the last iteration (the definitions of the body remain visible)
 static if(language==silq)
@@ -3805,7 +3584,6 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 		if(d.scope_ is xsc) if(auto lu=xsc.lastUses.get(d,true)) lu.pinHere();
 	if(xsc&&sc.mergeLoopExit(xsc)) dw.setSemError();
 	dw.exitScope=xsc;
-	if(xsc) markDecayedAtExit(sc,state);
 	if(xsc) xsc.forgottenVarsOnEntry=xsc.forgottenVarsOnEntry.filter!(d=>!exitDrops.canFind(d)).array; // (already forgotten in the body)
 	if(xsc) foreach(d;xsc.mergedVars){ // (variables defined in the loop are forgotten after it unless used later)
 		auto decl=d.mergedInto;
@@ -3880,7 +3658,6 @@ Expression statementSemantic(Expression e,Scope sc,ref StmFlags flags,bool reset
 	if(e.isSemCompleted()) return e;
 	static if(language==silq) if(auto r=openUpdatedVariable(e,sc,flags,resetConst)) return r;
 	static if(language==silq) auto decays=forgetsBeforeLoopRedefinition(e,sc,flags,resetConst);
-	static if(language==silq) decays~=forgetsBeforeDecayedRedefinition(e,sc,flags,resetConst);
 	static if(language==silq) decays~=decayTypeMentions(e,sc,flags,resetConst);
 	static if(language==silq) auto typeConstBlockSave=sc.saveTypeConstBlocks();
 	e = e.dispatchStm!(statementSemanticImpl,statementSemanticImplDefault,true)(sc,flags,resetConst);

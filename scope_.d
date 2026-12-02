@@ -436,15 +436,15 @@ abstract class Scope{
 	}
 	final bool tryPrepareRedefine(Declaration newDecl,Declaration oldDecl){
 		static if(language==silq) if(blockedRedefinitionError(newDecl,oldDecl)) return false;
-		static if(language==silq) auto decayed=forgottenAtDefinition(oldDecl)&&!lastUses.canRedefine(oldDecl)&&lastUses.canForget(oldDecl,false,false);
-		else enum decayed=false;
-		if(oldDecl.scope_&&(decayed||lastUses.canRedefine(oldDecl))){
+		static if(language==silq) auto forgotten=forgottenAtDefinition(oldDecl)&&!lastUses.canRedefine(oldDecl)&&lastUses.canForget(oldDecl,false,false);
+		else enum forgotten=false;
+		if(oldDecl.scope_&&(forgotten||lastUses.canRedefine(oldDecl))){
 			static if(language==silq) if(consumesOutsideType(oldDecl,letTypeBoundary())){ // (the previous version is forgotten)
 				if(!oldDecl.isSemError()&&!newDecl.isSemError()) error(format("cannot consume `%s` in a type",oldDecl.name),newDecl.name.loc);
 				newDecl.setSemError();
 				return false;
 			}
-			lastUses.forget(oldDecl,!decayed);
+			lastUses.forget(oldDecl,!forgotten);
 			return true;
 		}
 		if(!oldDecl.isSemError()&&!newDecl.isSemError()) redefinitionError(newDecl, oldDecl);
@@ -477,56 +477,8 @@ abstract class Scope{
 		auto l=use.loc.rep,at=decl.loc.rep;
 		return l.ptr<=at.ptr&&at.ptr+at.length<=l.ptr+l.length;
 	}
-	static if(language==silq) final bool forgottenAtDefinition(Declaration decl){ // (forgotten after its last use by a definition of its name, as if it had been forgotten early instead of its decay, see `ast.semantic_.decayTypeMentions`, or as if the implicit `dup` that the exit of a loop keeps had been cancelled, see `keptAtLoopExit`)
-		if(!decl.isLinear()&&decayedValue(decl)) return true; // (a classical one, see `decayedValue`)
-		auto source=cast(VarDecl)decl.canonicalSource;
-		if(source&&source.decayed&&decl.isLinear()&&!source.loweredFrom&&unusedSinceDecay(decl)) return true; // (not a quantum version after a lowered loop, as the version after the loop that it stands for is used in the loop after its decay, see `unusedSinceDecay`)
-		if(source&&source.loweredFrom&&decl.isLinear()&&decayedAtExit(source.loweredFrom)&&unusedSinceDecay(decl,true)) return true; // (but one that stands for a version after a loop that runs at least once that decays define at the ends of all iterations)
+	static if(language==silq) final bool forgottenAtDefinition(Declaration decl){ // (forgotten after its last use by a definition of its name, as if the implicit `dup` that the exit of a loop keeps had been cancelled, see `keptAtLoopExit`; not after a decay, which does not consume the version, see `ast.semantic_.decayTypeMentions`)
 		return keptAtLoopExit(decl,lastUses.get(decl,false));
-	}
-	static if(language==silq) static bool decayedValue(Declaration decl){ // (the value of a classical version that decays define on all the paths that reach it: also the merge of such values, e.g., after a conditional whose branches update what the type mentions, or after a loop that runs at least once, see `ast.semantic_.markDecayedAtExit`, and the version after a loop that `--remove-loops` lowers where the one after the analyzed loop has such a value, see `VarDecl.loweredFrom`, as the lowering can decay it before the call, e.g., where the loop may not run)
-		MapX!(Declaration,bool) memo; // (`false` while in progress, which stops cycles: a version before a lowered loop that does not change it, which the lowering keeps, links to the version after the analyzed loop, which is derived from it, see `ast.looplowering.linkLoweredVariables`)
-		bool rec(Declaration d){
-			auto source=d.canonicalSource;
-			if(source in memo) return memo[source];
-			memo[source]=false;
-			bool r;
-			auto vd=cast(VarDecl)source;
-			if(vd&&vd.loweredFrom&&vd.loweredFrom.canonicalSource !in memo) r=rec(vd.loweredFrom);
-			else r=vd&&vd.decayed||source.mergedFrom.length&&source.mergedFrom.all!(m=>rec(m));
-			memo[source]=r;
-			return r;
-		}
-		return rec(decl);
-	}
-	static if(language==silq) static Id[] pendingDecayIds(Declaration decl){ // (the names of the variables that the types of the versions of a classical value on the paths that no decay defines it on all mention, whose updates decay it on those paths, see `ast.semantic_.pendingDecays`; `null` where decays define it on all paths)
-		MapX!(Declaration,Q!(bool,Id[])) memo; // (whether a path constrains the names, and the names; while in progress, the empty constraint, which stops cycles, see `decayedValue`)
-		Q!(bool,Id[]) meet(Q!(bool,Id[]) a,Q!(bool,Id[]) b){
-			if(!a[0]) return b;
-			if(!b[0]) return a;
-			return q(true,a[1].filter!(x=>b[1].canFind(x)).array);
-		}
-		Q!(bool,Id[]) rec(Declaration d){
-			auto source=d.canonicalSource;
-			if(source in memo) return memo[source];
-			memo[source]=q(true,(Id[]).init);
-			Q!(bool,Id[]) r=q(false,(Id[]).init);
-			auto vd=cast(VarDecl)source;
-			if(vd&&vd.loweredFrom&&vd.loweredFrom.canonicalSource !in memo) r=rec(vd.loweredFrom);
-			else if(vd&&vd.decayed){}
-			else if(source.mergedFrom.length) foreach(m;source.mergedFrom) r=meet(r,rec(m));
-			else{
-				import ast.semantic_:typeForDecl;
-				Id[] ids;
-				if(auto type=typeForDecl(source)) foreach(id;type.freeIdentifiers) if(id.meaning&&!ids.canFind(id.meaning.getId)) ids~=id.meaning.getId;
-				ids.sort!((a,b)=>a.str<b.str);
-				r=q(true,ids);
-			}
-			memo[source]=r;
-			return r;
-		}
-		auto r=rec(decl);
-		return r[0]?r[1]:null;
 	}
 	static if(language==silq) private LastUse previousOnPath(LastUse lu){ // (the last use of the version before `lu` on the path to this scope, through the splits into nested scopes and the consumptions in other branches, or `null` where `lu` is a use on this path or where the walk cannot continue)
 		if(lu.isConsumption()){ // (in another branch: on this path, the version would not be available, but a use before the split that a consumption in a branch marks keeps its identifier, see `LastUse.markConsumed`)
@@ -541,29 +493,10 @@ abstract class Scope{
 		if(lu.kind==LastUse.Kind.lazySplitSink||lu.kind==LastUse.Kind.constPinned) return lu.forwardTo; // (where it continues into a nested scope, e.g., a nested loop or a conditional)
 		return null;
 	}
-	static if(language==silq) final bool unusedOnPathFrom(Declaration decl,Scope outer){ // (the code of this scope and of the scopes between it and `outer` around it does not use `decl` on the path, see `previousOnPath`, e.g., the version at the start of the iteration of the last pass of the analysis of a loop body, which the body passes to its end, see `ast.semantic_.markDecayedAtExit`)
-		for(auto lu=lastUses.get(decl,false);lu;lu=previousOnPath(lu)) if(lu.scope_ is outer) return true;
-		return false;
-	}
-	static if(language==silq) static bool decayedAtExit(Declaration decl){ // (a quantum version after a loop that runs at least once, which decays define at the ends of all iterations of its body, see `ast.semantic_.markDecayedAtExit`, or at the end of the body of a `do`-`while` loop, which the rest of the body does not use, see `unusedSinceDecay`)
-		auto root=decl;
-		while(root.splitFrom) root=root.splitFrom;
-		if(root.mergedFrom.length>1){
-			auto vd=cast(VarDecl)root;
-			return vd&&vd.decayed&&root.canonicalSource is root; // (see `ast.semantic_.markDecayedAtExit`)
-		}
-		if(root.mergedFrom.length!=1) return false;
-		auto x=root.mergedFrom[0],source=cast(VarDecl)x.canonicalSource;
-		auto xsc=cast(BlockScope)x.scope_;
-		return xsc&&xsc.isDoWhileExit&&source&&source.decayed&&!source.loweredFrom&&xsc.unusedSinceDecay(x);
-	}
-	static if(language==silq) final bool unusedSinceDecay(Declaration decl,bool lowered=false){ // (a quantum version that the decay of its type defines, which the code since the decay has not used on the path to this scope: the same statements without the uses on other paths forget it at its last use before the update instead, see `ast.semantic_.decayDependents`, e.g., `x` for `if s>0 { x:=vector(m+1,0:𝔹); … }` after `x:=vector(m+j,1:𝔹); w:=measure(x); j+=1;`, where the code after the conditional uses it; `lowered`: a version after a lowered loop, see `forgottenAtDefinition`, which the code of the lowered loop can use after the call of its function, e.g., in the `forget` of the copy of the main loop of loop slicing, `forget(x₁=dup(x))`)
+	static if(language==silq) final bool unusedAfterLoweredLoop(Declaration decl){ // (a version after a loop that `--remove-loops` lowers, which the code since the call of its function has not used on the path to this scope, but the code of the lowered loop may, e.g., the `forget` of the copy of the main loop of loop slicing, `forget(x₁=dup(x))`, see `redefinedAtNextIteration`)
 		auto source=cast(VarDecl)decl.canonicalSource;
 		for(auto lu=lastUses.get(decl,false);lu;lu=previousOnPath(lu)){
-			if(lu.use&&!lu.isConsumption()){
-				if(lowered) if(source&&lu.time<source.loweredAt) return true; // (a use in the code of the lowered loop)
-				if(!lowered&&anchoredAtLoop(lu,decl)) return decayedAtExit(decl); // (the last use is the loop that defines it)
-			}
+			if(lu.use&&!lu.isConsumption()&&source&&lu.time<source.loweredAt) return true; // (a use in the code of the lowered loop)
 			if(!lu.use&&!lu.splitFrom&&!lu.forwardTo&&(lu.kind==LastUse.Kind.definition||lu.kind==LastUse.Kind.constPinned)) return lu.decl is decl.canonicalSource; // (also where a loop around a later use pinned it, see `LastUse.pin`)
 		}
 		return false;
@@ -582,27 +515,6 @@ abstract class Scope{
 			if(auto bs=cast(BlockScope)lu.scope_) if(bs.isLoopBody) loop=true;
 		}
 		if(!loop||root.mergedFrom.length<=1) return false; // (in the first iteration, the definition forgets it, see `tryPrepareRedefine`)
-		bool decaysBefore(Declaration d){ // (the type of the version mentions a variable that the iteration updates on all paths to this point, which decays the version, see `ast.semantic_.decayDependents`, e.g., `q` for `repeat 2 { n+=1; q:=vector(n,dup(x)); }`, whose version from the previous iteration the update decays)
-			import ast.semantic_: typeForDecl;
-			auto type=typeForDecl(d);
-			if(!type) return false;
-			foreach(id;type.freeIdentifiers){
-				if(!id.meaning||!id.meaning.name) continue;
-				auto here=rnsymtab.get(id.meaning.getId,null);
-				if(!here) continue;
-				SetX!Declaration seen;
-				bool before(Declaration v){ // (a version from before the iteration flows into `v` on some path, without an update)
-					if(!v.scope_||v.scope_ is root.scope_||!v.scope_.isNestedIn(root.scope_)) return true;
-					if(v in seen) return false;
-					seen.insert(v);
-					if(v.splitFrom&&before(v.splitFrom)) return true;
-					if(auto vd=cast(VarDecl)v) if(vd.loweredFrom&&before(vd.loweredFrom)) return true;
-					return v.mergedFrom.any!(m=>before(m));
-				}
-				if(!before(here)) return true;
-			}
-			return false;
-		}
 		for(decl=root;;){ // (the state that an iteration starts from merges the one before the previous iteration with the one after it, see `ast.semantic_.FixedPointIterState`)
 			Declaration entry=null; // (the version from the path that skips the body)
 			Declaration[] ends; // (the versions at the end of the body)
@@ -617,22 +529,22 @@ abstract class Scope{
 			if(!entry) return false;
 			auto source=entry;
 			while(source.splitFrom) source=source.splitFrom;
-			if(!ends.all!(d=>redefinedAtNextIteration(d,source,&decaysBefore))) return false;
-			if(source.mergedFrom.length<=1) return entry.scope_.forgottenAtDefinition(entry)||decaysBefore(entry); // (also the version from before the loop that the iteration decays before the definition, as in the first iteration)
+			if(!ends.all!(d=>redefinedAtNextIteration(d,source))) return false;
+			if(source.mergedFrom.length<=1) return entry.scope_.forgottenAtDefinition(entry);
 			decl=source;
 		}
 	}
-	static if(language==silq) private static bool redefinedAtNextIteration(Declaration decl,Declaration start,scope bool delegate(Declaration) decaysBefore){ // (the version at the end of the body of an earlier iteration, whose version at its start is `start`, which reaches the definition of `keptAtLoopEntry` in the next one: where a definition after it in straight-line code would forget it, see `tryPrepareRedefine`, e.g., not `x` for `repeat 2 { x:=vector(n,0:𝔹); }` after `x:=vector(n,0:𝔹); n+=1;`, whose later iterations define again the version of the previous one, which no decay defines; also where it merges such versions, e.g., of the branches of a conditional, which the code after the merge does not use, or of the iterations of a nested loop, also one that `--remove-loops` lowers, and where it is `start` on a path that does not use it, as the walk of `keptAtLoopEntry` checks the earlier iterations; or one that the iteration decays before the definition, see `decaysBefore`)
-		SetX!Declaration visited; // (stops cycles through `VarDecl.loweredFrom`, see `decayedValue`)
+	static if(language==silq) private static bool redefinedAtNextIteration(Declaration decl,Declaration start){ // (the version at the end of the body of an earlier iteration, whose version at its start is `start`, which reaches the definition of `keptAtLoopEntry` in the next one: where a definition after it in straight-line code would forget it, see `tryPrepareRedefine`, e.g., not `x` for `repeat 2 { x:=vector(m+1,0:𝔹); }` after `do{ x:=vector(m,1:𝔹); w:=measure(x); j+=1; }while j<2;`, whose later iterations define again the version of the previous one, which nothing consumes; also where it merges such versions, e.g., of the branches of a conditional, which the code after the merge does not use, or of the iterations of a nested loop, also one that `--remove-loops` lowers, and where it is `start` on a path that does not use it, as the walk of `keptAtLoopEntry` checks the earlier iterations)
+		SetX!Declaration visited; // (stops cycles through `VarDecl.loweredFrom`)
 		bool rec(Declaration decl){
 			auto sc=decl.scope_;
 			if(!sc||decl in visited) return false;
 			visited.insert(decl);
-			if(sc.forgottenAtDefinition(decl)||sc.lastUses.canRedefine(decl)||decaysBefore(decl)) return true;
+			if(sc.forgottenAtDefinition(decl)||sc.lastUses.canRedefine(decl)) return true;
 			auto lu=sc.lastUses.get(decl,false);
 			if(lu&&lu.use&&!lu.isConsumption()&&decl.mergedFrom.length&&anchoredAtLoop(lu,decl)) // (the use that the analysis keeps at the nested loop that defines it, see `ast.semantic_.anchorLoopConstForgets`, which stands for its uses in that loop)
 				return decl.mergedFrom.all!(m=>rec(m));
-			if(auto source=cast(VarDecl)decl.canonicalSource) if(source.loweredFrom&&sc.unusedSinceDecay(decl,true)) // (a version after a nested loop that `--remove-loops` lowers, which stands for the version after the analyzed loop, see `VarDecl.loweredFrom`, and which the code after the call does not use)
+			if(auto source=cast(VarDecl)decl.canonicalSource) if(source.loweredFrom&&sc.unusedAfterLoweredLoop(decl)) // (a version after a nested loop that `--remove-loops` lowers, which stands for the version after the analyzed loop, see `VarDecl.loweredFrom`, and which the code after the call does not use)
 				return rec(source.loweredFrom);
 			for(auto v=decl;v;v=v.splitFrom){ // (`start` itself, or a version that it is split into, e.g., in a branch or at the entry of a nested loop, which no code uses, also where the iterations of the nested loop consume it)
 				if(v is start) return true;
@@ -4370,7 +4282,6 @@ abstract class Scope{
 				import ast.semantic_: typeForDecl;
 				if(typeForDecl(decl)!=typeForDecl(rdecl))
 					return false;
-				static if(language==silq) if(!decl.isLinear()&&!rdecl.isLinear()&&(decayedValue(decl)!=decayedValue(rdecl)||pendingDecayIds(decl)!=pendingDecayIds(rdecl))) return false; // (a definition in the body forgets a classical version that decays define, see `forgottenAtDefinition`, e.g., the version before the loop in the first iteration but not the one that the body defines in the next, as for `n+=1; repeat 2 { v:=dup(w); }`, also after an update that decays it on the paths that no decay defines it on, see `ast.semantic_.pendingDecays`)
 				return true;
 			}
 			bool compareTables(SymbolTable symtab,SymbolTable rsymtab){ // (the entries that the tables share are equal)
