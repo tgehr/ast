@@ -4091,14 +4091,15 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(v;sorted(redefinedExits)) stmts~=forgetOf(copyOf[v]); // (it reads the copies, see `redefinedExits`)
 		}else if(mbdy.s.length) stmts~=mkLoop(mbdy);
 	}
-	bool mentionsLocalWitness(Expression t){ // (the witnesses that the loop declares are not available to the recomputations, see `ast.semantic_.openUnions`: the logged value keeps its weakened type)
+	SetX!Id declaredWitnesses; // (by the statements that the recomputation has copied so far, as the statements of the loop do, where they are visible, see `SliceNode.witnesses`)
+	bool mentionsLocalWitness(Expression t){ // (the witnesses that the loop declares are not available to the recomputations, see `ast.semantic_.openUnions`: the logged value keeps its weakened type; unless the recomputation declares them again, e.g., `j₍₈₎` in `w:!𝔹^(m+j₍₈₎+k+1)` after an inner `do`-`while` loop that it recomputes, whose decay declares `j₍₈₎`)
 		static if(language==silq){
 			bool local(Scope s){
 				if(!s) return false;
 				static if(isDoWhile) if(loop.reset&&loop.reset.blscope_&&s.isNestedIn(loop.reset.blscope_)) return true;
 				return loop.bdy.blscope_&&s.isNestedIn(loop.bdy.blscope_);
 			}
-			return t.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning)&&local(id.meaning.scope_));
+			return t.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning)&&local(id.meaning.scope_)&&id.id !in declaredWitnesses);
 		}else return false;
 	}
 	// the recomputations
@@ -4114,6 +4115,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	}
 	foreach(si,ref sl;slices){
 		S=sl;
+		declaredWitnesses=SetX!Id.init;
 		Id[size_t] counter;
 		Id[] counters;
 		Expression[] readLog(size_t li,out Id t,Id[Id] names){
@@ -4216,6 +4218,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						if(parts.length==n.comps.length||!n.comps.length){
 							static if(language==silq) r~=coerceRecomputed(n,[n.e],nnames);
 							r~=cpX(n.e,calls,temps,nnames);
+							foreach(w;n.witnesses) declaredWitnesses.insert(w);
 							break;
 						}
 						Expression[] ls,rs,used;
@@ -4236,6 +4239,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							r~=emitS(dv==1?n.b:n.a,names);
 							break;
 						}
+						auto outer=declaredWitnesses.dup;
+						scope(exit) declaredWitnesses=outer; // (the branches declare their own)
 						Expression cond;
 						auto inner=names;
 						if(!n.quantum&&!n.inR&&logAt(n,LogKey.cond)!=size_t.max){
@@ -4263,6 +4268,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						SetX!Id changed;
 						if(!n.inR) foreach(c;n.a~n.b) foreach(u;writesOf[c.id]) changed.insert(u);
 						auto bnames=without(names,changed);
+						auto outer=declaredWitnesses.dup;
+						scope(exit) if(!cast(DoWhileExp)n.e) declaredWitnesses=outer; // (the body of a `do`-`while` loop declares them for the code after it)
 						static if(language==silq) if(auto dw=cast(DoWhileExp)n.e){
 							Id[Id] after;
 							if(n.inR){
@@ -4307,12 +4314,17 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					}
 					case K.with_:{
 						auto we=cast(WithExp)n.e;
+						auto outer=declaredWitnesses.dup;
+						scope(exit) declaredWitnesses=outer;
 						r~=setLoc(new WithExp(cast(CompoundExp)cp(we.trans,names),block(emitS(n.a,without(names,n.cdefs)))));
 						break;
 					}
-					case K.block:
+					case K.block:{
+						auto outer=declaredWitnesses.dup;
+						scope(exit) declaredWitnesses=outer;
 						r~=block(emitS(n.a,names));
 						break;
+					}
 				}
 			}
 			if(namesAfter) *namesAfter=names;
@@ -5529,6 +5541,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				Expression.CopyArgs rargs=cargsDefault;
 				static if(language==silq) rargs.analyzedLambdas=true; // (the free variables of the analyzed definition are available after the loop, see `liftedExitDefinitions`, but those of the sources of its lambdas may not be, e.g., `x` for `g:=λ(y:!𝔹^(x.length)). y.length` before `forget(x)` with `x:!𝔹^n₍₂₎`)
 				auto value=r[1].copy(rargs);
+				static if(language==silq) if(r[0]==Id.init){ // (a decay, see `ExitDefinitions.reopened`)
+					auto tae=cast(TypeAnnotationExp)(cast(OpenExp)value).e;
+					auto rdef=new DefineExp(tae.e.copy(),value);
+					rdef.loc=loop.loc;
+					late~=rdef;
+					continue;
+				}
 				static if(language==silq) foreach(x;value.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnessNames.length&&oe.witnessNames.all!(w=>exitLocals.any!(e=>e[0].id==w))) oe.declares=false; // (the call declares the witnesses of the values that the definition opens in the last iteration, with which the replay opens them, see `ast.semantic_.openWithKnownWitnesses`)
 				static if(language==silq) if(auto de=r[2]) if(de.witnesses.length&&de.witnesses.all!(w=>exitLocals.any!(e=>e[0].id==w.getId))){ // (as the value of a definition that opens it, e.g., `x:=bits(m+j) as 𝔹[]`, whose witness the other replays mention, e.g., `y:=dup[𝔹^n₍₃₃₎](x)`)
 					auto oe=mk!OpenExp(value.loc,value);
@@ -5841,6 +5860,51 @@ private final class ExitDefinitions{
 			else if(auto id=cast(Identifier)x) if(id.type&&!id.type.isClassical()&&!id.constLookup&&!id.implicitDup) changes.insert(varName(id));
 		});
 	}
+	Expression reopened(size_t j,Q!(Id,Expression,DefineExp)[] replays,out Id[] lhs){ // (the decay `stms[j]` for a lowering that computes the values that it defines again after the loop by their earlier definitions, which do not read its witness: it opens them with the witness of the last iteration, which the call declares, so that they have the types of the versions after the loop, e.g., in a recomputation of loop slicing, which reads the logged values of the variables whose updates the decays are for, see `sliceLoop`; `lhs`: the variables that it opens, the others are in the result of the function)
+		static if(language==silq){
+			Id var;
+			auto w=decayWitness(stms[j],var);
+			if(w==Id.init||w !in exitDecls||w in laterAt[j]) return null;
+			auto de=cast(DefineExp)stms[j];
+			Id[] all;
+			if(auto id=cast(Identifier)de.e1) all~=varName(id);
+			else if(auto tpl=cast(TupleExp)de.e1){
+				foreach(c;tpl.e){
+					auto id=cast(Identifier)c;
+					if(!id) return null;
+					all~=varName(id);
+				}
+			}else return null;
+			lhs=all.filter!(x=>replays.any!(r=>r[0]==x)).array;
+			if(!lhs.length||lhs.any!(x=>x !in exitDecls||x in laterAt[j])) return null;
+			if(replays.any!(r=>r[0]!=Id.init&&r[1].freeIdentifiers.any!(id=>id.id==w))) return null; // (e.g., `x:=vector(m+j₍₅₎,1:𝔹)` for `x:=vector(m+j,1:𝔹)` with the witness `j₍₅₎` of the decay for `j+=1`, see `witnessAt`)
+			if(de.opened.length!=2) return null;
+			Expression type=de.opened[0];
+			auto ut=cast(UnionTy)type;
+			if(all.length>1){ // (of the components that it opens)
+				auto tt=ut?cast(TupleTy)ut.cod:null;
+				if(!tt||tt.types.length!=all.length) return null;
+				Expression[] types;
+				foreach(i,x;all) if(lhs.canFind(x)) types~=tt.types[i];
+				type=unionTy(ut.name,ut.dom,types.length==1?types[0]:tupleTy(types));
+			}
+			foreach(id;type.freeIdentifiers) if(id.id in laterAt[j]||!(ut&&id.id==ut.name)&&!id.meaning) return null;
+			Expression[] uses;
+			foreach(x;lhs){
+				auto use=new Identifier(x);
+				use.loc=de.loc;
+				uses~=use;
+			}
+			auto tae=new TypeAnnotationExp(uses.length==1?uses[0]:new TupleExp(uses),type,TypeAnnotationType.annotation);
+			tae.loc=de.loc;
+			if(auto tpl=cast(TupleExp)tae.e) tpl.loc=de.loc;
+			auto oe=mk!OpenExp(de.loc,tae);
+			oe.witnessNames=[w];
+			oe.openedArray=!!cast(ArrayTy)type;
+			oe.declares=false;
+			return oe;
+		}else return null;
+	}
 	static Id decayWitness(Expression st,out Id var){ // (of a decay for an update of `var`, which changes the types of the values that it defines, but not the values: its witness has the value of `var` before the update, see `DefineExp.decayOf`)
 		auto de=cast(DefineExp)st;
 		if(!de||!de.decay||de.decayOf==Id.init||de.witnesses.length!=1||!de.witnesses[0].name) return Id.init;
@@ -6087,7 +6151,14 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 		}
 		r=q(name,value,def)~r;
 	}
+	size_t[] positions; // (of the definitions of `r` in the body, as indices of the statements of the outermost body)
+	bool[] nested; // (the definitions of `r` that are in an inner loop)
 	foreach_reverse(i,st;top.stms){
+		auto before=r.length;
+		scope(exit) foreach(_;before..r.length){
+			positions=i~positions;
+			nested=!!top.inner(i)~nested;
+		}
 		if(auto de=cast(DefineExp)st){
 			auto id=cast(Identifier)de.e1;
 			if(!id||!id.meaning) continue;
@@ -6109,6 +6180,17 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 					if(!de.witnesses.length) consider(i,d[0],de.e2,de,d[1]);
 				}else consider(i,d[0],dst,null,d[1]);
 			}
+		}
+	}
+	static if(language==silq) if(r.length) foreach_reverse(j,st;top.stms){ // (the decays of the values that are computed again, after their definitions, see `ExitDefinitions.reopened`)
+		auto k=positions.countUntil!(p=>p>j);
+		if(k<0) k=positions.length;
+		Id[] lhs;
+		if(auto oe=top.reopened(j,r[0..k],lhs)){
+			if(iota(k).any!(l=>nested[l]&&lhs.canFind(r[l][0]))) continue; // (the copies of the definitions of inner loops have the types before the decays of the inner loops)
+			r=r[0..k]~q(Id.init,cast(Expression)oe,cast(DefineExp)st)~r[k..$]; // (`Id.init`: it defines the variables of the left-hand side of the decay)
+			positions=positions[0..k]~j~positions[k..$];
+			nested=nested[0..k]~false~nested[k..$];
 		}
 	}
 	if(snapshots){ // (those that the definitions read)
