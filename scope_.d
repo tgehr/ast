@@ -474,10 +474,26 @@ abstract class Scope{
 		auto l=use.use.loc.rep,at=decl.loc.rep; // (the location of the loop contains that of the version)
 		return l.ptr<=at.ptr&&at.ptr+at.length<=l.ptr+l.length;
 	}
-	static if(language==silq) private bool forgottenAtDefinition(Declaration decl){ // (forgotten after its last use by a definition of its name, as if it had been forgotten early instead of its decay, see `ast.semantic_.decayTypeMentions`, or as if the implicit `dup` that the exit of a loop keeps had been cancelled, see `keptAtLoopExit`)
+	static if(language==silq) final bool forgottenAtDefinition(Declaration decl){ // (forgotten after its last use by a definition of its name, as if it had been forgotten early instead of its decay, see `ast.semantic_.decayTypeMentions`, or as if the implicit `dup` that the exit of a loop keeps had been cancelled, see `keptAtLoopExit`)
+		if(!decl.isLinear()&&decayedValue(decl)) return true; // (a classical one, see `decayedValue`)
 		auto source=cast(VarDecl)decl.canonicalSource;
-		if(source&&source.decayed&&(!decl.isLinear()||!source.loweredFrom&&unusedSinceDecay(decl))) return true; // (not a quantum version after a lowered loop, as the version after the loop that it stands for is used in the loop after its decay, see `unusedSinceDecay`)
+		if(source&&source.decayed&&decl.isLinear()&&!source.loweredFrom&&unusedSinceDecay(decl)) return true; // (not a quantum version after a lowered loop, as the version after the loop that it stands for is used in the loop after its decay, see `unusedSinceDecay`)
 		return keptAtLoopExit(decl,lastUses.get(decl,false));
+	}
+	static if(language==silq) static bool decayedValue(Declaration decl){ // (the value of a classical version that decays define on all the paths that reach it: also the merge of such values, e.g., after a conditional whose branches update what the type mentions, or after a loop that runs at least once, see `ast.semantic_.markDecayedAtExit`, and the version after a loop that `--remove-loops` lowers where the one after the analyzed loop has such a value, see `VarDecl.loweredFrom`, as the lowering can decay it before the call, e.g., where the loop may not run)
+		MapX!(Declaration,bool) memo; // (`false` while in progress, which stops cycles: a version before a lowered loop that does not change it, which the lowering keeps, links to the version after the analyzed loop, which is derived from it, see `ast.looplowering.linkLoweredVariables`)
+		bool rec(Declaration d){
+			auto source=d.canonicalSource;
+			if(source in memo) return memo[source];
+			memo[source]=false;
+			bool r;
+			auto vd=cast(VarDecl)source;
+			if(vd&&vd.loweredFrom&&vd.loweredFrom.canonicalSource !in memo) r=rec(vd.loweredFrom);
+			else r=vd&&vd.decayed||source.mergedFrom.length&&source.mergedFrom.all!(m=>rec(m));
+			memo[source]=r;
+			return r;
+		}
+		return rec(decl);
 	}
 	static if(language==silq) private LastUse previousOnPath(LastUse lu){ // (the last use of the version before `lu` on the path to this scope, through the splits into nested scopes and the consumptions in other branches, or `null` where `lu` is a use on this path or where the walk cannot continue)
 		if(lu.isConsumption()){ // (in another branch: on this path, the version would not be available, but a use before the split that a consumption in a branch marks keeps its identifier, see `LastUse.markConsumed`)
@@ -4207,9 +4223,10 @@ abstract class Scope{
 			bool checkDecl(Declaration decl,Declaration rdecl){
 				if(!rdecl) return false;
 				import ast.semantic_: typeForDecl;
-				if(typeForDecl(decl)==typeForDecl(rdecl))
-					return true;
-				return false;
+				if(typeForDecl(decl)!=typeForDecl(rdecl))
+					return false;
+				static if(language==silq) if(!decl.isLinear()&&!rdecl.isLinear()&&decayedValue(decl)!=decayedValue(rdecl)) return false; // (a definition in the body forgets a classical version that decays define, see `forgottenAtDefinition`, e.g., the version before the loop in the first iteration but not the one that the body defines in the next, as for `n+=1; repeat 2 { v:=dup(w); }`)
+				return true;
 			}
 			bool compareTables(SymbolTable symtab,SymbolTable rsymtab){ // (the entries that the tables share are equal)
 				bool equal=true;
