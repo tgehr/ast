@@ -234,6 +234,7 @@ class VarDecl: Declaration{
 	DefineExp definition;
 	Expression typeSource; // (for diagnostics) the loop or assignment that determines the type of the variable, e.g., `x = n/2`
 	VarDecl loweredFrom; // (for diagnostics, and for redefinitions, see `ast.scope_.Scope.keptAtLoopExit`) the variable after the loop in the analysis before the loop was lowered
+	static if(language==silq) size_t loweredAt; // (the time of the analysis at the end of the code of the lowered loop that defines it, see `loweredFrom` and `ast.lastuse.LastUses.tick`: the uses before it are in that code)
 	Identifier outOfScopeCause;
 	Identifier outOfScopeDup;
 	Identifier outOfScopeUse; // (where it went out of scope, for the versions split from it that are consumed there, see `Scope.recordConsumption`)

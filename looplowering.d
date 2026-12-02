@@ -203,11 +203,19 @@ private bool dependsTransitivelyOnLoopState(ref FixedPointIterState state,Scope 
 	return false;
 }
 
+private bool isLoopExit(Expression typeSource){ // (the assignment of the values that the function of a lowered loop returns for the variables that it passes as `const`, see `AssignExp.loopExit`)
+	static if(language==silq) if(auto ae=cast(AssignExp)typeSource) return ae.loopExit;
+	return false;
+}
 // (for diagnostics, and for redefinitions, the variables after a lowered loop are linked to those of the analysis of the loop itself, also through the loops that its lowering produces, e.g., the recomputations of loop slicing)
 private void linkLoweredVariables(Scope sc,ref SymbolTable before){
+	static if(language==silq) auto now=sc.lastUses.tick();
 	foreach(id,d;sc.rnsymtab)
 		if(auto vd=cast(VarDecl)d) if(auto od=cast(VarDecl)before.get(id,null))
-			if(od !is vd&&!vd.typeSource&&!od.isSemError()) vd.loweredFrom=od;
+			if(od !is vd&&(!vd.typeSource||isLoopExit(vd.typeSource))&&!od.isSemError()){
+				vd.loweredFrom=od;
+				static if(language==silq) vd.loweredAt=now;
+			}
 	foreach(id,d;before)
 		if(auto dd=cast(DeadDecl)d) if(id !in sc.rnsymtab) sc.symtabInsert(dd); // (explains uses of a variable that the loop does not produce)
 }
@@ -5492,6 +5500,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				auto assgnTpl2=mk!TupleExp(loop.loc,cast(Expression[])resultConstTmpNames.map!(id=>id.copy(cargsDefault)).array);
 				static if(language==silq) foreach(e;assgnTpl2.e) if(auto id=cast(Identifier)e) id.moved=true; // (the result of the function does not outlive the assignment, as for `exitCoercions`)
 				auto assgn=mk!AssignExp(loop.loc,assgnTpl1,assgnTpl2);
+				static if(language==silq) assgn.loopExit=true;
 				stmts~=assgn;
 				static if(isDoWhile) foreach(e;assgnTpl1.e){ // (see `strongerExits`)
 					auto id=cast(Identifier)e;

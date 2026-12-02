@@ -2350,6 +2350,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
 		static if(op==Tok!":=") bool[] exitWitnessesCarried; // (the variables of `exitWitnesses` that the loop carries)
 		static if(op==Tok!":=") Expression[] exitTypes; // (the types in the body of the loop of the components of the left-hand side that mention `exitWitnesses`)
+		static if(op==Tok!"←") bool loopExit; // (of the values that the function of a lowered loop returns for the variables that it passes as `const`, whose new versions stand for those after the loop, see `ast.looplowering.linkLoweredVariables`)
 	}
 	static if(op==Tok!"→"){
 		CaptureAnnotation captureAnnotation;
@@ -2392,6 +2393,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 				r.exitWitnessesCarried=exitWitnessesCarried;
 				r.exitTypes=exitTypes;
 			}
+			static if(language==silq) static if(op==Tok!"←") r.loopExit=loopExit;
 			return r;
 		}
 		override string toStringImpl(int cl,int cr){

@@ -3525,7 +3525,7 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	// Final mode-(b) pass: one more iteration with loopFinalPass=true.
 	if(!iterations.outer) runFinalLoopIteration(re,sc,flags,state,bdy,"repeat",constForgets,anyDeferredSpecificityCheck);
 	state.fixSplitMergeGraph(sc);
-	static if(language==silq) if(isPositive(re.num)) markDecayedAtExit(sc,state);
+	static if(language==silq) if(runsAtLeastOnce(re)) markDecayedAtExit(sc,state);
 	static if(language==silq) recordLoopEntryConversions(state,bdy,sc);
 	re.bdy=bdy;
 	re.type=isPositive(re.num)&&definitelyReturns(re.bdy)?bottom:unit;
@@ -3544,42 +3544,68 @@ void markDecayedAtExit(Scope sc,ref FixedPointIterState state){ // (the classica
 		if(s is (entry?state.forgetScope:state.loopScope)) return true;
 		return state.earlierScopes.any!(p=>(entry?p[1]:p[0]) is s);
 	}
+	bool decayedUnused(Declaration m){ // (a quantum version that a decay defines, which the rest of the iteration does not use, see `Scope.unusedSinceDecay`)
+		auto source=cast(VarDecl)m.canonicalSource;
+		return source&&source.decayed&&!source.loweredFrom&&m.scope_&&m.scope_.unusedSinceDecay(m);
+	}
 	foreach(_,d;sc.rnsymtab){
 		auto vd=cast(VarDecl)d;
-		if(!vd||vd.decayed||vd.isLinear()||vd.mergedFrom.length<2||vd.canonicalSource !is vd) continue;
-		bool fromBody=false;
+		if(!vd||vd.decayed||vd.mergedFrom.length<2||vd.canonicalSource !is vd) continue;
+		bool fromBody=false,steady=!vd.isLinear(); // (a quantum version also at the ends of the iterations of the last pass of the analysis, which stand for the later iterations, e.g., not `q` for `repeat 2 { t:=dup(q); forget(t); n+=1; }`, where only the first iteration decays it, as the type of the version that it defines does not mention `n`, and the later ones use that version)
 		foreach(m;vd.mergedFrom){
 			if(ofIteration(m.scope_,true)) continue;
-			fromBody=ofIteration(m.scope_,false)&&Scope.decayedValue(m);
+			fromBody=ofIteration(m.scope_,false)&&(vd.isLinear()?decayedUnused(m):Scope.decayedValue(m));
 			if(!fromBody) break;
+			if(m.scope_ is state.loopScope) steady=true;
 		}
-		if(fromBody) vd.decayed=true;
+		if(fromBody&&steady) vd.decayed=true;
 	}
 }
 static if(language==silq)
 bool holdsBeforeLoop(Expression cond){ // (the condition of a `while` loop, as the first iteration of its analysis evaluates it, is true with the known values of the versions before the loop, e.g., `c<2` after `c:=0`, so that the loop runs at least once, see `markDecayedAtExit`)
+	auto r=valueBeforeLoop(cond);
+	return r&&isTrue(r);
+}
+static if(language==silq)
+Expression valueBeforeLoop(Expression e){ // (with the known values of the versions before the loop, see `holdsBeforeLoop`, `null` if not known)
 	import ast.declaration:knownValueOf;
 	import ast.type:freeIdentifiers;
-	if(!cond.isSemCompleted()||hasBinders(cond)) return false;
+	if(!e.isSemCompleted()||hasBinders(e)) return null;
 	MapSX!(Id,Expression) subst;
-	foreach(id;cond.freeIdentifiers){
-		if(!id.meaning) return false;
+	foreach(id;e.freeIdentifiers){
+		if(!id.meaning) return null;
 		auto d=id.meaning;
 		while(d.splitFrom) d=d.splitFrom; // (into the scopes of the loop)
 		auto v=knownValueOf(d);
-		if(!v) return false;
-		if(auto p=subst.getPtr(id.id)){ if(!isEqual(*p,v,null)) return false; }
+		if(!v) return null;
+		if(auto p=subst.getPtr(id.id)){ if(!isEqual(*p,v,null)) return null; }
 		else subst[id.id]=v;
 	}
-	if(subst.length&&!foldable(cond,subst)) return false;
-	auto r=subst.length?cond.substitute(subst):cond;
-	return isTrue(r.eval());
+	if(subst.length&&!foldable(e,subst)) return null;
+	auto r=subst.length?e.substitute(subst):e;
+	return r.eval();
 }
 static if(language==silq)
-bool runsAtLeastOnce(ForExp fe){ // (a range of constants, see `markDecayedAtExit`)
+auto integerBeforeLoop(Expression e){ // (a constant, also with the known values of the versions before the loop, e.g., `k` after `k:=2`, as in the loops that the lowering splits, see `ast.looplowering.splitLoop`)
+	import util.maybe:none;
+	if(auto c=e.asIntegerConstant()) return c;
+	auto v=valueBeforeLoop(e);
+	return v?v.asIntegerConstant():none!ℤ;
+}
+static if(language==silq)
+bool runsAtLeastOnce(RepeatExp re){ // (see `integerBeforeLoop` and `markDecayedAtExit`)
+	auto num=integerBeforeLoop(re.num);
+	return num&&num.get()>0;
+}
+static if(language==silq)
+bool runsAtLeastOnce(ForExp fe){ // (a range of constants, see `integerBeforeLoop` and `markDecayedAtExit`)
 	auto r=fe.aggr.isRange();
-	if(!r||r.leftExclusive||r.step&&!isPositive(r.step)) return false;
-	auto left=r.left.asIntegerConstant(),right=r.right.asIntegerConstant();
+	if(!r||r.leftExclusive) return false;
+	if(r.step){
+		auto step=integerBeforeLoop(r.step);
+		if(!step||step.get()<=0) return false;
+	}
+	auto left=integerBeforeLoop(r.left),right=integerBeforeLoop(r.right);
 	if(!left||!right) return false;
 	return r.rightExclusive?left.get()<right.get():left.get()<=right.get();
 }
