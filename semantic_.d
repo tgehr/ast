@@ -3593,19 +3593,39 @@ auto integerBeforeLoop(Expression e){ // (a constant, also with the known values
 	return v?v.asIntegerConstant():none!ℤ;
 }
 static if(language==silq)
-bool runsAtLeastOnce(RepeatExp re){ // (see `integerBeforeLoop` and `markDecayedAtExit`)
-	auto num=integerBeforeLoop(re.num);
+imported!"util.maybe".Maybe!ℤ naturalLowerBound(Expression e){ // (of the value of a classical natural number, e.g., `1` for `m+1` with `m:!ℕ`)
+	import util.maybe:none,just;
+	if(auto c=e.asIntegerConstant()) return c;
+	if(!e.type||!e.type.isClassical()||!isSubtype(e.type,ℕt(true))) return none!ℤ;
+	if(auto ae=cast(AddExp)e){
+		auto l=naturalLowerBound(ae.e1),r=naturalLowerBound(ae.e2);
+		if(l&&r) return just(l.get()+r.get());
+	}else if(auto me=cast(MulExp)e){
+		auto l=naturalLowerBound(me.e1),r=naturalLowerBound(me.e2);
+		if(l&&r) return just(l.get()*r.get());
+	}
+	return just(ℤ(0));
+}
+static if(language==silq)
+auto lowerBoundBeforeLoop(Expression e){ // (see `naturalLowerBound`, also with the known values of the versions before the loop, see `valueBeforeLoop`, e.g., `2` for `k` after `k:=2`)
+	auto r=naturalLowerBound(e);
+	if(auto v=valueBeforeLoop(e)) if(auto w=naturalLowerBound(v)) if(!r||w.get()>r.get()) r=w;
+	return r;
+}
+static if(language==silq)
+bool runsAtLeastOnce(RepeatExp re){ // (e.g., `repeat m+1` with `m:!ℕ`, see `lowerBoundBeforeLoop` and `markDecayedAtExit`)
+	auto num=lowerBoundBeforeLoop(re.num);
 	return num&&num.get()>0;
 }
 static if(language==silq)
-bool runsAtLeastOnce(ForExp fe){ // (a range of constants, see `integerBeforeLoop` and `markDecayedAtExit`)
+bool runsAtLeastOnce(ForExp fe){ // (a range whose lower bound is a constant less than a lower bound of its upper bound, e.g., `0..m+1` with `m:!ℕ`, see `integerBeforeLoop`, `lowerBoundBeforeLoop` and `markDecayedAtExit`)
 	auto r=fe.aggr.isRange();
 	if(!r||r.leftExclusive) return false;
 	if(r.step){
 		auto step=integerBeforeLoop(r.step);
 		if(!step||step.get()<=0) return false;
 	}
-	auto left=integerBeforeLoop(r.left),right=integerBeforeLoop(r.right);
+	auto left=integerBeforeLoop(r.left),right=lowerBoundBeforeLoop(r.right);
 	if(!left||!right) return false;
 	return r.rightExclusive?left.get()<right.get():left.get()<=right.get();
 }
