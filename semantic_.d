@@ -3394,6 +3394,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		collectDefinitions(we.bdy);
 	}
 	bool condReported=false; // (the errors of the condition in an earlier iteration, which the next iterations do not report again)
+	static if(language==silq) bool firstCond=true,entered=false; // (`entered`: the condition holds before the loop, see `holdsBeforeLoop`)
 	// Setup the condition and body scope for one WhileExp iteration.
 	void setupWhileIter(BlockScope wesc,ref Expression ncond){
 		FunctionDef reason;
@@ -3406,6 +3407,10 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		}
 		condReported|=ncond.isSemError();
 		static if(language==silq){
+			if(firstCond){ // (the first iteration starts from the state before the loop)
+				firstCond=false;
+				entered=holdsBeforeLoop(ncond);
+			}
 			import ast.type:freeIdentifiers;
 			foreach(id;ncond.freeIdentifiers)
 				if(id.meaning&&id.meaning.name&&id.meaning.name.id !in redefined)
@@ -3444,6 +3449,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 				sc.note("variable declaration may be missing in while loop body", we.loc);
 		});
 	state.fixSplitMergeGraph(sc);
+	static if(language==silq) if(entered) markDecayedAtExit(sc,state);
 	auto fcond=we.cond.copy(cargs);
 	static if(language==silq) auto numLastUses=sc.lastUses.numAdded;
 	{
@@ -3548,6 +3554,25 @@ void markDecayedAtExit(Scope sc,ref FixedPointIterState state){ // (the classica
 		}
 		if(fromBody) vd.decayed=true;
 	}
+}
+static if(language==silq)
+bool holdsBeforeLoop(Expression cond){ // (the condition of a `while` loop, as the first iteration of its analysis evaluates it, is true with the known values of the versions before the loop, e.g., `c<2` after `c:=0`, so that the loop runs at least once, see `markDecayedAtExit`)
+	import ast.declaration:knownValueOf;
+	import ast.type:freeIdentifiers;
+	if(!cond.isSemCompleted()||hasBinders(cond)) return false;
+	MapSX!(Id,Expression) subst;
+	foreach(id;cond.freeIdentifiers){
+		if(!id.meaning) return false;
+		auto d=id.meaning;
+		while(d.splitFrom) d=d.splitFrom; // (into the scopes of the loop)
+		auto v=knownValueOf(d);
+		if(!v) return false;
+		if(auto p=subst.getPtr(id.id)){ if(!isEqual(*p,v,null)) return false; }
+		else subst[id.id]=v;
+	}
+	if(subst.length&&!foldable(cond,subst)) return false;
+	auto r=subst.length?cond.substitute(subst):cond;
+	return isTrue(r.eval());
 }
 static if(language==silq)
 bool runsAtLeastOnce(ForExp fe){ // (a range of constants, see `markDecayedAtExit`)
