@@ -2044,9 +2044,9 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	static if(language==silq){
 		foreach(b;only(ite.then,ite.othw)) b.blscope_.abortsOnEveryPath=b.blscope_.returnsBeforeContinuation=false; // (of an earlier analysis)
 		if(continued&&!quantumControl&&!sc.quantumControlled) (continued is ite.then?ite.othw:ite.then).blscope_.returnsBeforeContinuation=true; // (not under quantum control, where the code generator merges the paths that return with the others)
-		if(!continued&&!quantumControl&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks()) foreach(i,b;[ite.then,ite.othw]){ // (as below, before the analysis of the branches, for a branch that aborts by `assert(false)` on every path, see `BlockScope.abortsOnEveryPath`)
+		if(!continued&&!quantumControl&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks()) foreach(i,b;[ite.then,ite.othw]){ // (as below, before the analysis of the branches, for a branch that aborts by `assert(false)` on every path, see `BlockScope.abortsOnEveryPath`; also under quantum control, without returns, see `Scope.passesThrough`)
 			auto o=i?ite.then:ite.othw;
-			if(containsReturn(b)||!returnsOnEveryPath(b,true)||definitelyReturns(o)||containsReturn(o)&&insideLoopBody(sc)) continue;
+			if(containsReturn(b)||!returnsOnEveryPath(b,true)||definitelyReturns(o)||containsReturn(o)&&(insideLoopBody(sc)||sc.quantumControlled)) continue;
 			b.blscope_.abortsOnEveryPath=true;
 			break;
 		}

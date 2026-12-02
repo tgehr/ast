@@ -2804,7 +2804,7 @@ void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator sp
 		if(!sk||!sl) return false;
 		for(auto nsc=cast(NestedScope)sk;nsc;nsc=cast(NestedScope)nsc.parent){
 			auto bs=cast(BlockScope)nsc;
-			if(bs&&bs.isBranch&&bs.diverges&&!bs.quantumControlled&&!sl.isNestedIn(bs)) return true;
+			if(bs&&bs.isBranch&&bs.diverges&&(!bs.quantumControlled||Scope.passesThrough(bs))&&!sl.isNestedIn(bs)) return true;
 		}
 		return false;
 	}
@@ -2853,7 +2853,7 @@ void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator sp
 		static bool elsewhere(Scope s,Scope at){ // (in a branch that diverges, which does not contain `at`: nothing that runs after it on its paths, see `divergesBefore`)
 			for(auto nsc=cast(NestedScope)s;nsc;nsc=cast(NestedScope)nsc.parent){
 				auto bs=cast(BlockScope)nsc;
-				if(bs&&bs.isBranch&&bs.diverges&&!bs.quantumControlled&&!at.isNestedIn(bs)) return true;
+				if(bs&&bs.isBranch&&bs.diverges&&(!bs.quantumControlled||Scope.passesThrough(bs))&&!at.isNestedIn(bs)) return true;
 			}
 			return false;
 		}

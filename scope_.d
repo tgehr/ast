@@ -2836,7 +2836,7 @@ abstract class Scope{
 		bool diverged=false;
 		for(auto nsc=cast(NestedScope)cause.scope_;nsc;nsc=cast(NestedScope)nsc.parent){
 			auto continued=nsc.diverges&&continuedAfterDivergence(nsc);
-			if(diverged&&nsc.quantumControlled&&!continued) diverged=false; // (see `divergesWithin`)
+			if(diverged&&nsc.quantumControlled&&!continued&&!passesThrough(nsc)) diverged=false; // (see `divergesWithin`)
 			if(continued) diverged=true;
 			if(diverged) continue; // (the path of the consumption does not reach the merge)
 			auto bsc=cast(BlockScope)nsc;
@@ -2961,19 +2961,26 @@ abstract class Scope{
 		bool diverged=false;
 		for(;sc&&sc !is outer;sc=sc.parentScope()) if(auto nsc=cast(NestedScope)sc){
 			auto continued=nsc.diverges&&continuedAfterDivergence(nsc);
-			if(diverged&&nsc.quantumControlled&&!continued) diverged=false; // (the code generator splits the variables that the scopes under quantum control consume on all of their paths, see `continuedAfterDivergence`)
+			if(diverged&&nsc.quantumControlled&&!continued&&!passesThrough(nsc)) diverged=false; // (the code generator splits the variables that the scopes under quantum control consume on all of their paths, see `continuedAfterDivergence`, unless only paths that abort consume them, see `passesThrough`)
 			if(continued) diverged=true;
 		}
 		return diverged;
 	}
-	static bool continuedAfterDivergence(Scope sc){ // (where `sc` returns or aborts on all of its paths, the code after it continues the other paths, which its consumptions do not change: under quantum control, the code generator splits the variables that a conditional consumes on all of its paths, and merges them after it, see `implStmt(IteExp)` in hqir.d, unless `sc` is a branch of a quantum conditional, which then returns or aborts as a whole, or a branch of a classical conditional that returns on all of its paths, after which it continues the other branch, see `ItePartialReturn`)
+	static bool continuedAfterDivergence(Scope sc){ // (where `sc` returns or aborts on all of its paths, the code after it continues the other paths, which its consumptions do not change: under quantum control, the code generator splits the variables that a conditional consumes on all of its paths, and merges them after it, see `implStmt(IteExp)` in hqir.d, unless `sc` is a branch of a quantum conditional, which then returns or aborts as a whole, a branch of a classical conditional that returns on all of its paths, after which it continues the other branch, see `ItePartialReturn`, or a branch that aborts, see `passesThrough`)
 		static if(language==silq){
 			if(!sc.quantumControlled) return true;
 			auto bs=cast(BlockScope)sc;
 			auto ite=bs&&bs.isBranch?cast(IteExp)bs.conditional:null;
 			if(!ite||!ite.cond||!ite.cond.type) return false;
-			return !ite.cond.type.isClassical()||bs.returns;
+			return !ite.cond.type.isClassical()||bs.returns||passesThrough(bs);
 		}else return true;
+	}
+	static bool passesThrough(Scope sc){ // (`sc` is a branch of a conditional under quantum control whose branches do not return: the code generator does not split the variables that all of its branches keep on their paths that do not abort, as the paths that abort do not need their values, see `ScopeWriter.genSplit` in hqir.d, so that consumptions on those paths do not change the dependencies, as without quantum control)
+		static if(language==silq){
+			auto bs=cast(BlockScope)sc;
+			auto ite=bs&&bs.isBranch&&bs.quantumControlled?cast(IteExp)bs.conditional:null;
+			return ite&&ite.then&&ite.othw&&ite.then.blscope_&&ite.othw.blscope_&&!ite.then.blscope_.returnsOnSomePath&&!ite.othw.blscope_.returnsOnSomePath;
+		}else return false;
 	}
 	Declaration forgetting; // (a variable that is forgotten at a last use, see `LastUse.consume`: before the split into nested scopes that are being analyzed or merged, its dependency there does not include their consumptions, which the table already does, so they do not cancel the implicit `dup`s of the variables that depend on it; the nested scopes and the code after them check those, e.g., `e:=v1` for `v0:=X(dup(a)); t:=measure(v0); v1:=!v0; e:=v1; if k { a:=X(a); } else { u:=!v1; forget(u); }`; otherwise, if it is not recomputable, the variables that depend on it are not recomputable after the consumption that made it so, not after the forget, e.g., `v2` for `v1:=X(dup(v0)); v2:=dup(v1); x:=X(x); m1:=measure(v2); m2:=measure(v2);` with `v0:=X(dup(x))`)
 	private bool deferDupCancels(){
@@ -3345,7 +3352,7 @@ abstract class Scope{
 		SetX!Id keptLost; // (kept values whose own dependency a branch lost, as a value that it depends on was consumed there)
 		bool keptContinuation(NestedScope sc,Declaration sym,ref Dependencies deps){ // (the merged version has the value of the version from before the conditional, as all branches keep it, see `BlockScope.keptValues`, e.g., `a` for `if k { if l { x:=(a,true); assert(false); } }`: the values that depend on the versions of the branches depend on it, unless the uncomputations of the values that depend on it report a consumption, see `keptLost`)
 			auto bs=cast(BlockScope)sc;
-			if(!bs||quantumControl||scopes.length<2||sym.getId !in bs.keptValues||sym.getId in keptLost) return false; // (not for a quantum conditional, whose branches the code generator does not continue with the code after it, see `continuesBoth` in hqir.d)
+			if(!bs||quantumControl&&!passesThrough(bs)||scopes.length<2||sym.getId !in bs.keptValues||sym.getId in keptLost) return false; // (not for a quantum conditional, whose branches the code generator does not continue with the code after it, see `continuesBoth` in hqir.d, unless it does not split the variable, see `passesThrough`)
 			if(deps.mentioning(sym).length) foreach(m;mergingScopes) if(auto mb=cast(BlockScope)m) mb.keptContinued=true;
 			return true;
 		}
@@ -3740,8 +3747,9 @@ abstract class Scope{
 			auto vd=cast(VarDecl)sym;
 			if(vd&&vd.vtype&&vd.scope_ is this) vd.vtype=vd.vtype.substitute(mergeTypeSubst);
 		}
-		static if(language==silq) if(scopes.length==1&&!continued){ // (versions merged after branches that diverge do not depend on each other, as for merges of several branches: the backend uncomputes a value right after its last use, here its merge, which comes after the splits of the others, e.g., of `x` for `o:=dup(x)` in `if c { y:=x&o; forget(y); assert(false); } forget(o);`)
-			auto merged=producedOuter[numProducedOuter..$];
+		static if(language==silq) if(scopes.length==1&&!continued){ // (versions merged after branches that diverge do not depend on each other, as for merges of several branches: the backend uncomputes a value right after its last use, here its merge, which comes after the splits of the others, e.g., of `x` for `o:=dup(x)` in `if c { y:=x&o; forget(y); assert(false); } forget(o);`; not the versions that the code generator does not split, see `passesThrough`)
+			auto bs0=cast(BlockScope)scopes[0];
+			auto merged=producedOuter[numProducedOuter..$].filter!(m=>!(bs0&&passesThrough(bs0)&&m.getId in bs0.keptValues)).array;
 			foreach(m;merged) if(dependencyTracked(m)){
 				auto dep=getDependency(m).dup;
 				foreach(i;0..merged.length){
@@ -4962,7 +4970,7 @@ class NestedScope: Scope{
 		if(remove){
 			assert(odecl is ndecl);
 			auto bs=cast(BlockScope)this;
-			auto divergingPath=(diverges||LastUse.isBranch(this)&&(bs&&(bs.abortsOnEveryPath||bs.returnsBeforeContinuation)||onDivergingPath))&&(!quantumControlled||diverges&&continuedAfterDivergence(this)); // (the consumption is on a path that does not reach the end of this branch, also in a nested conditional, e.g., `x:=(a,true)` in `if l { if m { x:=(a,true); assert(false); } }`)
+			auto divergingPath=(diverges||LastUse.isBranch(this)&&(bs&&(bs.abortsOnEveryPath||bs.returnsBeforeContinuation)||onDivergingPath))&&(!quantumControlled||diverges&&continuedAfterDivergence(this)||passesThrough(this)); // (the consumption is on a path that does not reach the end of this branch, also in a nested conditional, e.g., `x:=(a,true)` in `if l { if m { x:=(a,true); assert(false); } }`)
 			Declaration consumeInParent(){
 				auto prev=parent.consumedOnDivergingPath;
 				parent.consumedOnDivergingPath=divergingPath;
@@ -5441,7 +5449,7 @@ class BlockScope: NestedScope{
 	bool returningConditional=false; // (in a loop body, a branch of the conditional returns on some path, and the code after the conditional does not continue the other branch: a `return` does not end the branch, see `dropsClassicalAtReturn`)
 	bool loweredReturns=false; // (`returningConditional`, but not in the body of a `do`-`while` loop: `--remove-loops` lowers the returns to assignments of the result, of a flag and of dummy values for what they consume, so that the branches reach the merge, see `erpLoopExplicit`)
 	bool returnsOnSomePath=false; // (no eager merges, see `eagerIds` in `Scope.merge`)
-	bool abortsOnEveryPath=false; // (by `assert(false)`, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`: its consumptions of variables from outside do not change the dependencies in the other branch, as at its abort, see `splitForDivergingSibling`)
+	bool abortsOnEveryPath=false; // (by `assert(false)`, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`, or under quantum control, where the code generator does not split what only it consumes, see `Scope.passesThrough`: its consumptions of variables from outside do not change the dependencies in the other branch, as at its abort, see `splitForDivergingSibling`)
 	bool returnsBeforeContinuation=false; // (on every path, under classical control, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`: as for `abortsOnEveryPath`, its consumptions of variables from outside do not change the dependencies in the other branch)
 	bool returningBeforeContinuation=false; // (it returns on every path, or aborts on every path, see `ast.semantic_.statementSemanticImpl(IteExp)`, and the code after the conditional continues the other branch, see `NestedScope.continuedLog`; or a loop body that aborts on every path, see `ast.semantic_.finalizeLoopIteration`)
 	bool returns=false; // (on every path, see `returnsOnEveryPath`)
