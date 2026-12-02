@@ -5106,8 +5106,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	auto retName=mk!Identifier(loop.loc,freshName());
 	auto bargs=cargsDefault;
 	static if(isDoWhile&&language==silq){
-		auto snapshotCopies=new Expression[](snapshots.length);
-		if(snapshots.length) bargs.postCopy=(Expression src,Expression cpy){ foreach(k,x;snapshots) if(x.stm is src) snapshotCopies[k]=cpy; };
+		auto snapshotCopies=new Expression[](snapshots.length),callCopies=new Expression[](snapshots.length);
+		if(snapshots.length) bargs.postCopy=(Expression src,Expression cpy){
+			foreach(k,x;snapshots){
+				if(x.stm is src) snapshotCopies[k]=cpy;
+				if(x.call is src) callCopies[k]=cpy;
+			}
+		};
 	}
 	auto nbdy=loop.bdy.copy(bargs);
 	if(dropped.length) nbdy.s=withoutForgets(nbdy.s,dropped,false);
@@ -5115,8 +5120,14 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	// them, so that nested loops are in the same block as the statements after them and can take continuations)
 	nbdy.s=flattenStatementBlocks(nbdy.s);
 	nbdy.s=reachableStatements(nbdy.s); // (the analysis of the loop checked the others; in the function, a `return` in a branch drops the classical variables from outside, which the code after it cannot use, see `Scope.hiddenAfterReturn`)
-	static if(isDoWhile&&language==silq) foreach(k,x;snapshots){ // (see `ExitDefinitions.snapshot`)
-		auto value=mk!CallExp(loop.loc,mk!Identifier(loop.loc,Id.s!"dup"),mk!Identifier(loop.loc,x.var),false,false);
+	static if(isDoWhile&&language==silq) foreach(k,x;snapshots){ // (see `ExitDefinitions.snapshot` and `ExitDefinitions.extracted`)
+		Expression value;
+		if(x.call){
+			auto cc=cast(CallExp)callCopies[k];
+			if(!cc) continue;
+			value=x.call.copy(cargsDefault);
+			ExitDefinitions.keepResult(cc,x.name);
+		}else value=mk!CallExp(loop.loc,mk!Identifier(loop.loc,Id.s!"dup"),mk!Identifier(loop.loc,x.var),false,false);
 		auto keep=mk!DefineExp(loop.loc,mk!Identifier(loop.loc,x.name),value);
 		if(snapshotCopies[k]) insertStatement(nbdy,snapshotCopies[k],keep,x.after);
 	}
@@ -5738,11 +5749,12 @@ private bool insertStatement(Expression root,Expression target,Expression stm,bo
 	return done;
 }
 static if(language==silq)
-struct ExitSnapshot{ // (a copy of the value of a classical variable that the lowering of a `do`-`while` loop keeps before or after a statement of the body, for a definition that it computes again after the loop, see `ExitDefinitions.snapshot`)
+struct ExitSnapshot{ // (a copy of the value of a classical variable that the lowering of a `do`-`while` loop keeps before or after a statement of the body, for a definition that it computes again after the loop, see `ExitDefinitions.snapshot`, or the result of a call of the statement that it evaluates before the statement, see `ExitDefinitions.extracted`)
 	Expression stm;
 	bool after;
 	Id var,name;
 	Expression type;
+	CallExp call;
 }
 static if(language==silq)
 private final class ExitDefinitions{
@@ -5754,13 +5766,13 @@ private final class ExitDefinitions{
 	MapSX!(Id,Declaration) exitDecls;
 	SetX!Id[] laterAt; // (names that the rest of the body after each statement or the condition change)
 	MapSX!(Id,Id)[] witnessAt; // (witnesses of the decays after each statement of variables that do not change in between, which have their values at the statement)
-	SetX!Id[] decayedAt; // (names that those decays define)
 	SetX!Id* paramNames,changed,recomputed; // (of the outermost loop, see `liftedExitDefinitions`)
 	bool keepsSnapshots; // (of the outermost loop, see `snapshot`)
 	ExitSnapshot[] snapshots;
 	static struct Entry{ ExitDefinitions ctx; size_t k; } // (a definition of a body that is computed again for others, see `chainDefinition`)
 	bool[size_t] entryOk;
 	Id[Id][size_t] renamesAt;
+	Q!(CallExp,Id)[][size_t] callsAt; // (the calls whose results the definitions read from copies, see `extracted`)
 	Entry[][size_t] chainAt;
 	Id[size_t] freshOf;
 	ExitDefinitions[size_t] inners;
@@ -5773,19 +5785,16 @@ private final class ExitDefinitions{
 		stms=continuing(flattenStatementBlocks(loop.bdy.s.dup));
 		laterAt=new SetX!Id[](stms.length);
 		witnessAt=new MapSX!(Id,Id)[](stms.length);
-		decayedAt=new SetX!Id[](stms.length);
-		SetX!Id later,decayed;
+		SetX!Id later;
 		MapSX!(Id,Id) witnessOf;
 		writes(loop.cond,later);
 		foreach_reverse(i,st;stms){
 			laterAt[i]=later.dup;
 			witnessAt[i]=witnessOf.dup;
-			decayedAt[i]=decayed.dup;
 			Id var;
 			auto w=decayWitness(st,var);
 			if(w!=Id.init){
 				witnessOf[var]=w;
-				writes(st,decayed);
 				continue;
 			}
 			SetX!Id changes;
@@ -5891,8 +5900,11 @@ private final class ExitDefinitions{
 		root.snapshots~=r;
 		return r.name;
 	}
-	bool readsAvailable(size_t i,Id name,Expression value,ref Id[Id] renames,ref Entry[] chain){ // (whether the values that `value` of `stms[i]` reads are available after the outermost loop, see `available`)
+	bool readsAvailable(size_t i,Id name,Expression value,ref Id[Id] renames,ref Entry[] chain,Q!(CallExp,Id)[] calls=null){ // (whether the values that `value` of `stms[i]` reads are available after the outermost loop, see `available`, besides those that `calls` read, see `extracted`)
+		SetX!Expression inCalls;
+		foreach(c;calls) visitStm(c[0],(Expression y){ inCalls.insert(y); });
 		foreach(fv;value.freeIdentifiers){
+			if(fv in inCalls) continue;
 			if(fv.meaning&&fv.meaning.isToplevelDeclaration()) continue;
 			auto v=varName(fv);
 			if(v in renames) continue;
@@ -5917,22 +5929,85 @@ private final class ExitDefinitions{
 		}
 		return Entry.init;
 	}
-	Entry entry(size_t k){ // (`stms[k]` as a definition that is computed again for others: it performs only `qfree` calls and reads values that are available, see `readsAvailable`)
+	Entry entry(size_t k){ // (`stms[k]` as a definition that is computed again for others: it performs only `qfree` calls, besides calls whose results the function keeps, see `extracted`, and reads values that are available, see `readsAvailable`)
 		if(auto ok=k in entryOk) return *ok?Entry(this,k):Entry.init;
 		auto de=cast(DefineExp)stms[k];
+		auto v=varName(cast(Identifier)de.e1);
 		Id[Id] renames;
 		Entry[] chain;
-		bool ok=!de.decay&&!de.witnesses.length&&hasOnlyQfreeCalls(de.e2)&&readsAvailable(k,varName(cast(Identifier)de.e1),de.e2,renames,chain);
+		Q!(CallExp,Id)[] calls;
+		bool ok=!de.decay&&!de.witnesses.length;
+		if(ok&&!(hasOnlyQfreeCalls(de.e2)&&readsAvailable(k,v,de.e2,renames,chain))){
+			renames=null;
+			chain=null;
+			calls=extracted(k,de.e2);
+			ok=calls.length&&readsAvailable(k,v,de.e2,renames,chain,calls);
+		}
 		entryOk[k]=ok;
 		if(!ok) return Entry.init;
 		renamesAt[k]=renames;
 		chainAt[k]=chain;
+		if(calls.length) callsAt[k]=calls;
 		freshOf[k]=freshName();
 		return Entry(this,k);
 	}
-	static Expression chainedValue(Expression value,Id[Id] renames,Entry[] chain){ // (`let{ x₁:=…; … } in value`: the copies of the definitions that `value` needs, in the order in which the loops run them, and of `value`, renamed, see `available`)
+	Q!(CallExp,Id)[] extracted(size_t i,Expression value){ // (the calls of `value` of `stms[i]` that are not `qfree` and have classical results of types without free variables, which the function of the outermost loop evaluates before the statement and keeps, if the rest of `value` performs only `qfree` calls and they do not consume what the rest reads, with the names of the copies, e.g., `measure(H(0:𝔹))` in `x:=vector(n,measure(H(0:𝔹)):𝔹)`; `null` if not possible)
+		auto root=this;
+		while(root.parent) root=root.parent;
+		if(!root.keepsSnapshots) return null;
+		CallExp[] calls;
+		bool ok=true;
+		void rec(Expression e){
+			if(!ok||cast(FunctionDef)e||cast(LambdaExp)e) return;
+			if(auto ce=cast(CallExp)e) if(auto ft=cast(ProductTy)ce.e.type) if(ft.annotation<Annotation.qfree){
+				auto t=ce.type;
+				if(!t||!t.isClassical()||cast(FunTy)t||isTypeTy(t)||isQNumeric(t)||t.freeIdentifiers.any!(x=>true)) ok=false;
+				else calls~=ce;
+				return;
+			}
+			if(auto vfe=cast(VectorForExp)e) if(vfe.fd) if(auto ft=cast(ProductTy)typeForDecl(vfe.fd)) if(ft.annotation<Annotation.qfree){ ok=false; return; }
+			foreach(c;e.components) rec(c);
+		}
+		rec(value);
+		if(!ok||!calls.length) return null;
+		SetX!Expression inCalls,free;
+		SetX!Id consumed;
+		foreach(fv;value.freeIdentifiers) free.insert(fv);
+		foreach(ce;calls) visitStm(ce,(Expression y){
+			inCalls.insert(y);
+			if(auto id=cast(Identifier)y){
+				if(id.type&&!id.type.isClassical()&&!id.constLookup&&!id.implicitDup) consumed.insert(varName(id));
+				if(id.meaning&&!id.meaning.isToplevelDeclaration()&&id !in free) ok=false; // (bound within the statement, e.g., by a `let` expression)
+			}
+		});
+		visitStm(value,(Expression x){ if(auto id=cast(Identifier)x) if(x !in inCalls&&varName(id) in consumed) ok=false; });
+		if(!ok) return null;
+		Q!(CallExp,Id)[] r;
+		foreach(ce;calls){
+			auto name=freshName();
+			root.snapshots~=ExitSnapshot(stms[i],false,Id.init,name,ce.type,ce);
+			r~=q(ce,name);
+		}
+		return r;
+	}
+	static Expression copyOf(Expression e,Id[Id] renames,Q!(CallExp,Id)[] calls){ // (renamed, with copies of results of calls, see `extracted`)
 		Expression.CopyArgs rargs;
 		rargs.analyzedLambdas=true; // (see `lowerLoopImpl`)
+		auto copies=new Expression[](calls.length);
+		if(calls.length) rargs.postCopy=(Expression src,Expression cpy){ foreach(k,c;calls) if(c[0] is src) copies[k]=cpy; };
+		auto r=e.copy(rargs);
+		foreach(k,c;calls) if(auto cc=cast(CallExp)copies[k]) keepResult(cc,c[1]);
+		return renameVariables(r,renames);
+	}
+	static void keepResult(CallExp cc,Id name){ // (the copy of a call reads the copy of its result instead, see `extracted`)
+		cc.e=new Identifier(Id.s!"dup");
+		cc.e.loc=cc.loc;
+		cc.arg=new Identifier(name);
+		cc.arg.loc=cc.loc;
+		cc.isSquare=false;
+		cc.isClassical_=false;
+	}
+	static Expression chainedValue(Expression value,Id[Id] renames,Entry[] chain,Q!(CallExp,Id)[] calls=null){ // (`let{ x₁:=…; … } in value`: the copies of the definitions that `value` needs, in the order in which the loops run them, and of `value`, renamed, see `available`)
 		Entry[] all;
 		void add(Entry e){
 			if(all.canFind(e)) return;
@@ -5944,11 +6019,11 @@ private final class ExitDefinitions{
 		Expression[] defs;
 		foreach(e;all){
 			auto de=cast(DefineExp)e.ctx.stms[e.k];
-			auto d=new DefineExp(new Identifier(e.ctx.freshOf[e.k]),renameVariables(de.e2.copy(rargs),e.ctx.renamesAt[e.k]));
+			auto d=new DefineExp(new Identifier(e.ctx.freshOf[e.k]),copyOf(de.e2,e.ctx.renamesAt[e.k],e.ctx.callsAt.get(e.k,null)));
 			d.loc=d.e1.loc=de.loc;
 			defs~=d;
 		}
-		auto rv=renameVariables(value.copy(rargs),renames);
+		auto rv=copyOf(value,renames,calls);
 		if(!defs.length) return rv;
 		auto le=new LetExp(new CompoundExp(defs),rv);
 		le.loc=le.s.loc=value.loc;
@@ -5982,14 +6057,20 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 		if(!ok) return;
 		Id[Id] renames;
 		Entry[] chain;
-		if(!at.ctx.readsAvailable(at.k,name,value,renames,chain)) return;
-		if((at.ctx !is top||renames.length||chain.length||name in top.decayedAt[i]||value.freeIdentifiers.any!(fv=>varName(fv) in top.decayedAt[i]))&&!hasOnlyQfreeCalls(value)) return; // (one that needs the decays or that an inner loop defines computes the same value again only if it performs only `qfree` calls, e.g., not `y:=vector(n,measure(H(0:𝔹)):𝔹)`)
-		if(at.ctx !is top||renames.length||chain.length){
+		Q!(CallExp,Id)[] calls;
+		if(!at.ctx.readsAvailable(at.k,name,value,renames,chain)||!hasOnlyQfreeCalls(value)){ // (it computes the same value again only if it performs only `qfree` calls, e.g., not `y:=vector(2,measure(H(0:𝔹)):𝔹)`, unless the function of the loop keeps the results of the others, see `ExitDefinitions.extracted`)
+			if(cast(FunctionDef)value) return;
+			renames=null;
+			chain=null;
+			calls=at.ctx.extracted(at.k,value);
+			if(!calls.length||!at.ctx.readsAvailable(at.k,name,value,renames,chain,calls)) return;
+		}
+		if(at.ctx !is top||renames.length||chain.length||calls.length){
 			if(auto fd=cast(FunctionDef)value){
 				import ast.reverse:functionValue;
 				value=functionValue(fd,true); // (see below)
 			}
-			value=ExitDefinitions.chainedValue(value,renames,chain);
+			value=ExitDefinitions.chainedValue(value,renames,chain,calls);
 		}
 		if(auto fd=cast(FunctionDef)value) if(!namesOnly){
 			import ast.reverse:functionValue;
