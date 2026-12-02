@@ -2344,6 +2344,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		bool openedArray; // (the definition that this one is a copy of opened an array, see `ast.semantic_.openedAsArray`)
 		static if(op==Tok!":=") bool decays; // (the variable that it defines has the value of a version that a decay defines, see `VarDecl.decayed`, e.g., after a `do`-`while` loop that `--remove-loops` lowers)
 		static if(op==Tok!":=") bool decay; // (a decay, see `ast.semantic_.decayTypeMentions`: the analysis of a copy, e.g., in a lowered loop, marks the versions that it defines as decayed, as the decay does)
+		static if(op==Tok!":=") Id decayOf; // (of a decay: the variable whose update it is for, whose value before the update its witness is, see `ast.semantic_.decayDependents`)
 		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
 		static if(op==Tok!":=") bool[] carriedWitnesses; // (the witnesses of `witnessNames` that are variables of the program that a lowered loop carries, not `const` temporaries)
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
@@ -2385,6 +2386,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 				r.constLocal=constLocal;
 				r.decays=decays;
 				r.decay=decay;
+				r.decayOf=decayOf;
 				r.carriedWitnesses=carriedWitnesses;
 				r.exitWitnesses=exitWitnesses;
 				r.exitWitnessesCarried=exitWitnessesCarried;

@@ -3816,70 +3816,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		return setLoc(new CatAssignExp(mkId(logs[li].name),setLoc(new VectorExp([e]))));
 	}
 	CompoundExp block(Expression[] s){ return setLoc(new CompoundExp(s)); }
-	void renameItrans(Expression c,Id[Id] names){
-		walkShallow(c,(Expression x){
-			if(auto we=cast(WithExp)x) if(we.itrans)
-				walkShallow(we.itrans,(Expression y){
-					if(auto le=cast(LambdaExp)y) updateLambdaDefinition(le); // (as in the copy itself: later copies are made from the renamed definition)
-					if(auto id=cast(Identifier)y) if(auto t=id.id in names) id.id=*t;
-				});
-		});
-	}
-	void renameSkipped(Expression c,Id[Id] names){
-		void ren(Expression y){
-			visitStm(y,(Expression z){
-				if(auto id=cast(Identifier)z) if(auto t=id.id in names) id.id=*t;
-			});
-		}
-		walkShallow(c,(Expression x){
-			if(auto tae=cast(TypeAnnotationExp)x) ren(tae.t);
-			else if(auto ce=cast(CallExp)x) if(ce.isSquare) ren(ce.arg);
-		});
-	}
-	// (renames variables in the copy `c`)
-	Expression rename(Expression c,Id[Id] names){
-		if(!names.length) return c;
-		import ast.substitute:statementFreeVarsImpl,functionDefFreeVarsImpl;
-		statementFreeVarsImpl(c,(Identifier y){
-			if(auto t=y.id in names) y.id=*t;
-			return 0;
-		});
-		void renameNested(FunctionDef fd){ // (nested functions can refer to definitions of `c`, e.g., to a local function of a loop body)
-			if(fd.name) if(auto t=fd.name.id in names) fd.name.id=*t;
-			functionDefFreeVarsImpl(fd,(Identifier y){
-				if(auto t=y.id in names) y.id=*t;
-				return 0;
-			});
-		}
-		walkShallow(c,(Expression x){
-			if(auto fd=cast(FunctionDef)x){
-				renameNested(fd);
-				if(fd.body_) updateLambdaDefinitions(fd.body_);
-			}
-			if(auto le=cast(LambdaExp)x){
-				renameNested(le.fd);
-				updateLambdaDefinition(le);
-			}
-			if(auto id=cast(Identifier)x) if(auto t=id.id in names) id.id=*t;
-			if(auto le=cast(LetExp)x) if(le.isForward(true)){ // (its definition is not a component)
-				auto id=cast(Identifier)le.e,did=cast(Identifier)(cast(DefineExp)le.s.s[0]).e1;
-				if(auto t=id.id in names) id.id=did.id=*t;
-			}
-			static if(language==silq){ // (the witnesses that the copies declare, see `ast.semantic_.openUnions`)
-				Id[] renamed(Id[] ids){ return ids.any!(w=>w in names)?ids.map!(w=>names.get(w,w)).array:ids; }
-				if(auto de=cast(DefineExp)x) de.witnessNames=renamed(de.witnessNames);
-				if(auto ae=cast(AssignExp)x) ae.witnessNames=renamed(ae.witnessNames);
-				if(auto oe=cast(OpenExp)x) oe.witnessNames=renamed(oe.witnessNames);
-				if(auto ite=cast(IteExp)x){ // (the witnesses that its merge declares and their merged variables, see `ast.scope_.Scope.mergeWitnesses`)
-					ite.mergeWitnessNames=renamed(ite.mergeWitnessNames);
-					ite.mergeWitnessVars=renamed(ite.mergeWitnessVars);
-				}
-			}
-		});
-		renameItrans(c,names);
-		renameSkipped(c,names);
-		return c;
-	}
+	Expression rename(Expression c,Id[Id] names){ return renameVariables(c,names); }
 	Expression cp(Expression o,Id[Id] names){ return rename(o.copy(),names); }
 	// copy of `o` with the extracted `calls` replaced by the values of `temps`
 	Expression cpX(Expression o,CallExp[] calls,Id[] temps,Id[Id] names){
@@ -5711,16 +5648,118 @@ bool hasLoopWithReturn(Expression e,bool exiting=false){ // (`exiting`: one that
 	});
 	return r;
 }
-// Lifted definitions of the body of a `do`-`while` loop that are available after it and that read only values that are available
-// after it as well, which the rest of the body and the condition do not change: they are computed again after the recursive function
-// returns instead of being returned (the result of the function is not lifted)
+// (renames the variables `names` in the copy `c` of analyzed code, also in its nested functions, the inverses of its `with` statements, its types and the witnesses that it declares)
+private Expression renameVariables(Expression c,Id[Id] names){
+	if(!names.length) return c;
+	import ast.substitute:statementFreeVarsImpl,functionDefFreeVarsImpl;
+	statementFreeVarsImpl(c,(Identifier y){
+		if(auto t=y.id in names) y.id=*t;
+		return 0;
+	});
+	void renameNested(FunctionDef fd){ // (nested functions can refer to definitions of `c`, e.g., to a local function of a loop body)
+		if(fd.name) if(auto t=fd.name.id in names) fd.name.id=*t;
+		functionDefFreeVarsImpl(fd,(Identifier y){
+			if(auto t=y.id in names) y.id=*t;
+			return 0;
+		});
+	}
+	walkShallow(c,(Expression x){
+		if(auto fd=cast(FunctionDef)x){
+			renameNested(fd);
+			if(fd.body_) updateLambdaDefinitions(fd.body_);
+		}
+		if(auto le=cast(LambdaExp)x){
+			renameNested(le.fd);
+			updateLambdaDefinition(le);
+		}
+		if(auto id=cast(Identifier)x) if(auto t=id.id in names) id.id=*t;
+		if(auto le=cast(LetExp)x) if(le.isForward(true)){ // (its definition is not a component)
+			auto id=cast(Identifier)le.e,did=cast(Identifier)(cast(DefineExp)le.s.s[0]).e1;
+			if(auto t=id.id in names) id.id=did.id=*t;
+		}
+		static if(language==silq){ // (the witnesses that the copies declare, see `ast.semantic_.openUnions`)
+			Id[] renamed(Id[] ids){ return ids.any!(w=>w in names)?ids.map!(w=>names.get(w,w)).array:ids; }
+			if(auto de=cast(DefineExp)x) de.witnessNames=renamed(de.witnessNames);
+			if(auto ae=cast(AssignExp)x) ae.witnessNames=renamed(ae.witnessNames);
+			if(auto oe=cast(OpenExp)x) oe.witnessNames=renamed(oe.witnessNames);
+			if(auto ite=cast(IteExp)x){ // (the witnesses that its merge declares and their merged variables, see `ast.scope_.Scope.mergeWitnesses`)
+				ite.mergeWitnessNames=renamed(ite.mergeWitnessNames);
+				ite.mergeWitnessVars=renamed(ite.mergeWitnessVars);
+			}
+		}
+	});
+	walkShallow(c,(Expression x){ // (the inverses of `with` statements)
+		if(auto we=cast(WithExp)x) if(we.itrans)
+			walkShallow(we.itrans,(Expression y){
+				if(auto le=cast(LambdaExp)y) updateLambdaDefinition(le); // (as in the copy itself: later copies are made from the renamed definition)
+				if(auto id=cast(Identifier)y) if(auto t=id.id in names) id.id=*t;
+			});
+	});
+	void ren(Expression y){
+		visitStm(y,(Expression z){
+			if(auto id=cast(Identifier)z) if(auto t=id.id in names) id.id=*t;
+		});
+	}
+	walkShallow(c,(Expression x){ // (types)
+		if(auto tae=cast(TypeAnnotationExp)x) ren(tae.t);
+		else if(auto ce=cast(CallExp)x) if(ce.isSquare) ren(ce.arg);
+	});
+	return c;
+}
+// (the definitions of the body of a `do`-`while` loop that are available after it, see `liftedExitDefinitions`: for an inner loop
+// of the body of an enclosing one, `parent`, the values that are available after it are available after the enclosing loop as
+// the enclosing body has them after it, statement `index`)
 static if(language==silq)
-Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id paramNames,ref SetX!Id changed,SetX!Id* movedNames=null,bool namesOnly=false,SetX!Id* recomputed=null){ // (`namesOnly`: the values of function definitions are not converted; the definition, if it is not a function definition, e.g., for the witnesses of the values that it opens; `recomputed`: the definitions that the lowering of a recomputation of loop slicing computes again, which reads the other classical values from its logs, see `sliceLoop`)
-	Q!(Id,Expression,DefineExp)[] r;
-	auto xsc=loop.exitScope;
+private final class ExitDefinitions{
+	DoWhileExp loop;
+	ExitDefinitions parent;
+	size_t index;
+	size_t[] path; // (the indices of the statements of the enclosing bodies, which order the definitions that are computed again)
+	Expression[] stms;
 	MapSX!(Id,Declaration) exitDecls;
-	foreach(d;xsc.mergedVars) if(d.mergedInto.name) exitDecls[d.mergedInto.name.id]=d.mergedInto;
-	Expression[] continuing(Expression[] stms){ // (the statements of a branch whose other branch diverges run whenever the body continues after the `if`)
+	SetX!Id[] laterAt; // (names that the rest of the body after each statement or the condition change)
+	MapSX!(Id,Id)[] witnessAt; // (witnesses of the decays after each statement of variables that do not change in between, which have their values at the statement)
+	SetX!Id[] decayedAt; // (names that those decays define)
+	SetX!Id* paramNames,changed,recomputed; // (of the outermost loop, see `liftedExitDefinitions`)
+	static struct Entry{ ExitDefinitions ctx; size_t k; } // (a definition of a body that is computed again for others, see `chainDefinition`)
+	bool[size_t] entryOk;
+	Id[Id][size_t] renamesAt;
+	Entry[][size_t] chainAt;
+	Id[size_t] freshOf;
+	ExitDefinitions[size_t] inners;
+	this(DoWhileExp loop,ExitDefinitions parent,size_t index){
+		this.loop=loop;
+		this.parent=parent;
+		this.index=index;
+		if(parent) path=parent.path~index;
+		foreach(d;loop.exitScope.mergedVars) if(d.mergedInto.name) exitDecls[d.mergedInto.name.id]=d.mergedInto;
+		stms=continuing(flattenStatementBlocks(loop.bdy.s.dup));
+		laterAt=new SetX!Id[](stms.length);
+		witnessAt=new MapSX!(Id,Id)[](stms.length);
+		decayedAt=new SetX!Id[](stms.length);
+		SetX!Id later,decayed;
+		MapSX!(Id,Id) witnessOf;
+		writes(loop.cond,later);
+		foreach_reverse(i,st;stms){
+			laterAt[i]=later.dup;
+			witnessAt[i]=witnessOf.dup;
+			decayedAt[i]=decayed.dup;
+			Id var;
+			auto w=decayWitness(st,var);
+			if(w!=Id.init){
+				witnessOf[var]=w;
+				writes(st,decayed);
+				continue;
+			}
+			SetX!Id changes;
+			writes(st,changes);
+			foreach(x;changes){
+				later.insert(x);
+				witnessOf.remove(x);
+			}
+		}
+	}
+	static Expression[] continuing(Expression[] stms){ // (the statements of a branch whose other branch diverges run whenever the body continues after the `if`)
 		Expression[] r;
 		foreach(x;stms){
 			if(auto ite=cast(IteExp)x) if(ite.othw){
@@ -5735,60 +5774,200 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 		}
 		return r;
 	}
-	auto stms=continuing(flattenStatementBlocks(loop.bdy.s.dup));
-	SetX!Id later; // (names that the rest of the body or the condition change)
-	void writes(Expression e){
+	static void writes(Expression e,ref SetX!Id changes){ // (names that `e` changes)
 		void lhs(Expression l){
-			visitStm(l,(Expression y){ if(auto id=cast(Identifier)y) later.insert(varName(id)); });
+			visitStm(l,(Expression y){ if(auto id=cast(Identifier)y) changes.insert(varName(id)); });
 		}
 		visitStm(e,(Expression x){
 			if(auto de=cast(DefineExp)x) lhs(de.e1);
 			else if(auto ae=cast(AAssignExp)x) lhs(ae.e1);
 			else if(auto fe=cast(ForgetExp)x) lhs(fe.var);
-			else if(auto we=cast(WithExp)x){ if(we.itrans) writes(we.itrans); } // (e.g., a component replacement)
-			else if(auto id=cast(Identifier)x) if(id.type&&!id.type.isClassical()&&!id.constLookup&&!id.implicitDup) later.insert(varName(id));
+			else if(auto we=cast(WithExp)x){ if(we.itrans) writes(we.itrans,changes); } // (e.g., a component replacement)
+			else if(auto id=cast(Identifier)x) if(id.type&&!id.type.isClassical()&&!id.constLookup&&!id.implicitDup) changes.insert(varName(id));
 		});
 	}
-	writes(loop.cond);
-	foreach_reverse(i,st;stms){
-		scope(exit) writes(st);
-		Id name;
-		Expression value;
-		DefineExp def;
-		if(auto de=cast(DefineExp)st){
-			auto id=cast(Identifier)de.e1;
-			if(!id||!id.meaning) continue;
-			name=varName(id);
-			value=de.e2;
-			def=de;
-		}else if(auto fd=cast(FunctionDef)st){
-			if(!fd.name||fd.isSemError()) continue;
-			name=fd.name.id;
-			value=fd;
-		}else continue;
-		auto decl=exitDecls.get(name,null);
-		if(!decl||name in paramNames&&!(movedNames&&name in *movedNames)||name in later||r.canFind!(x=>x[0]==name)) continue; // (a carried variable as well: its version at the exit is the definition)
-		auto type=typeForDecl(decl);
-		if(!type) continue;
-		bool typeValue=isTypeTy(type)||isQNumeric(type); // (a use needs the value, e.g., `x coerce a` with `a:=𝔹^n`)
-		bool dependentFunction=cast(FunTy)type&&!weakenedExitType(type,changed)&&(type.isClassical()||sc.dependencyTracked(decl)&&!sc.getDependency(decl).isTop); // (its type cannot be expressed in the result of the function; a quantum one is forgotten in the function, e.g., `def g()⇒dup(x)` for `x:𝔹^n`)
-		if(!typeValue&&!dependentFunction&&(type.isClassical()||!sc.dependencyTracked(decl)||sc.getDependency(decl).isTop)) continue;
-		if(cast(FunctionDef)value&&!dependentFunction&&type.isClassical()) continue; // (one that captures quantum values is computed again, as a closure is, e.g., `def g()qfree⇒dup(x)` for `x:=vector(2,1:𝔹)`)
-		bool ok=true;
-		visitStm(loop.cond,(Expression x){ if(auto cid=cast(Identifier)x) if(varName(cid)==name) ok=false; });
+	static Id decayWitness(Expression st,out Id var){ // (of a decay for an update of `var`, which changes the types of the values that it defines, but not the values: its witness has the value of `var` before the update, see `DefineExp.decayOf`)
+		auto de=cast(DefineExp)st;
+		if(!de||!de.decay||de.decayOf==Id.init||de.witnesses.length!=1||!de.witnesses[0].name) return Id.init;
+		var=de.decayOf;
+		return de.witnesses[0].name.id;
+	}
+	ExitDefinitions inner(size_t k){ // (of the inner loop `stms[k]`)
+		if(auto r=k in inners) return *r;
+		auto root=this;
+		while(root.parent) root=root.parent;
+		auto dw=cast(DoWhileExp)stms[k];
+		auto r=dw&&dw.exitScope&&!root.recomputed?new ExitDefinitions(dw,this,k):null; // (not for the recomputations of loop slicing, which read logged values)
+		inners[k]=r;
+		return r;
+	}
+	Entry exitDefinition(Id v){ // (the definition of the body whose value `v` has after the loop, also within an inner loop of the body, if any)
+		foreach_reverse(k,st;stms){
+			if(v in laterAt[k]) return Entry.init;
+			Id var;
+			if(decayWitness(st,var)!=Id.init) continue;
+			if(auto de=cast(DefineExp)st) if(auto id=cast(Identifier)de.e1) if(id.meaning&&varName(id)==v) return Entry(this,k);
+			if(auto fd=cast(FunctionDef)st) if(fd.name&&fd.name.id==v&&!fd.isSemError()) return Entry(this,k);
+			if(auto ictx=inner(k)) if(v in ictx.exitDecls){
+				auto e=ictx.exitDefinition(v);
+				if(e.ctx) return e;
+			}
+			SetX!Id changes;
+			writes(st,changes);
+			if(v in changes) return Entry.init;
+		}
+		return Entry.init;
+	}
+	bool available(size_t i,Id v,Declaration meaning,ref Id[Id] renames,ref Entry[] chain,bool after=false){ // (whether the value of `v` that `stms[i]` reads, or that it has after `stms[i]`, an inner loop, is available after the outermost loop: unchanged, as the witness of a later decay, see `witnessAt`, or computed again by an earlier definition, see `chainDefinition`; `renames`: the names in the copy after the loop, `chain`: the definitions that it needs)
+		bool outside=meaning&&meaning.scope_&&!meaning.scope_.isNestedIn(loop.bdy.blscope_);
+		if(v !in laterAt[i]){
+			if(!parent){
+				if(v in *paramNames||v in exitDecls||outside&&v !in *changed) return true; // (a variable from before the loop that the loop does not change, which the function captures, e.g., `m` for `b:=𝔹^m`)
+			}else if(v in exitDecls||outside) return parent.available(index,v,meaning,renames,chain,true); // (the enclosing body has it after this loop)
+		}else if(auto w=witnessAt[i].getPtr(v)) if(*w in exitDecls&&*w !in laterAt[i]){ // (e.g., `n₍₅₎` for `n` in `x:=vector(n,1:𝔹)` before `(g,y):=(g,y):⋃[n:!ℕ]. (𝟙 → 𝔹^n) × 𝔹^n; n+=1;`)
+			if(!parent){
+				renames[v]=*w;
+				return true;
+			}
+			if(parent.available(index,*w,exitDecls[*w],renames,chain,true)){
+				renames[v]=renames.get(*w,*w);
+				return true;
+			}
+		}
+		auto e=chainDefinition(after?i+1:i,v);
+		if(!e.ctx) return false;
+		renames[v]=e.ctx.freshOf[e.k];
+		if(!chain.canFind(e)) chain~=e;
+		return true;
+	}
+	bool readsAvailable(size_t i,Id name,Expression value,ref Id[Id] renames,ref Entry[] chain){ // (whether the values that `value` of `stms[i]` reads are available after the outermost loop, see `available`)
 		foreach(fv;value.freeIdentifiers){
 			if(fv.meaning&&fv.meaning.isToplevelDeclaration()) continue;
 			auto v=varName(fv);
-			if(recomputed&&fv.type&&fv.type.isClassical()&&!cast(FunTy)fv.type&&!isTypeTy(fv.type)&&!isQNumeric(fv.type)&&v !in *recomputed) continue; // (logged, see `recomputed`)
-			bool outer=fv.meaning&&fv.meaning.scope_&&!fv.meaning.scope_.isNestedIn(loop.bdy.blscope_)&&v !in changed; // (a variable from before the loop that the loop does not change, which the function captures, e.g., `m` for `b:=𝔹^m`)
-			if(v==name||v in later||v !in paramNames&&v !in exitDecls&&!outer) ok=false; // (`v==name`: the definition consumes the previous version)
+			if(v in renames) continue;
+			if(!parent&&recomputed&&fv.type&&fv.type.isClassical()&&!cast(FunTy)fv.type&&!isTypeTy(fv.type)&&!isQNumeric(fv.type)&&v !in *recomputed) continue; // (logged, see `recomputed`)
+			if(v==name) return false; // (the definition consumes the previous version)
+			if(!available(i,v,fv.meaning,renames,chain)) return false;
 		}
-		if(!ok) continue;
+		return true;
+	}
+	Entry chainDefinition(size_t i,Id v){ // (the definition of the body of the value of `v` that `stms[i]` reads, also within an inner loop of the body, if it can be computed again after the loop, see `entry`, e.g., `x:=vector(n,1:𝔹)` for `g:=λ()qfree⇒dup(x)` after `x` is forgotten or measured)
+		foreach_reverse(k;0..i){
+			Id var;
+			if(decayWitness(stms[k],var)!=Id.init) continue;
+			if(auto de=cast(DefineExp)stms[k]) if(auto id=cast(Identifier)de.e1) if(id.meaning&&varName(id)==v) return entry(k);
+			if(auto ictx=inner(k)) if(v in ictx.exitDecls){
+				auto e=ictx.exitDefinition(v);
+				if(e.ctx&&cast(DefineExp)e.ctx.stms[e.k]) return e.ctx.entry(e.k);
+			}
+			SetX!Id changes;
+			writes(stms[k],changes);
+			if(v in changes) return Entry.init;
+		}
+		return Entry.init;
+	}
+	Entry entry(size_t k){ // (`stms[k]` as a definition that is computed again for others: it performs only `qfree` calls and reads values that are available, see `readsAvailable`)
+		if(auto ok=k in entryOk) return *ok?Entry(this,k):Entry.init;
+		auto de=cast(DefineExp)stms[k];
+		Id[Id] renames;
+		Entry[] chain;
+		bool ok=!de.decay&&!de.witnesses.length&&hasOnlyQfreeCalls(de.e2)&&readsAvailable(k,varName(cast(Identifier)de.e1),de.e2,renames,chain);
+		entryOk[k]=ok;
+		if(!ok) return Entry.init;
+		renamesAt[k]=renames;
+		chainAt[k]=chain;
+		freshOf[k]=freshName();
+		return Entry(this,k);
+	}
+	static Expression chainedValue(Expression value,Id[Id] renames,Entry[] chain){ // (`let{ x₁:=…; … } in value`: the copies of the definitions that `value` needs, in the order in which the loops run them, and of `value`, renamed, see `available`)
+		Expression.CopyArgs rargs;
+		rargs.analyzedLambdas=true; // (see `lowerLoopImpl`)
+		Entry[] all;
+		void add(Entry e){
+			if(all.canFind(e)) return;
+			foreach(c;e.ctx.chainAt[e.k]) add(c);
+			all~=e;
+		}
+		foreach(e;chain) add(e);
+		all.sort!((a,b)=>cmp(a.ctx.path~a.k,b.ctx.path~b.k)<0);
+		Expression[] defs;
+		foreach(e;all){
+			auto de=cast(DefineExp)e.ctx.stms[e.k];
+			auto d=new DefineExp(new Identifier(e.ctx.freshOf[e.k]),renameVariables(de.e2.copy(rargs),e.ctx.renamesAt[e.k]));
+			d.loc=d.e1.loc=de.loc;
+			defs~=d;
+		}
+		auto rv=renameVariables(value.copy(rargs),renames);
+		if(!defs.length) return rv;
+		auto le=new LetExp(new CompoundExp(defs),rv);
+		le.loc=le.s.loc=value.loc;
+		return le;
+	}
+}
+// Lifted definitions of the body of a `do`-`while` loop that are available after it and that read only values that are available
+// after it as well, which the rest of the body and the condition do not change, or that are witnesses of later decays or computed
+// again by earlier definitions: they are computed again after the recursive function returns instead of being returned (the result
+// of the function is not lifted), also those of the last iterations of inner `do`-`while` loops of the body
+static if(language==silq)
+Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref SetX!Id paramNames,ref SetX!Id changed,SetX!Id* movedNames=null,bool namesOnly=false,SetX!Id* recomputed=null){ // (`namesOnly`: the values of function definitions are not converted; the definition, if it is not a function definition, e.g., for the witnesses of the values that it opens; `recomputed`: the definitions that the lowering of a recomputation of loop slicing computes again, which reads the other classical values from its logs, see `sliceLoop`)
+	alias Entry=ExitDefinitions.Entry;
+	Q!(Id,Expression,DefineExp)[] r;
+	auto top=new ExitDefinitions(loop,null,0);
+	top.paramNames=&paramNames;
+	top.changed=&changed;
+	top.recomputed=recomputed;
+	void consider(size_t i,Id name,Expression value,DefineExp def,Entry at){ // (`at`: the definition, `top.stms[i]` or within the inner loop `top.stms[i]`)
+		auto decl=top.exitDecls.get(name,null);
+		if(!decl||name in paramNames&&!(movedNames&&name in *movedNames)||name in top.laterAt[i]||r.canFind!(x=>x[0]==name)) return; // (a carried variable as well: its version at the exit is the definition)
+		auto type=typeForDecl(decl);
+		if(!type) return;
+		bool typeValue=isTypeTy(type)||isQNumeric(type); // (a use needs the value, e.g., `x coerce a` with `a:=𝔹^n`)
+		bool dependentFunction=cast(FunTy)type&&!weakenedExitType(type,changed)&&(type.isClassical()||sc.dependencyTracked(decl)&&!sc.getDependency(decl).isTop); // (its type cannot be expressed in the result of the function; a quantum one is forgotten in the function, e.g., `def g()⇒dup(x)` for `x:𝔹^n`)
+		if(!typeValue&&!dependentFunction&&(type.isClassical()||!sc.dependencyTracked(decl)||sc.getDependency(decl).isTop)) return;
+		if(cast(FunctionDef)value&&!dependentFunction&&type.isClassical()) return; // (one that captures quantum values is computed again, as a closure is, e.g., `def g()qfree⇒dup(x)` for `x:=vector(2,1:𝔹)`)
+		bool ok=true;
+		visitStm(loop.cond,(Expression x){ if(auto cid=cast(Identifier)x) if(varName(cid)==name) ok=false; });
+		if(!ok) return;
+		Id[Id] renames;
+		Entry[] chain;
+		if(!at.ctx.readsAvailable(at.k,name,value,renames,chain)) return;
+		if((at.ctx !is top||renames.length||chain.length||name in top.decayedAt[i]||value.freeIdentifiers.any!(fv=>varName(fv) in top.decayedAt[i]))&&!hasOnlyQfreeCalls(value)) return; // (one that needs the decays or that an inner loop defines computes the same value again only if it performs only `qfree` calls, e.g., not `y:=vector(n,measure(H(0:𝔹)):𝔹)`)
+		if(at.ctx !is top||renames.length||chain.length){
+			if(auto fd=cast(FunctionDef)value){
+				import ast.reverse:functionValue;
+				value=functionValue(fd,true); // (see below)
+			}
+			value=ExitDefinitions.chainedValue(value,renames,chain);
+		}
 		if(auto fd=cast(FunctionDef)value) if(!namesOnly){
 			import ast.reverse:functionValue;
 			value=functionValue(fd,true); // (`let { def fresh(…)…; } in fresh`, whose lambdas are copied from their analyzed definitions, as are those of the other definitions, see `lowerLoopImpl`)
 		}
 		r=q(name,value,def)~r;
+	}
+	foreach_reverse(i,st;top.stms){
+		if(auto de=cast(DefineExp)st){
+			auto id=cast(Identifier)de.e1;
+			if(!id||!id.meaning) continue;
+			consider(i,varName(id),de.e2,de,Entry(top,i));
+		}else if(auto fd=cast(FunctionDef)st){
+			if(!fd.name||fd.isSemError()) continue;
+			consider(i,fd.name.id,fd,null,Entry(top,i));
+		}else if(auto ictx=top.inner(i)){ // (the definitions of its last iteration, in their order)
+			Q!(Id,Entry)[] defs;
+			foreach(name,_;ictx.exitDecls){
+				if(name !in top.exitDecls) continue;
+				auto e=ictx.exitDefinition(name);
+				if(e.ctx) defs~=q(name,e);
+			}
+			defs.sort!((a,b)=>cmp(a[1].ctx.path~a[1].k,b[1].ctx.path~b[1].k)>0);
+			foreach(d;defs){
+				auto dst=d[1].ctx.stms[d[1].k];
+				if(auto de=cast(DefineExp)dst){
+					if(!de.witnesses.length) consider(i,d[0],de.e2,de,d[1]);
+				}else consider(i,d[0],dst,null,d[1]);
+			}
+		}
 	}
 	return r;
 }

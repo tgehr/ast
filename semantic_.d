@@ -1940,6 +1940,7 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	auto rhs=mk!TypeAnnotationExp(loc,variables(),packed,TypeAnnotationType.annotation);
 	auto decay=mk!DefineExp(loc,variables(),rhs);
 	decay.decay=true;
+	decay.decayOf=decl.name.id;
 	auto r=statementSemantic(decay,sc,flags,resetConst);
 	markDecayed(decay.e1);
 	if(decay.witnesses.length==1) decay.witnesses[0].knownValue=knownValueOf(decl); // (the old value, e.g., `32` for `x:!int[n]` after `n:=32`)
