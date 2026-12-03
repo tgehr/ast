@@ -4536,22 +4536,43 @@ private Declaration currentVersion(Declaration d,Scope sc){ // (of the value of 
 	if(cur.scope_&&cur.scope_.getFunction() !is fd&&!(fd&&fd.capturedDecls.any!(x=>x is cur))) return null;
 	return cur;
 }
+private bool outsideBranches(Expression t,Scope[] branches){ // (`t` mentions only variables from outside the branches whose versions are current in each of them, not, e.g., a version that a branch changes, which the merge replaces)
+	foreach(id;t.freeIdentifiers){
+		if(!id.meaning||id.meaning.isToplevelDeclaration()) continue;
+		if(id.meaning.scope_&&branches.any!(b=>id.meaning.scope_.isNestedIn(b))) return false;
+		if(branches.any!(b=>!currentVersion(id.meaning,b))) return false;
+	}
+	return true;
+}
 Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ // (the first of `types`, the types of a value in the branches of a conditional, that is the type of the values of all of them under the facts of their branches and mentions only variables visible at `parent`, e.g., `𝔹^m` for `𝔹^n` where `n=m` and `𝔹^m` in a branch without that fact, see `BlockScope.facts`; or `null`)
 	if(!branches.any!(b=>b.visibleEqualities().length)) return null;
-	bool outside(Expression t){ // (and current in each branch, not, e.g., a version that a branch changes, which the merge replaces)
-		foreach(id;t.freeIdentifiers){
-			if(!id.meaning||id.meaning.isToplevelDeclaration()) continue;
-			if(id.meaning.scope_&&branches.any!(b=>id.meaning.scope_.isNestedIn(b))) return false;
-			if(branches.any!(b=>!currentVersion(id.meaning,b))) return false;
-		}
-		return true;
-	}
 	foreach(c;types){
-		if(!c||!outside(c)) continue;
+		if(!c||!outsideBranches(c,branches)) continue;
 		auto pc=sanitize(c,parent);
 		if(iota(types.length).all!(i=>types[i]&&(types[i]==c||isEqual(rescope(pc,branches[i]),types[i],null)))) return pc;
 	}
 	return null;
+}
+Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent){ // (the first of `types`, the types of a value in the branches of a merge, that is the type of the values of all of them by the known values of the variables that they mention and the laws of arithmetic, see `knownForm` and `sameByArithmetic`, and mentions only variables visible at `parent`, e.g., `!𝔹^k` for `!𝔹^k` after `k:=n` and `!𝔹^n`, or `!𝔹^n` for `!𝔹^m` after `m:=n` in one branch and `!𝔹^n` in the other, where `m` is a local of the branch, which the merge does not keep; not by facts, which do not hold for all of the values there, see `commonBranchType`; or `null`)
+	if(types.any!(t=>!t||!t.isSemCompleted()||t.isSemError())) return null;
+	auto i=types.countUntil!(t=>outsideBranches(t,branches));
+	if(i<0) return null;
+	Scope loop=null; // (the body of the loop that the merge merges, or the innermost loop body around it: not with the known values of the variables from outside of it, which `--remove-loops` passes to the function of the loop, which knows no values for them, also where the types mention them outside of it, e.g., `!𝔹^k` after `k:=n` before the loop and `!𝔹^n` at the end of its body, see `acrossLoop`)
+	foreach(b;branches) if(auto bs=cast(BlockScope)b) if(bs.isLoopBody) loop=b;
+	if(!loop) for(Scope s=parent;s;s=s.parentScope()){
+		if(cast(RawProductScope)s) continue;
+		auto bs=cast(BlockScope)s;
+		if(!bs) break;
+		if(bs.isLoopBody){ loop=s; break; }
+	}
+	bool inLoop(Declaration d){ return d.scope_&&d.scope_.isNestedIn(loop); }
+	Expression[] forms;
+	foreach(t;types){
+		EqualityContext ctx;
+		forms~=knownForm(t,&ctx,null,loop?&inLoop:null);
+	}
+	if(!forms.all!(f=>f is forms[i]||sameByArithmetic(f,forms[i]))) return null;
+	return sanitize(types[i],parent);
 }
 bool factsDistinct(Expression e1,Expression e2,Scope sc){ // (the facts visible at `sc` imply that the values of `e1` and `e2` differ, see `guaranteedDifferentValues`)
 	auto facts=sc.visibleFacts();
@@ -4678,7 +4699,11 @@ Expression defineLhsSemanticImpl(IteExp ite,DefineLhsContext context){ // TODO: 
 		if(!ite.isSemError()){
 			auto t1=ite.then.type;
 			auto t2=ite.othw.type;
-			static if(language==silq) if(t1&&t2&&t1!=t2) if(auto c=commonBranchType([t1,t2],[ite.then.blscope_,ite.othw.blscope_],sc)) t1=t2=c; // (see `BlockScope.facts`)
+			static if(language==silq) if(t1&&t2&&t1!=t2){
+				Scope[] branches=[ite.then.blscope_,ite.othw.blscope_];
+				if(auto c=commonBranchType([t1,t2],branches,sc)) t1=t2=c; // (see `BlockScope.facts`)
+				else if(auto k=knownBranchType([t1,t2],branches,sc)) t1=t2=k;
+			}
 			ite.type=joinTypes(t1,t2);
 			static if(language==silq) if(ite.type) ite.type=sanitize(ite.type,sc);
 			if(t1 && t2 && !ite.type){
@@ -9611,7 +9636,11 @@ Expression expressionSemanticImpl(IteExp ite,ExpSemContext context){
 	if(!ite.isSemError()){
 		auto t1=ite.then.type;
 		auto t2=ite.othw.type;
-		static if(language==silq) if(t1&&t2&&t1!=t2) if(auto c=commonBranchType([t1,t2],[ite.then.blscope_,ite.othw.blscope_],sc)) t1=t2=c; // (see `BlockScope.facts`)
+		static if(language==silq) if(t1&&t2&&t1!=t2){
+			Scope[] branches=[ite.then.blscope_,ite.othw.blscope_];
+			if(auto c=commonBranchType([t1,t2],branches,sc)) t1=t2=c; // (see `BlockScope.facts`)
+			else if(auto k=knownBranchType([t1,t2],branches,sc)) t1=t2=k;
+		}
 		ite.type=joinTypes(t1,t2);
 		static if(language==silq) if(ite.type) ite.type=sanitize(ite.type,sc);
 		if(t1 && t2 && !ite.type){

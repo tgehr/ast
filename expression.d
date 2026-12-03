@@ -1223,7 +1223,7 @@ bool hasBinders(Expression e){ // (substitution does not avoid capture)
 	return false;
 }
 static if(language==silq)
-Expression knownForm(Expression e,EqualityContext* ctx,scope Expression delegate(Identifier) facts=null){ // (`e` with the known values of the variables that it mentions, e.g., `4` for `n+1` after `n:=3`, see `knownValueOf`; `facts`: the representatives of the variables that facts equate to others, also within the known values, see `ast.semantic_.factSubstitution`)
+Expression knownForm(Expression e,EqualityContext* ctx,scope Expression delegate(Identifier) facts=null,scope bool delegate(Declaration) known=null){ // (`e` with the known values of the variables that it mentions, e.g., `4` for `n+1` after `n:=3`, see `knownValueOf`; `facts`: the representatives of the variables that facts equate to others, also within the known values, see `ast.semantic_.factSubstitution`; `known`: only of those variables)
 	import ast.declaration:knownValueOf,acrossLoop;
 	import ast.type:freeIdentifiers;
 	if(!e.isSemCompleted()||hasBinders(e)) return e;
@@ -1232,8 +1232,8 @@ Expression knownForm(Expression e,EqualityContext* ctx,scope Expression delegate
 	foreach(id;e.freeIdentifiers){
 		auto bound=ctx&&id.meaning&&ctx.isBound(id.meaning);
 		auto v=facts&&!bound?facts(id):null;
-		if(!v) v=id.meaning&&!bound&&!acrossLoop(id.scope_,id.meaning.scope_)?knownValueOf(id.meaning):null; // (not for a use in a loop of a variable from outside the loop, whose later iterations may see another value)
-		if(v&&facts&&!cast(Identifier)v&&!v.asIntegerConstant()) v=knownForm(v,ctx,facts); // (a known value, which mentions variables without known values)
+		if(!v) v=id.meaning&&!bound&&!acrossLoop(id.scope_,id.meaning.scope_)&&(!known||known(id.meaning))?knownValueOf(id.meaning):null; // (not for a use in a loop of a variable from outside the loop, whose later iterations may see another value)
+		if(v&&facts&&!cast(Identifier)v&&!v.asIntegerConstant()) v=knownForm(v,ctx,facts,known); // (a known value, which mentions variables without known values)
 		else if(auto vid=cast(Identifier)v) if(facts&&vid !is id) if(auto r=facts(vid)) v=r;
 		if(!v) other.insert(id.id);
 		else if(auto p=subst.getPtr(id.id)){ if(!isEqual(*p,v,null)) other.insert(id.id); }
