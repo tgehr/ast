@@ -687,6 +687,13 @@ ArrayTy arrayTy(Expression next)in{
 	})(next);
 }
 
+private bool sameLengths(Expression a,Expression b){ // (of vector types, for joins: also by the laws of arithmetic, e.g., `n+m` and `m+n`, see `ast.semantic_.sameByArithmetic`)
+	if(a==b) return true;
+	static if(language==silq){
+		import ast.semantic_:sameByArithmetic;
+		return sameByArithmetic(a,b);
+	}else return false;
+}
 class VectorTy: Type, ITupleTy{
 	Expression next,num;
 	this(Expression next,Expression num)in{
@@ -780,7 +787,7 @@ class VectorTy: Type, ITupleTy{
 		if(rvec){
 			auto nnext=combineTypes(lvec.next,rvec.next,meet);
 			if(!nnext) return null;
-			if(num==rvec.num){
+			if(sameLengths(num,rvec.num)){
 				return vectorTy(nnext,num);
 			}else if(!meet){
 				return arrayTy(nnext);
@@ -1711,7 +1718,7 @@ private Expression generalize(Expression a,Expression b,ref Expression[2][] leng
 	if(va&&vb){
 		auto next=generalize(va.next,vb.next,lengths,names,avoid);
 		if(!next) return null;
-		Expression num=va.num==vb.num?va.num:null;
+		Expression num=sameLengths(va.num,vb.num)?va.num:null;
 		foreach(i,p;lengths) if(!num&&p[0]==va.num&&p[1]==vb.num) num=varTy(names[i],ℕt(true));
 		if(!num){
 			auto name=Id.intern("m");

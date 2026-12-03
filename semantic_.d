@@ -4174,7 +4174,7 @@ private struct FactClasses{ // (the classes of the variables, constants and othe
 					}
 					continue;
 				}
-				foreach(j;0..i) if(isExpression(atoms[j])&&find(i)!=find(j)&&syntacticallyEqual(normalized[i],normalized[j])){
+				foreach(j;0..i) if(isExpression(atoms[j])&&find(i)!=find(j)&&sameByArithmetic(normalized[i],normalized[j])){
 					unite(i,j);
 					changed=true;
 				}
@@ -4195,9 +4195,26 @@ private struct FactClasses{ // (the classes of the variables, constants and othe
 		foreach(i,a;atoms) if(isExpression(a)&&syntacticallyEqual(e,normalized[i])) return nontrivial(find(i));
 		return -1;
 	}
-	bool congruent(Expression a,Expression b){ // (the facts equate the values of `a` and `b`, with the representatives of the variables that they mention, e.g., `n` and `m+1` for `n=m+1`, see `knownValuesEqual`)
+	bool congruent(Expression a,Expression b,ref EqualityContext ctx){ // (the facts equate the values of `a` and `b`, with the representatives of the variables that they mention, e.g., `n` and `m+1` for `n=m+1`, also through the laws of arithmetic, e.g., `n+1` and `m+2`, see `knownValuesEqual`)
 		auto ca=classOfNormalized(a);
-		return ca>=0&&ca==classOfNormalized(b);
+		if(ca>=0&&ca==classOfNormalized(b)) return true;
+		return arithmeticallyEqual(a,b,ctx,equations());
+	}
+	private Expression[2][] equations_;
+	private bool equationsDone=false;
+	Expression[2][] equations(){ // (the facts that equate values, with the representatives of the variables that they mention, see `arithmeticallyEqual`)
+		if(equationsDone) return equations_;
+		equationsDone=true;
+		Expression side(Expression s){
+			if(isExpression(s)) return normalized[index(s)];
+			if(auto id=cast(Identifier)s) if(id.meaning) if(auto r=representative(id.meaning,null,id.loc)) return r;
+			return s;
+		}
+		foreach(f;facts) if(f.equal){
+			Expression[2] equation=[side(f.sides[0]),side(f.sides[1])];
+			equations_~=equation;
+		}
+		return equations_;
 	}
 	private size_t index(Expression a){
 		foreach(i,b;atoms) if(same(a,b)) return i;
@@ -4276,13 +4293,158 @@ private struct FactClasses{ // (the classes of the variables, constants and othe
 		}
 		ℤ va,vb;
 		if(constant(a,ca,va)&&constant(b,cb,vb)) return va!=vb;
-		if(ca<0||cb<0||ca==cb) return false;
-		foreach(f;facts) if(!f.equal){
+		if(ca>=0&&cb>=0&&ca!=cb) foreach(f;facts) if(!f.equal){
 			auto c0=classOf(f.sides[0]),c1=classOf(f.sides[1]);
 			if(c0==ca&&c1==cb||c0==cb&&c1==ca) return true;
 		}
+		// (the facts that equate values imply a difference that is a constant other than zero, e.g., for `i` and `j` where `i=j+1`, see `arithmeticDifference`)
+		Expression normalizedForm(Expression e){
+			if(auto id=cast(Identifier)e) if(id.meaning) if(auto r=representative(id.meaning,null,id.loc)) return r;
+			if(!isExpression(e)) return e;
+			return knownForm(e,null,(Identifier id)=>id.meaning?representative(id.meaning,null,id.loc):null);
+		}
+		EqualityContext ctx;
+		ctx.syntactic=true;
+		ctx.congruent=&congruent;
+		Arithmetic.Polynomial d;
+		return arithmeticDifference(normalizedForm(a),normalizedForm(b),ctx,equations(),d)&&d.length==1&&Arithmetic.Monomial.init in d;
+	}
+}
+private struct Arithmetic{ // (classical integers as polynomials with rational coefficients in their other subexpressions, the atoms, for comparisons that apply the laws of the arithmetic of integers, e.g., to `n+m` and `m+n`, also with the facts that equate values, e.g., to `n+1` and `m+2` where `n=m+1`, see `arithmeticDifference`)
+	enum maxTerms=64,maxExponent=8;
+	alias Monomial=immutable(size_t)[]; // (the indices of the atoms of a product, in ascending order, with repetitions; the constant has none)
+	alias Polynomial=ℚ[Monomial];
+	EqualityContext* ctx;
+	Expression[] atoms;
+	int[] sides; // (of the atoms: `0` and `1` for the two sides of the comparison, `2` for the facts)
+	bool failed=false; // (a polynomial has too many terms, or an atom is not deterministic, e.g., a call of a function that measures)
+	private bool same(Expression a,int sa,Expression b,int sb){ // (in the orientation of the comparison, which binds the variables of its left side to those of its right side, see `EqualityContext.lookup`; an atom of the facts only by the laws of arithmetic, as a comparison of the arguments with the facts would compare the atoms of the facts again, e.g., `n` and `inc(n)` for `twice(n)=twice(inc(n))`: the other comparisons only compare smaller expressions)
+		if(sa==2||sb==2){
+			auto laws=*ctx;
+			laws.congruent=(Expression x,Expression y,ref EqualityContext c)=>arithmeticallyEqual(x,y,c,null);
+			return a.isEqualImpl(b,laws);
+		}
+		if(sa==1&&sb==0) return b.isEqualImpl(a,*ctx);
+		return a.isEqualImpl(b,*ctx);
+	}
+	private size_t atom(Expression e,int side){
+		if(!e.isDeterministic()) failed=true; // (e.g., `f()-f()` is not `0`)
+		if(e.type&&isEmpty(e.type)) failed=true; // (no value, e.g., `m` after `m:=u coerce ⊥`)
+		foreach(i,a;atoms) if(same(a,sides[i],e,side)) return i;
+		atoms~=e;
+		sides~=side;
+		return atoms.length-1;
+	}
+	static bool integral(Expression e,bool bools=true){ // (a value of `!𝔹`, `!ℕ` or `!ℤ`, whose operations compute exactly, unlike, e.g., those of `!uint[8]`; `!𝔹` for the results of `·`, `sub` and `^` on values `0` and `1`, e.g., `0 sub k`)
+		if(!e||!e.isSemCompleted()||!e.type||!e.type.isClassical()) return false;
+		auto nt=isNumericTy(e.type);
+		return nt==NumericType.ℕt||nt==NumericType.ℤt||bools&&nt==NumericType.Bool;
+	}
+	static bool compound(Expression e){ // (an operation that the polynomials represent, see `polynomial`)
+		if(!integral(e)) return false;
+		if(cast(AddExp)e||cast(SubExp)e||cast(NSubExp)e||cast(MulExp)e||cast(UMinusExp)e||cast(UPlusExp)e) return true; // (`sub` subtracts, where the result is not negative, otherwise it fails)
+		if(auto pe=cast(PowExp)e) if(auto k=pe.e2.asIntegerConstant()) return 0<=k.get()&&k.get()<=maxExponent;
+		if(auto tae=cast(TypeAnnotationExp)e) return integral(tae,false)&&integral(tae.e); // (not a conversion to `!𝔹`, e.g., `2 coerce !𝔹` is `1`)
 		return false;
 	}
+	static void add(ref Polynomial p,Polynomial q,ℚ factor){
+		foreach(m,c;q){
+			auto s=(m in p?p[m]:ℚ(0))+c*factor;
+			if(s==0) p.remove(m);
+			else p[m]=s;
+		}
+	}
+	Polynomial product(Polynomial p,Polynomial q){
+		Polynomial r;
+		if(p.length*q.length>4*maxTerms){ failed=true; return r; }
+		foreach(m1,c1;p) foreach(m2,c2;q){
+			auto m=(m1~m2).dup;
+			sort(m);
+			auto key=m.idup;
+			auto s=(key in r?r[key]:ℚ(0))+c1*c2;
+			if(s==0) r.remove(key);
+			else r[key]=s;
+		}
+		return r;
+	}
+	Polynomial polynomial(Expression e,int side){
+		Polynomial r;
+		if(failed) return r;
+		if(auto c=e.asIntegerConstant()){
+			if(c.get()!=0) r[Monomial.init]=ℚ(c.get());
+			return r;
+		}
+		if(compound(e)){
+			if(auto ae=cast(AddExp)e){
+				r=polynomial(ae.e1,side);
+				add(r,polynomial(ae.e2,side),ℚ(1));
+			}else if(auto se=cast(SubExp)e){
+				r=polynomial(se.e1,side);
+				add(r,polynomial(se.e2,side),ℚ(-1));
+			}else if(auto nse=cast(NSubExp)e){
+				r=polynomial(nse.e1,side);
+				add(r,polynomial(nse.e2,side),ℚ(-1));
+			}else if(auto me=cast(MulExp)e) r=product(polynomial(me.e1,side),polynomial(me.e2,side));
+			else if(auto ne=cast(UMinusExp)e) add(r,polynomial(ne.e,side),ℚ(-1));
+			else if(auto ue=cast(UPlusExp)e) r=polynomial(ue.e,side);
+			else if(auto we=cast(PowExp)e){
+				auto b=polynomial(we.e1,side);
+				r[Monomial.init]=ℚ(1);
+				foreach(_;0..cast(size_t)we.e2.asIntegerConstant().get().toLong()) r=product(r,b);
+			}else if(auto tae=cast(TypeAnnotationExp)e) r=polynomial(tae.e,side); // (the value, where the conversion succeeds)
+			else assert(0);
+			if(r.length>maxTerms) failed=true;
+			return r;
+		}
+		r[[atom(e,side)].idup]=ℚ(1);
+		return r;
+	}
+	static bool pivot(Polynomial p,out Monomial m){ // (the largest monomial that is not the constant)
+		bool found=false;
+		foreach(x,_;p) if(x.length&&(!found||x.length>m.length||x.length==m.length&&cmp(x,m)>0)){ m=x; found=true; }
+		return found;
+	}
+	static void reduce(ref Polynomial p,Polynomial[] rows,Monomial[] pivots){ // (by the rows in their order, each of which has no pivot of the rows before it, see `arithmeticDifference`)
+		foreach(i,row;rows) if(auto c=pivots[i] in p) add(p,row,-(*c/row[pivots[i]]));
+	}
+}
+private bool arithmeticDifference(Expression a,Expression b,ref EqualityContext ctx,Expression[2][] equations,out Arithmetic.Polynomial d){ // (`a-b` for classical integers, with the multiples of the facts `equations` that remove the largest of their monomials, which shows whether linear combinations of the facts imply that `a` and `b` are equal, see `arithmeticallyEqual`, or that they differ, see `FactClasses.distinct`; false if it is not computed, see `Arithmetic.failed`)
+	if(!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
+	if(!equations.length&&!Arithmetic.compound(a)&&!Arithmetic.compound(b)) return false; // (atoms, which the comparison compares already)
+	enum maxDepth=32;
+	if(ctx.arithmeticDepth>=maxDepth) return false; // (a bound for the nesting of the comparisons of arguments of atoms, see `Arithmetic.same`)
+	++ctx.arithmeticDepth;
+	scope(exit) --ctx.arithmeticDepth;
+	Arithmetic ar;
+	ar.ctx=&ctx;
+	d=ar.polynomial(a,0);
+	Arithmetic.add(d,ar.polynomial(b,1),ℚ(-1));
+	if(ar.failed) return false;
+	if(!d.length||!equations.length) return true;
+	Arithmetic.Polynomial[] rows;
+	Arithmetic.Monomial[] pivots;
+	foreach(eq;equations){
+		auto p=ar.polynomial(eq[0],2);
+		Arithmetic.add(p,ar.polynomial(eq[1],2),ℚ(-1));
+		if(ar.failed) return false;
+		Arithmetic.reduce(p,rows,pivots);
+		Arithmetic.Monomial m;
+		if(!Arithmetic.pivot(p,m)) continue; // (no variable: none, or contradicting facts, e.g., `n=1` and `n=2`, which are not used)
+		rows~=p;
+		pivots~=m;
+	}
+	Arithmetic.reduce(d,rows,pivots);
+	return true;
+}
+bool sameByArithmetic(Expression a,Expression b){ // (`a` and `b` are the same by the laws of arithmetic alone, e.g., `n+m` and `m+n`, without the known values of variables and facts, e.g., for joins, see `ast.type.VectorTy.combineTypesImpl`, as the facts of the branches do not hold where they merge)
+	EqualityContext ctx;
+	ctx.syntactic=true;
+	ctx.congruent=(Expression x,Expression y,ref EqualityContext c)=>arithmeticallyEqual(x,y,c,null);
+	return isEqual(a,b,&ctx);
+}
+bool arithmeticallyEqual(Expression a,Expression b,ref EqualityContext ctx,Expression[2][] equations){ // (the laws of the arithmetic of integers and the facts `equations` show that `a` and `b`, classical integers, have the same value, e.g., `n+m` and `m+n`, or `n+1` and `m+2` for `n=m+1`, see `knownValuesEqual`)
+	Arithmetic.Polynomial d;
+	return arithmeticDifference(a,b,ctx,equations,d)&&!d.length;
 }
 private Expression withScope(Expression t,Scope sc,scope bool delegate(Identifier) which){ // (`t` with the uses `which` selects at `sc` instead, unless another variable of the same name is used as well; not for a type that defines functions, e.g., in a `let` expression, whose copy would define other ones: the comparisons do not replace variables in it, see `knownForm`)
 	foreach(x;t.subexpressions) if(cast(LambdaExp)x||cast(LetExp)x||cast(FunctionDef)x) return t;
@@ -4336,8 +4498,8 @@ Expression sanitize(Expression t,Scope target){ // (`t`, a type from a scope nes
 	return withScope(t,target,(Identifier id)=>id.scope_&&id.scope_ !is target&&id.scope_.isNestedIn(target)&&scopedFacts(id.scope_,target));
 }
 struct FactContext{ // (see `factSubstitution`)
-	Expression delegate(Identifier) representative; // (of a variable that facts equate to other values)
-	bool delegate(Expression,Expression) congruent; // (values that facts equate, with the representatives of the variables that they mention, e.g., `n` and `m+1` for `n=m+1`)
+	Expression delegate(Identifier) representative; // (of a variable that facts equate to other values; `null` without facts)
+	bool delegate(Expression,Expression,ref EqualityContext) congruent; // (values that facts or the laws of arithmetic equate, with the representatives of the variables that they mention, e.g., `n` and `m+1` for `n=m+1`, or `n+m` and `m+n`, see `arithmeticallyEqual`)
 }
 private Scope factScope(Scope s){ // (the innermost scope that encloses `s` or is `s` and adds facts that equate values, whose visible facts are those of `s` that equate values; `null` if `s` has none)
 	for(;s;s=s.parentScope()){
@@ -4358,11 +4520,12 @@ FactContext factSubstitution(Expression a,Expression b){ // (the representatives
 		if(at.isNestedIn(s)) continue;
 		while(at&&!s.isNestedIn(at)) at=at.parentScope();
 	}
-	if(!at) return FactContext.init;
+	auto none=FactContext(null,(Expression x,Expression y,ref EqualityContext ctx)=>arithmeticallyEqual(x,y,ctx,null));
+	if(!at) return none;
 	auto facts=at.visibleEqualities();
-	if(!facts.length) return FactContext.init;
+	if(!facts.length) return none;
 	auto classes=new FactClasses(facts);
-	if(!classes.atoms.length) return FactContext.init;
+	if(!classes.atoms.length) return none;
 	return FactContext((Identifier id)=>id.meaning?classes.representative(id.meaning,at,id.loc):null,&classes.congruent);
 }
 private Declaration currentVersion(Declaration d,Scope sc){ // (of the value of `d` at `sc`, which the function of `sc` declares or captures)
