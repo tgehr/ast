@@ -2975,6 +2975,17 @@ abstract class Scope{
 			return !ite.cond.type.isClassical()||bs.returns||passesThrough(bs);
 		}else return true;
 	}
+	static if(language==silq) final Fact[] visibleFacts(){ // (of this scope and of the enclosing ones in the same function, but not of those outside of the innermost loop body, as `--remove-loops` passes the variables from there to the function of the loop, see `ast.declaration.acrossLoop`)
+		Fact[] r;
+		for(Scope s=this;s;s=s.parentScope()){
+			if(cast(RawProductScope)s) continue;
+			auto bs=cast(BlockScope)s;
+			if(!bs) break;
+			r~=bs.facts;
+			if(bs.isLoopBody) break;
+		}
+		return r;
+	}
 	static bool passesThrough(Scope sc){ // (`sc` is a branch of a conditional under quantum control whose branches do not return: the code generator does not split the variables that all of its branches keep on their paths that do not abort, as the paths that abort do not need their values, see `ScopeWriter.genSplit` in hqir.d, so that consumptions on those paths do not change the dependencies, as without quantum control)
 		static if(language==silq){
 			auto bs=cast(BlockScope)sc;
@@ -3520,11 +3531,31 @@ abstract class Scope{
 			bool gone(Declaration d){ return d in goneConstLocals||d in goneLocals; }
 			return goneConstLocals.length||goneLocals.length?eliminateVariables(type,&gone,&gone):type;
 		}
+		static if(language==silq) MapSX!(Id,Expression) commonTypes; // (of the variables whose versions have different types that are the same under the facts of the branches, see `ast.semantic_.commonBranchType`)
+		static if(language==silq) if(scopes.length==2&&scopes.any!(s=>s.visibleFacts().length)){
+			import ast.semantic_:commonBranchType,typeForDecl;
+			keys.forEach(scopes[0].rnsymtab.dup,(Declaration d0){
+				auto id=d0.getId;
+				Expression[] types;
+				Scope[] branches;
+				foreach(s;scopes){
+					auto d=s.rnsymtab.get(id,null);
+					if(!d||cast(DeadDecl)d||d.isSemError()) return;
+					auto t=typeForDecl(d);
+					if(!t) return;
+					auto defined=d.scope_ is s&&!d.splitFrom;
+					types=defined?types~t:t~types; // (the type of a version that the branch does not define comes first)
+					branches=defined?branches~cast(Scope)s:cast(Scope)s~branches;
+				}
+				if(types[0]==types[1]) return;
+				if(auto c=commonBranchType(types,branches,this)) commonTypes[id]=c;
+			});
+		}
 		static if(language==silq){ // (the locals of the branches that the types of several merged variables mention become `const` locals of this scope, witnesses whose values each branch gives, so that the merge keeps the relations between the variables, e.g., the same length of `x:!ℕ^n` and `y:!ℕ^n` for a local `n` of a branch; also the lengths of vectors that differ between the branches, e.g., of `x:!ℕ^2` and `y:!ℕ^2` in one branch and `x:!ℕ^3` and `y:!ℕ^3` in the other)
 			MapSX!(Id,Expression) jointTypes;
 			VarDecl[] jointWitnesses;
 			if(!isLoop&&!quantumControl&&scopes.length<=2&&scopes.all!(sc=>LastUse.isBranch(sc)&&cast(BlockScope)sc))
-				jointTypes=mergeWitnesses(scopes,keys,&packs,&visibleType,&unfoldBranchTypeVariables,(Id id)=>!!(id in eagerIds),jointWitnesses);
+				jointTypes=mergeWitnesses(scopes,keys,&packs,&visibleType,&unfoldBranchTypeVariables,(Id id)=>!!(id in eagerIds)||!!(id in commonTypes),jointWitnesses);
 		}
 		static if(language==silq){
 			SetX!Id mergedIds; // (the variables merged so far, see `mergedLater`)
@@ -3578,6 +3609,10 @@ abstract class Scope{
 			}
 			void promoteSym(Expression ntype){
 				symtabRemove(sym);
+				static if(language==silq){
+					import ast.semantic_:sanitize;
+					ntype=sanitize(ntype,this); // (see `BlockScope.facts`)
+				}
 				auto var=addVariable(sym,ntype,true);
 				if(!dependencyTracked(sym))
 					addDefaultDependency(sym); // TODO: ideally can be removed
@@ -3638,6 +3673,7 @@ abstract class Scope{
 									ot=qt;
 								if(isEmpty(ot)) if(auto qt=st.getQuantum) st=qt; // (e.g., the version after an erroneous assignment)
 							}
+							static if(language==silq) if(auto ct=commonTypes.get(sym.getId,null)) ot=st=ct;
 							auto nt=ot&&st?joinTypes(ot,st):null;
 							static if(language==silq) if((goneConstLocals.length||goneLocals.length)&&(packs(ot)||packs(st))) // (the join of the types without the locals of the branches keeps the relations between their components, which the locals are packed into unions for, see `ast.type.eliminateVariables`)
 								if(auto vot=visibleType(ot)) if(auto vst=visibleType(st)) if(auto vnt=joinTypes(vot,vst)) nt=vnt;
@@ -4494,6 +4530,7 @@ abstract class Scope{
 		size_t numMovedCaptures;
 		SetX!Declaration consumedBefore; // (in the tables, although their last uses before the snapshot consume them: the splits that a `return` hides and inserts again, see `close`)
 		bool returnDropped; // (see `Scope.returnDropped`)
+		static if(language==silq) size_t numFacts; // (see `BlockScope.facts`)
 	}
 	ScopeState getStateSnapshot(bool restoreable=false){
 		SymbolTable nsymtab=symtab.dup;
@@ -4520,6 +4557,7 @@ abstract class Scope{
 		r.numLastUses=lastUses.numAdded;
 		r.numMovedCaptures=numMovedCaptures;
 		r.returnDropped=returnDropped;
+		static if(language==silq) if(auto bs=cast(BlockScope)this) r.numFacts=bs.facts.length;
 		return r;
 	}
 	Declaration getSplit(Declaration decl,bool clearSplitInto=false,size_t since=0){
@@ -4613,6 +4651,7 @@ abstract class Scope{
 		updateStateSnapshot(state);
 		dependencies=state.dependencies;
 		returnDropped=state.returnDropped; // (e.g., set by the code after a loop that does not exit normally, which is analyzed before the lowered loop, see `ast.looplowering.restoreBeforeLoop`)
+		static if(language==silq) if(auto bs=cast(BlockScope)this) if(bs.facts.length>state.numFacts) bs.facts=bs.facts[0..state.numFacts]; // (established after the snapshot)
 		resetDeclProps(state.declProps);
 		toRemove=state.toRemove;
 		symtab.clear();
@@ -5413,6 +5452,10 @@ class DataScope: CapturingScope!DatDecl{
 	}
 	override DatDecl getDatDecl(){ return decl; }
 }
+struct Fact{ // (`sides[0]=sides[1]`, or `sides[0]≠sides[1]` if `!equal`: each side is a classical integer variable without a known value or an integer constant, see `ast.semantic_.conditionFacts` and `BlockScope.facts`)
+	Expression[2] sides;
+	bool equal;
+}
 class BlockScope: NestedScope{
 	this(Scope parent,Annotation restriction_=Annotation.none,RestrictionCause restrictionCause_=RestrictionCause.init){
 		super(parent);
@@ -5455,6 +5498,7 @@ class BlockScope: NestedScope{
 	bool returns=false; // (on every path, see `returnsOnEveryPath`)
 	static if(language==silq) AbortingBranchEnd loweredLoopEnd; // (the end of the branch after a loop that does not exit normally, as without its lowering, see `restoreBeforeLoop` and `abortingBranchEnd`)
 	bool keepConstLocals=false; // (not forgotten when merging, e.g., for a `with` transformation)
+	static if(language==silq) Fact[] facts; // (established for the code of this scope from where they are added on: by the condition of a branch, by `assert`, or by the condition of a conditional in this scope whose other branch diverges, see `ast.semantic_.conditionFacts`; the types of the expressions analyzed in a scope where facts are visible have their uses of the variables that those facts relate at that scope, see `ast.semantic_.rescope`, and comparisons of types replace those variables by the representatives of their classes, see `ast.semantic_.factSubstitution`; where paths join, the types do not keep such uses, see `ast.semantic_.sanitize`)
 	bool loopFinalPass=false;
 	bool speculative=false,cutShort=false;
 	bool loopDeferredSpecificityCheck=false;

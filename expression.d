@@ -1173,7 +1173,9 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 static if(language==silq)
 bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (with the values that the definitions of variables determine, e.g., `n+1` and `4` after `n:=3`, see `knownValueOf`)
 	if(ctx.syntactic||!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
-	auto ka=knownForm(a,&ctx),kb=knownForm(b,&ctx);
+	import ast.semantic_:factSubstitution;
+	auto facts=factSubstitution(a,b); // (see `ast.scope_.BlockScope.facts`)
+	auto ka=knownForm(a,&ctx,facts),kb=knownForm(b,&ctx,facts);
 	if(ka is a&&kb is b||!sameLoopContexts(ka,kb,ctx)) return false;
 	auto syntactic=ctx.syntactic;
 	ctx.syntactic=true; // (the known values are already substituted)
@@ -1211,14 +1213,18 @@ bool hasBinders(Expression e){ // (substitution does not avoid capture)
 	return false;
 }
 static if(language==silq)
-Expression knownForm(Expression e,EqualityContext* ctx){ // (`e` with the known values of the variables that it mentions, e.g., `4` for `n+1` after `n:=3`, see `knownValueOf`)
+Expression knownForm(Expression e,EqualityContext* ctx,scope Expression delegate(Identifier) facts=null){ // (`e` with the known values of the variables that it mentions, e.g., `4` for `n+1` after `n:=3`, see `knownValueOf`; `facts`: the representatives of the variables that facts equate to others, also within the known values, see `ast.semantic_.factSubstitution`)
 	import ast.declaration:knownValueOf,acrossLoop;
 	import ast.type:freeIdentifiers;
 	if(!e.isSemCompleted()||hasBinders(e)) return e;
 	MapSX!(Id,Expression) subst;
 	SetX!Id other;
 	foreach(id;e.freeIdentifiers){
-		auto v=id.meaning&&!(ctx&&ctx.isBound(id.meaning))&&!acrossLoop(id.scope_,id.meaning.scope_)?knownValueOf(id.meaning):null; // (not for a use in a loop of a variable from outside the loop, whose later iterations may see another value)
+		auto bound=ctx&&id.meaning&&ctx.isBound(id.meaning);
+		auto v=facts&&!bound?facts(id):null;
+		if(!v) v=id.meaning&&!bound&&!acrossLoop(id.scope_,id.meaning.scope_)?knownValueOf(id.meaning):null; // (not for a use in a loop of a variable from outside the loop, whose later iterations may see another value)
+		if(v&&facts&&!cast(Identifier)v&&!v.asIntegerConstant()) v=knownForm(v,ctx,facts); // (a known value, which mentions variables without known values)
+		else if(auto vid=cast(Identifier)v) if(facts&&vid !is id) if(auto r=facts(vid)) v=r;
 		if(!v) other.insert(id.id);
 		else if(auto p=subst.getPtr(id.id)){ if(!isEqual(*p,v,null)) other.insert(id.id); }
 		else subst[id.id]=v;
@@ -1410,7 +1416,7 @@ class Identifier: Expression{
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		rhs=rhs.eval(); // (the value of the variable, also from a stated type, see `unify`)
-		if(id !in subst) return this==rhs||(meet?isSubtype(this,rhs):isSubtype(rhs,this)); // (also another version of the same variable, e.g., a split)
+		if(id !in subst) return this==rhs||(meet?isSubtype(this,rhs):isSubtype(rhs,this))||language==silq&&sameValue(rhs); // (also another version of the same variable, e.g., a split)
 		if(this==rhs){
 			if(subst[id].bound(meet)&&subst[id].bound(meet)!=this) return false;
 			subst[id].add(this,meet);
@@ -1454,6 +1460,9 @@ class Identifier: Expression{
 		addSubst(rhs);
 		return true;
 	}
+	static if(language==silq) private bool sameValue(Expression rhs){ // (classical integers that the type system considers equal, e.g., through known values, see `knownValuesEqual`)
+		return hasKnownValueType(this)&&hasKnownValueType(rhs)&&isEqual(this,rhs,null);
+	}else private bool sameValue(Expression rhs){ return false; }
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		if(auto r=cast(Identifier)rhs){
 			if(meaning&&r.meaning&&(ctx.isBound(meaning)||ctx.isBound(r.meaning)||meaning.canonicalSource is r.meaning.canonicalSource)){
