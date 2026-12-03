@@ -548,6 +548,7 @@ class FunctionDef: FixedPointDeclaration{
 	Scope annotationScope=null;
 	bool evaluatingAnnotation=false;
 	bool annotationDependsOnInference=false;
+	bool nestedAnnotations=false; // (a function that this one defines, directly or not, has such an annotation: this one is analyzed again once its type is final, see `ast.semantic_.semantic`)
 
 	// inference mode
 	bool finalPassDone=false;

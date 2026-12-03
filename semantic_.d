@@ -262,6 +262,7 @@ Expression presemantic(Declaration expr,Scope sc){
 				fd.annotationValue=value;
 				evaluateAnnotationAgain(fd); // (if the value is outdated already)
 				fd.inferringReturnType=true;
+				for(auto efd=sc.getFunction();efd;efd=efd.scope_?efd.scope_.getFunction():null) efd.nestedAnnotations=true; // (the end of the analysis of a nested function does not compare the annotation with the return type, see `annotationMismatch`)
 			}else fd.ret=value;
 			if(fd.ret&&fd.ret.isSemCompleted()) foreach(id;fd.ret.freeIdentifiers){
 				assert(!!id.meaning);
@@ -324,17 +325,16 @@ void joinAnnotation(FunctionDef fd){ // (at the start of an analysis, see `annot
 }
 bool annotationMismatch(FunctionDef fd){ // (once the types that the value of the annotation depends on are final, see `annotationSource`)
 	if(!fd.annotationSource||fd.isSemError()) return false;
-	auto source=fd.annotationSource;
-	fd.annotationSource=null;
-	if(fd.ret==fd.annotationValue) return false;
-	if(!evaluateAnnotation(fd,source.copy())){ // (error recovery: the value of the annotation is not known after all, e.g., `typeof(f())` once `f` turns out to have a `return` with an error, see `returnTypeUnknown`)
-		fd.setSemError();
-		return true;
+	if(fd.ret==fd.annotationValue){
+		fd.annotationSource=null;
+		return false;
 	}
 	auto inferred=fd.ret;
+	resetFunction(fd,fd); // (also evaluates the annotation again, in the new scope with the parameters, which it can mention, before the body opens them, see `evaluateAnnotationAgain`)
+	fd.annotationSource=null;
+	if(fd.isSemError()) return true; // (error recovery: the value of the annotation is not known after all, e.g., `typeof(f())` once `f` turns out to have a `return` with an error, see `returnTypeUnknown`)
 	fd.ret=fd.annotationValue; // (analyzed again with the value of the annotation, which reports the returned values that are incompatible with it)
 	fd.inferringReturnType=false;
-	resetFunction(fd,fd);
 	functionDefSemantic(fd,fd.scope_);
 	if(!fd.isSemError()){ // (e.g., the value of the annotation is smaller with a smaller return type)
 		fd.scope_.error("unable to determine return type for function",fd.loc);
@@ -640,6 +640,10 @@ Expression[] semantic(Expression[] exprs,Scope sc){
 			if(auto fd=cast(FunctionDef)expr){
 				if(annotationMismatch(fd)) continue;
 				bool reanalyze=false;
+				if(fd.nestedAnnotations&&!fd.isSemError()&&fd.scope_){ // (the annotations of the nested functions, evaluated again with the final types, see `annotationSource`)
+					fd.nestedAnnotations=false;
+					reanalyze=true;
+				}
 				if(fd.deferredSpecificityCheck && !fd.finalPassDone && !fd.isSemError() && fd.scope_){
 					fd.finalPassDone=true;
 					fd.deferredSpecificityCheck=false;
