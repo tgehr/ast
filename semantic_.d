@@ -2634,6 +2634,7 @@ struct FixedPointIterState{
 	bool restoreable; // (only a loop that is lowered restores its state before the loop, see `restoreBeforeLoop`, and its lowering reads the `const` blocks of the state before the last iteration, see `ScopeState.loopParams`)
 	bool dummyAnalysisRan=false;
 	static if(language==silq) UnreachableCode unreachable=null; // (see `lowerLoop`)
+	static if(language==silq) SetX!Id loopChanged; // (see `BlockScope.loopChanged`)
 	void beginIteration(){
 		prevStateSnapshot=nextStateSnapshot;
 		prevFlags=nextFlags;
@@ -2650,6 +2651,7 @@ struct FixedPointIterState{
 		forgetScope.isLoopEntry=true;
 		loopScope=new BlockScope(sc,restriction_,restrictionCause);
 		loopScope.isLoopBody=true;
+		static if(language==silq) forgetScope.loopChanged=loopScope.loopChanged=loopChanged;
 		return loopScope;
 	}
 	void endIteration(Scope sc,ref StmFlags flags,CompoundExp bdy){
@@ -3121,6 +3123,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	bool converged=false;
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(sc,flags);
+	static if(language==silq) state.loopChanged=loopChangedNames(fe.bdy);
 	int numTries=-1;
 	bool anyDeferredSpecificityCheck=false; // tracks across iterations
 	Declaration[] constForgets;
@@ -3258,6 +3261,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	static if(language==silq) sc.clearConsumed();
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(sc,flags);
+	static if(language==silq) state.loopChanged=loopChangedNames(we.bdy,we.cond);
 	bool converged=false;
 	bool condSucceeded=false;
 	Expression ncond=null;
@@ -3391,6 +3395,7 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	bool converged=false;
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(sc,flags);
+	static if(language==silq) state.loopChanged=loopChangedNames(re.bdy);
 	int numTries=-1;
 	bool anyDeferredSpecificityCheck=false; // tracks across iterations
 	Declaration[] constForgets;
@@ -3437,6 +3442,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 	Expression ncond=null;
 	BlockScope lsc=null,xsc=null;
 	auto state=startFixedPointIteration(sc,flags);
+	static if(language==silq) state.loopChanged=loopChangedNames(dw.bdy,dw.cond,dw.reset);
 	bool converged=false;
 	int numTries=-1;
 	bool anyDeferredSpecificityCheck=false; // tracks across iterations
@@ -4135,7 +4141,7 @@ Fact[] conditionFacts(Expression cond,bool polarity){ // (the facts that hold wh
 	if(!c0&&!c1&&factAtomType(sides[0])!=factAtomType(sides[1])) return null; // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types)
 	return [Fact(sides,equal)];
 }
-private struct FactClasses{ // (the classes of the variables, constants and other expressions that facts equate, see `Scope.visibleFacts`)
+private final class FactClasses{ // (the classes of the variables, constants and other expressions that facts equate, see `Scope.visibleFacts`)
 	Expression[] atoms;
 	size_t[] parent;
 	Expression[] normalized; // (the atoms with the representatives of the variables that they mention, see `normalize`)
@@ -4446,6 +4452,13 @@ bool arithmeticallyEqual(Expression a,Expression b,ref EqualityContext ctx,Expre
 	Arithmetic.Polynomial d;
 	return arithmeticDifference(a,b,ctx,equations,d)&&!d.length;
 }
+private FactClasses factClasses(Scope sc,Fact[] facts){ // (of the facts visible at `sc`, which it keeps for the next comparisons there with the same facts, as the classes compare the expressions of the facts with each other, see `FactClasses.normalize`)
+	auto bs=cast(BlockScope)sc;
+	if(bs) if(auto c=cast(FactClasses)bs.factClasses) if(c.facts.length==facts.length&&zip(c.facts,facts).all!(p=>p[0].sides[0] is p[1].sides[0]&&p[0].sides[1] is p[1].sides[1]&&p[0].equal==p[1].equal)) return c;
+	auto r=new FactClasses(facts);
+	if(bs) bs.factClasses=r;
+	return r;
+}
 private Expression withScope(Expression t,Scope sc,scope bool delegate(Identifier) which){ // (`t` with the uses `which` selects at `sc` instead, unless another variable of the same name is used as well; not for a type that defines functions, e.g., in a `let` expression, whose copy would define other ones: the comparisons do not replace variables in it, see `knownForm`)
 	foreach(x;t.subexpressions) if(cast(LambdaExp)x||cast(LetExp)x||cast(FunctionDef)x) return t;
 	MapSX!(Id,Expression) subst;
@@ -4474,7 +4487,7 @@ Expression rescope(Expression t,Scope sc){ // (`t` with the uses of the variable
 	if(!t||!sc||!t.isSemCompleted()||t.isSemError()||t.isLeafType()) return t;
 	auto facts=sc.visibleEqualities();
 	if(!facts.length) return t;
-	auto classes=FactClasses(facts);
+	auto classes=factClasses(sc,facts);
 	bool related(Declaration d){ // (a variable that the facts equate to others or that an expression that they equate to another value mentions, or one whose known value mentions one, e.g., `k` after `k:=m` where `n=m`)
 		if(classes.classOfDecl(d)>=0||classes.mentionedInClass(d)) return true;
 		if(acrossLoop(sc,d.scope_)) return false; // (see `knownForm`)
@@ -4489,7 +4502,6 @@ private bool scopedFacts(Scope s,Scope target){ // (facts visible at `s` that ar
 		auto bs=cast(BlockScope)s;
 		if(!bs) break;
 		if(bs.facts.any!(f=>f.equal)) return true;
-		if(bs.isLoopBody) break;
 	}
 	return false;
 }
@@ -4507,7 +4519,6 @@ private Scope factScope(Scope s){ // (the innermost scope that encloses `s` or i
 		auto bs=cast(BlockScope)s;
 		if(!bs) return null;
 		if(bs.facts.any!(f=>f.equal)) return bs;
-		if(bs.isLoopBody) return null;
 	}
 	return null;
 }
@@ -4522,9 +4533,15 @@ FactContext factSubstitution(Expression a,Expression b){ // (the representatives
 	}
 	auto none=FactContext(null,(Expression x,Expression y,ref EqualityContext ctx)=>arithmeticallyEqual(x,y,ctx,null));
 	if(!at) return none;
+	SetX!Id changed; // (by the loops whose bodies are around uses in `a` and `b` and not around `at`: their facts do not hold for them, see `Scope.visibleFacts`)
+	foreach(e;only(a,b)) foreach(id;e.freeIdentifiers){
+		for(auto s=id.scope_;s&&s !is at&&!at.isNestedIn(s);s=s.parentScope())
+			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody||bs.isLoopEntry) foreach(n;bs.loopChanged) changed.insert(n);
+	}
 	auto facts=at.visibleEqualities();
+	if(changed.length) facts=facts.filter!(f=>!factMentions(f,changed)).array;
 	if(!facts.length) return none;
-	auto classes=new FactClasses(facts);
+	auto classes=factClasses(at,facts);
 	if(!classes.atoms.length) return none;
 	return FactContext((Identifier id)=>id.meaning?classes.representative(id.meaning,at,id.loc):null,&classes.congruent);
 }
@@ -4543,6 +4560,64 @@ private bool outsideBranches(Expression t,Scope[] branches){ // (`t` mentions on
 		if(branches.any!(b=>!currentVersion(id.meaning,b))) return false;
 	}
 	return true;
+}
+bool factMentions(Fact f,ref SetX!Id names){ // (one of the variables of `names`, by their names, see `BlockScope.loopChanged`)
+	foreach(side;f.sides) foreach(id;side.freeIdentifiers) if((id.meaning&&id.meaning.name?id.meaning.name.id:id.id) in names) return true;
+	return false;
+}
+SetX!Id loopChangedNames(Expression[] parts...){ // (the names of the variables that the parts of a loop may change, see `BlockScope.loopChanged`: that they define, assign, forget or move, not, e.g., those that the types of the definitions mention, e.g., `m` for `w:!𝔹^m:=x`)
+	SetX!Id r;
+	void target(Expression x){
+		if(auto id=cast(Identifier)x) r.insert(id.meaning&&id.meaning.name?id.meaning.name.id:id.id);
+		else if(auto tpl=cast(TupleExp)x) foreach(c;tpl.e) target(c);
+		else if(auto vec=cast(VectorExp)x) foreach(c;vec.e) target(c);
+		else if(auto tae=cast(TypeAnnotationExp)x) target(tae.e);
+		else if(auto idx=cast(IndexExp)x) target(idx.e);
+		else if(auto sl=cast(SliceExp)x) target(sl.e);
+		else if(auto fe=cast(FieldExp)x) target(fe.e);
+		else if(auto ce=cast(CallExp)x) target(ce.arg); // (a reversed call)
+		else if(auto cat=cast(BinaryExp!(Tok!"~"))x){ target(cat.e1); target(cat.e2); }
+		else foreach(c;x.components) target(c); // (conservatively)
+	}
+	foreach(e;parts) if(e) visitStm(e,(Expression x){
+		if(auto fe=cast(ForgetExp)x) target(fe.var);
+		else if(auto ae=cast(AAssignExp)x) target(ae.e1);
+		else if(auto de=cast(DefineExp)x) target(de.e1);
+		else if(auto ce=cast(CallExp)x){ if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") target(ce.arg); }
+		else if(auto id=cast(Identifier)x){ if(id.moved) target(id); }
+	});
+	return r;
+}
+Fact[] loopFunctionFacts(FunctionDef fd){ // (the facts at the loop that `fd` lowers, see `ast.looplowering`, as in its body, see `Scope.visibleFacts`: for the variables that the loop does not change, which `fd` captures or has as `const` parameters of the same names; not those that mention the variables that the loop changes, which `fd` passes on as other parameters)
+	auto sc=fd.scope_;
+	if(!sc||!fd.body_||!fd.body_.blscope_) return null;
+	Fact[] r;
+	foreach(f;sc.visibleFacts()){
+		MapSX!(Id,Expression) subst;
+		bool ok=true;
+		foreach(side;f.sides) foreach(id;side.freeIdentifiers){
+			auto d=id.meaning;
+			if(!d||d.isToplevelDeclaration()||!d.name) continue;
+			auto i=fd.params.countUntil!(p=>p.name&&p.name.id==d.name.id);
+			if(i<0) continue; // (captured, or not in the loop)
+			auto p=fd.params[i];
+			if(!p.isConst||!currentVersion(d,sc)){ ok=false; break; } // (a version that the loop changes, which `fd` passes on as a parameter that is not `const`, or another version than the one at the loop, whose value the parameter has)
+			auto nid=new Identifier(p.getId);
+			nid.loc=id.loc;
+			nid.meaning=p;
+			nid.type=typeForDecl(p);
+			nid.scope_=fd.body_.blscope_;
+			nid.constLookup=true;
+			if(!nid.type){ ok=false; break; }
+			nid.setSemCompleted();
+			if(auto q=subst.getPtr(id.id)){ if((cast(Identifier)*q).meaning !is p){ ok=false; break; } }
+			else subst[id.id]=nid;
+		}
+		if(!ok) continue;
+		Expression[2] sides=[f.sides[0].substitute(subst),f.sides[1].substitute(subst)];
+		r~=Fact(sides,f.equal);
+	}
+	return r;
 }
 Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ // (the first of `types`, the types of a value in the branches of a conditional, that is the type of the values of all of them under the facts of their branches and mentions only variables visible at `parent`, e.g., `𝔹^m` for `𝔹^n` where `n=m` and `𝔹^m` in a branch without that fact, see `BlockScope.facts`; or `null`)
 	if(!branches.any!(b=>b.visibleEqualities().length)) return null;
@@ -4578,7 +4653,7 @@ bool factsDistinct(Expression e1,Expression e2,Scope sc){ // (the facts visible 
 	auto facts=sc.visibleFacts();
 	if(!facts.length) return false;
 	auto a1=factAtom(e1),a2=factAtom(e2);
-	return a1&&a2&&FactClasses(facts).distinct(a1,a2);
+	return a1&&a2&&new FactClasses(facts).distinct(a1,a2);
 }
 }
 auto defineLhsContext(ExpSemContext expSem,Expression type,Expression initializer){
@@ -12903,6 +12978,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		erpBeforeBody(fd); // early-return elimination, stage 1
 		openParameters(fd,fsc);
 	}
+	static if(language==silq) if(fd.lowersLoop&&fd.body_&&fd.body_.blscope_) fd.body_.blscope_.facts=loopFunctionFacts(fd);
 	auto bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
 	fd.body_=bdy;
 	fd.type=unit;

@@ -2975,14 +2975,16 @@ abstract class Scope{
 			return !ite.cond.type.isClassical()||bs.returns||passesThrough(bs);
 		}else return true;
 	}
-	static if(language==silq) final Fact[] visibleFacts(){ // (of this scope and of the enclosing ones in the same function, but not of those outside of the innermost loop body, as `--remove-loops` passes the variables from there to the function of the loop, see `ast.declaration.acrossLoop`)
+	static if(language==silq) final Fact[] visibleFacts(){ // (of this scope and of the enclosing ones in the same function, also around loop bodies, but not those that mention the variables that the loops may change, whose versions in the bodies count as those before the loops, see `BlockScope.loopChanged`; the function of a loop of `--remove-loops` gets the facts at the loop for the variables that it captures or passes on unchanged, see `ast.semantic_.loopFunctionFacts`)
+		import ast.semantic_:factMentions;
 		Fact[] r;
+		SetX!Id changed; // (by the loops whose bodies are around this scope, below `s`)
 		for(Scope s=this;s;s=s.parentScope()){
 			if(cast(RawProductScope)s) continue;
 			auto bs=cast(BlockScope)s;
 			if(!bs) break;
-			r~=bs.facts;
-			if(bs.isLoopBody) break;
+			foreach(f;bs.facts) if(!changed.length||!factMentions(f,changed)) r~=f;
+			if(bs.isLoopBody||bs.isLoopEntry) foreach(n;bs.loopChanged) changed.insert(n);
 		}
 		return r;
 	}
@@ -5506,6 +5508,8 @@ class BlockScope: NestedScope{
 	static if(language==silq) AbortingBranchEnd loweredLoopEnd; // (the end of the branch after a loop that does not exit normally, as without its lowering, see `restoreBeforeLoop` and `abortingBranchEnd`)
 	bool keepConstLocals=false; // (not forgotten when merging, e.g., for a `with` transformation)
 	static if(language==silq) Fact[] facts; // (established for the code of this scope from where they are added on: by the condition of a branch or of the body of a `while` loop, by `assert`, or by the condition of a conditional in this scope whose other branch diverges, see `ast.semantic_.conditionFacts`; the types of the expressions analyzed in a scope where facts are visible have their uses of the variables that those facts relate at that scope, see `ast.semantic_.rescope`, and comparisons of types replace those variables by the representatives of their classes and compare the other values that the facts equate through their classes, see `ast.semantic_.factSubstitution`; where paths join, the types do not keep such uses, see `ast.semantic_.sanitize`)
+	static if(language==silq) Object factClasses; // (the classes of the facts that the last comparison at this scope used, for the next ones with the same facts, see `ast.semantic_.factClasses`)
+	static if(language==silq) SetX!Id loopChanged; // (of the body of a loop and of its entry scope: the names of the variables that the loop may change, see `ast.semantic_.loopChangedNames`, whose facts from outside of the loop do not hold in it, as its body sees the versions that it changes as those from before the loop, see `visibleFacts`)
 	bool loopFinalPass=false;
 	bool speculative=false,cutShort=false;
 	bool loopDeferredSpecificityCheck=false;
