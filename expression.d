@@ -1180,11 +1180,15 @@ bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (wi
 	import ast.semantic_:factSubstitution;
 	auto facts=factSubstitution(a,b); // (see `ast.scope_.BlockScope.facts`)
 	auto ka=knownForm(a,&ctx,facts.representative),kb=knownForm(b,&ctx,facts.representative);
-	if(!sameLoopContexts(ka,kb,ctx)) return false;
 	auto syntactic=ctx.syntactic,congruent=ctx.congruent;
 	ctx.syntactic=true; // (the known values are already substituted)
-	ctx.congruent=facts.congruent; // (also the laws of arithmetic, e.g., for `n+m` and `m+n`, see `ast.semantic_.arithmeticallyEqual`)
 	scope(exit) ctx.syntactic=syntactic, ctx.congruent=congruent;
+	if(!sameLoopContexts(ka,kb,ctx)){ // (without known values and facts, only by the laws of arithmetic, which compare the variables as the syntactic comparison does, e.g., `n+m` and `m+n` for the type of a value that a loop carries and the one that its body computes)
+		import ast.semantic_:arithmeticallyEqual;
+		ctx.congruent=(Expression x,Expression y,ref EqualityContext c)=>arithmeticallyEqual(x,y,c,null);
+		return ctx.congruent(a,b,ctx);
+	}
+	ctx.congruent=facts.congruent; // (also the laws of arithmetic, e.g., for `n+m` and `m+n`, see `ast.semantic_.arithmeticallyEqual`)
 	if(ka is a&&kb is b&&!facts.representative) return ctx.congruent(ka,kb,ctx); // (the comparison of the components failed already)
 	return isEqual(ka,kb,&ctx);
 }
