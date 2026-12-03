@@ -2986,6 +2986,9 @@ abstract class Scope{
 		}
 		return r;
 	}
+	static if(language==silq) final Fact[] visibleEqualities(){ // (the visible facts that equate values, which the comparisons use, see `ast.semantic_.factSubstitution`; the others only serve the alias analysis, see `ast.semantic_.factsDistinct`)
+		return visibleFacts().filter!(f=>f.equal).array;
+	}
 	static bool passesThrough(Scope sc){ // (`sc` is a branch of a conditional under quantum control whose branches do not return: the code generator does not split the variables that all of its branches keep on their paths that do not abort, as the paths that abort do not need their values, see `ScopeWriter.genSplit` in hqir.d, so that consumptions on those paths do not change the dependencies, as without quantum control)
 		static if(language==silq){
 			auto bs=cast(BlockScope)sc;
@@ -3532,7 +3535,7 @@ abstract class Scope{
 			return goneConstLocals.length||goneLocals.length?eliminateVariables(type,&gone,&gone):type;
 		}
 		static if(language==silq) MapSX!(Id,Expression) commonTypes; // (of the variables whose versions have different types that are the same under the facts of the branches, see `ast.semantic_.commonBranchType`)
-		static if(language==silq) if(scopes.length==2&&scopes.any!(s=>s.visibleFacts().length)){
+		static if(language==silq) if(scopes.length==2&&scopes.any!(s=>s.visibleEqualities().length)){
 			import ast.semantic_:commonBranchType,typeForDecl;
 			keys.forEach(scopes[0].rnsymtab.dup,(Declaration d0){
 				auto id=d0.getId;
@@ -5452,7 +5455,7 @@ class DataScope: CapturingScope!DatDecl{
 	}
 	override DatDecl getDatDecl(){ return decl; }
 }
-struct Fact{ // (`sides[0]=sides[1]`, or `sides[0]≠sides[1]` if `!equal`: each side is a classical integer variable without a known value or an integer constant, see `ast.semantic_.conditionFacts` and `BlockScope.facts`)
+struct Fact{ // (`sides[0]=sides[1]`, or `sides[0]≠sides[1]` if `!equal`: each side is a classical integer variable without a known value, an integer constant, or another deterministic expression in such variables, e.g., `m+1` or `f(m)`, see `ast.semantic_.conditionFacts` and `BlockScope.facts`)
 	Expression[2] sides;
 	bool equal;
 }
@@ -5498,7 +5501,7 @@ class BlockScope: NestedScope{
 	bool returns=false; // (on every path, see `returnsOnEveryPath`)
 	static if(language==silq) AbortingBranchEnd loweredLoopEnd; // (the end of the branch after a loop that does not exit normally, as without its lowering, see `restoreBeforeLoop` and `abortingBranchEnd`)
 	bool keepConstLocals=false; // (not forgotten when merging, e.g., for a `with` transformation)
-	static if(language==silq) Fact[] facts; // (established for the code of this scope from where they are added on: by the condition of a branch, by `assert`, or by the condition of a conditional in this scope whose other branch diverges, see `ast.semantic_.conditionFacts`; the types of the expressions analyzed in a scope where facts are visible have their uses of the variables that those facts relate at that scope, see `ast.semantic_.rescope`, and comparisons of types replace those variables by the representatives of their classes, see `ast.semantic_.factSubstitution`; where paths join, the types do not keep such uses, see `ast.semantic_.sanitize`)
+	static if(language==silq) Fact[] facts; // (established for the code of this scope from where they are added on: by the condition of a branch or of the body of a `while` loop, by `assert`, or by the condition of a conditional in this scope whose other branch diverges, see `ast.semantic_.conditionFacts`; the types of the expressions analyzed in a scope where facts are visible have their uses of the variables that those facts relate at that scope, see `ast.semantic_.rescope`, and comparisons of types replace those variables by the representatives of their classes and compare the other values that the facts equate through their classes, see `ast.semantic_.factSubstitution`; where paths join, the types do not keep such uses, see `ast.semantic_.sanitize`)
 	bool loopFinalPass=false;
 	bool speculative=false,cutShort=false;
 	bool loopDeferredSpecificityCheck=false;

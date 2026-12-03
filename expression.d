@@ -949,6 +949,7 @@ struct EqualityContext{
 	private MapSX!(Declaration,Declaration) mapL, mapR;
 	bool syntactic=false; // (without the known values of variables, as for `==`, see `knownValuesEqual`)
 	bool byName=false; // (free variables with the same canonical source are equal only if they have the same names, as for the code generator, which finds variables by name, see `hqir.Writer.exprInfoImpl`)
+	static if(language==silq) bool delegate(Expression,Expression) congruent; // (values that facts equate, see `knownValuesEqual`)
 	private static Declaration source(Declaration d){
 		return d?d.canonicalSource:d;
 	}
@@ -961,6 +962,7 @@ struct EqualityContext{
 		r.mapR=mapL;
 		r.syntactic=syntactic;
 		r.byName=byName;
+		static if(language==silq) r.congruent=congruent;
 		return r;
 	}
 	bool lookup(Declaration l,Declaration r){
@@ -1155,6 +1157,7 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 	EqualityContext fresh;
 	if(!ctx) ctx=&fresh;
 	if(a.isEqualImpl(b,*ctx)) return true;
+	static if(language==silq) if(ctx.congruent&&ctx.congruent(a,b)) return true;
 	// (types may be evaluated to different extents, e.g., an annotation and its substituted copy)
 	if(a.isSemCompleted()&&b.isSemCompleted()&&a.type&&b.type&&isTypeTy(a.type)&&isTypeTy(b.type)){
 		auto ea=a.eval(),eb=b.eval();
@@ -1175,11 +1178,12 @@ bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (wi
 	if(ctx.syntactic||!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
 	import ast.semantic_:factSubstitution;
 	auto facts=factSubstitution(a,b); // (see `ast.scope_.BlockScope.facts`)
-	auto ka=knownForm(a,&ctx,facts),kb=knownForm(b,&ctx,facts);
-	if(ka is a&&kb is b||!sameLoopContexts(ka,kb,ctx)) return false;
-	auto syntactic=ctx.syntactic;
+	auto ka=knownForm(a,&ctx,facts.representative),kb=knownForm(b,&ctx,facts.representative);
+	if(ka is a&&kb is b&&!facts.congruent||!sameLoopContexts(ka,kb,ctx)) return false;
+	auto syntactic=ctx.syntactic,congruent=ctx.congruent;
 	ctx.syntactic=true; // (the known values are already substituted)
-	scope(exit) ctx.syntactic=syntactic;
+	ctx.congruent=facts.congruent;
+	scope(exit) ctx.syntactic=syntactic, ctx.congruent=congruent;
 	return isEqual(ka,kb,&ctx);
 }
 static if(language==silq)

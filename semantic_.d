@@ -3302,6 +3302,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 				if(id.meaning&&id.meaning.name&&id.meaning.name.id !in redefined)
 					if(auto lu=wesc.lastUses.get(id.meaning,true)) if(lu.use is id) lu.loopGuard=true;
 			wesc.clearConsumed();
+			wesc.facts=conditionFacts(ncond,true); // (as in the branch of the conditional of the function of the loop of `--remove-loops`, see `ast.looplowering`)
 		}
 		propErr(ncond,we);
 		condSucceeded|=ncond.isSemCompleted();
@@ -4084,7 +4085,7 @@ Expression definedValue(Expression e){ // (the known value of a variable that `e
 	return r is e?e.eval():r;
 }
 static if(language==silq){
-private Expression factAtom(Expression e){ // (the side of a fact for `e`, a deterministic classical integer, see `Fact`: its known form, if that is a variable without a known value or an integer constant)
+private Expression factAtom(Expression e){ // (the side of a fact for `e`, a deterministic classical integer, see `Fact`: its known form, if that is a variable without a known value or an integer constant, or else another expression, e.g., `m+1` or `f(m)` for a deterministic function `f`)
 	if(!e||!e.isSemCompleted()||e.isSemError()||!hasKnownValueType(e)||!e.isDeterministic()||hasBinders(e)) return null;
 	auto k=unwrap(knownForm(e,null));
 	if(k.isSemError()) return null;
@@ -4092,8 +4093,14 @@ private Expression factAtom(Expression e){ // (the side of a fact for `e`, a det
 	if(auto id=cast(Identifier)k){
 		auto vd=cast(VarDecl)id.meaning;
 		if(vd&&!vd.isToplevelDeclaration()&&!knownValueOf(vd)&&hasKnownValueType(id)) return id;
+		return null;
 	}
-	return null;
+	if(!k.isSemCompleted()||!k.type||!hasKnownValueType(k)||!k.isDeterministic()||hasBinders(k)) return null;
+	return k;
+}
+private Expression factAtomType(Expression a){ // (of the values of a side of a fact, see `factAtom`)
+	if(auto id=cast(Identifier)a) return typeForDecl(id.meaning);
+	return a.type;
 }
 Fact[] conditionFacts(Expression cond,bool polarity){ // (the facts that hold where the classical condition `cond` has the value `polarity`, e.g., `n=m` in the `then` branch of `if n=m`: of the operands of a conjunction where it holds, of those of a disjunction where it does not)
 	cond=unwrap(cond);
@@ -4110,6 +4117,10 @@ Fact[] conditionFacts(Expression cond,bool polarity){ // (the facts that hold wh
 	bool equal;
 	if(auto ee=cast(EqExp)cond){ sides=[ee.e1,ee.e2]; equal=polarity; }
 	else if(auto ne=cast(NeqExp)cond){ sides=[ne.e1,ne.e2]; equal=!polarity; }
+	else if(auto le=cast(LtExp)cond){ if(!polarity) return null; sides=[le.e1,le.e2]; equal=false; } // (only `≠`, for the alias analysis)
+	else if(auto ge=cast(GtExp)cond){ if(!polarity) return null; sides=[ge.e1,ge.e2]; equal=false; }
+	else if(auto le=cast(LeExp)cond){ if(polarity) return null; sides=[le.e1,le.e2]; equal=false; }
+	else if(auto ge=cast(GeExp)cond){ if(polarity) return null; sides=[ge.e1,ge.e2]; equal=false; }
 	else return null;
 	foreach(ref s;sides){
 		s=factAtom(s);
@@ -4117,12 +4128,13 @@ Fact[] conditionFacts(Expression cond,bool polarity){ // (the facts that hold wh
 	}
 	auto c0=sides[0].asIntegerConstant(),c1=sides[1].asIntegerConstant();
 	if(c0&&c1) return null; // (no variable)
-	if(!c0&&!c1&&typeForDecl((cast(Identifier)sides[0]).meaning)!=typeForDecl((cast(Identifier)sides[1]).meaning)) return null; // (variables of different types, e.g., `!ℕ` and `!ℤ`, whose values are not interchangeable in types)
+	if(!c0&&!c1&&factAtomType(sides[0])!=factAtomType(sides[1])) return null; // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types)
 	return [Fact(sides,equal)];
 }
-private struct FactClasses{ // (the classes of the variables and constants that facts equate, see `Scope.visibleFacts`)
+private struct FactClasses{ // (the classes of the variables, constants and other expressions that facts equate, see `Scope.visibleFacts`)
 	Expression[] atoms;
 	size_t[] parent;
+	Expression[] normalized; // (the atoms with the representatives of the variables that they mention, see `normalize`)
 	Fact[] facts;
 	this(Fact[] facts){
 		this.facts=facts;
@@ -4130,12 +4142,58 @@ private struct FactClasses{ // (the classes of the variables and constants that 
 			auto i=index(f.sides[0]),j=index(f.sides[1]);
 			if(f.equal) unite(i,j);
 		}
+		normalize();
+	}
+	private static bool syntacticallyEqual(Expression a,Expression b){
+		EqualityContext ctx;
+		ctx.syntactic=true;
+		return isEqual(a,b,&ctx);
 	}
 	static bool same(Expression a,Expression b){
 		auto ca=a.asIntegerConstant(),cb=b.asIntegerConstant();
 		if(ca||cb) return ca&&cb&&ca.get()==cb.get();
 		auto ia=cast(Identifier)a,ib=cast(Identifier)b;
-		return ia&&ib&&ia.meaning&&ib.meaning&&ia.meaning.canonicalSource is ib.meaning.canonicalSource;
+		if(ia||ib) return ia&&ib&&ia.meaning&&ib.meaning&&ia.meaning.canonicalSource is ib.meaning.canonicalSource;
+		return syntacticallyEqual(a,b); // (the known forms of the sides, see `factAtom`)
+	}
+	private static bool isExpression(Expression a){ return !cast(Identifier)a&&!a.asIntegerConstant(); }
+	private void normalize(){ // (also puts expressions that are the same with the representatives of the variables that they mention into the same class, e.g., `m+1` and `k+1` where `m=k`, and those that are then constants into the class of the constant, e.g., `m+1` and `3` where `m=2`)
+		for(bool changed=true;changed;){
+			changed=false;
+			normalized=atoms.map!(a=>isExpression(a)?knownForm(a,null,(Identifier id)=>id.meaning?representative(id.meaning,null,id.loc):null):a).array;
+			foreach(i;0..normalized.length) if(isExpression(atoms[i])){
+				if(auto v=normalized[i].asIntegerConstant(true)){
+					auto j=index(makeIntConstant(v.get(),atoms[i].type));
+					if(find(i)!=find(j)){
+						unite(i,j);
+						changed=true;
+					}
+					continue;
+				}
+				foreach(j;0..i) if(isExpression(atoms[j])&&find(i)!=find(j)&&syntacticallyEqual(normalized[i],normalized[j])){
+					unite(i,j);
+					changed=true;
+				}
+			}
+		}
+	}
+	private ptrdiff_t nontrivial(size_t c){ // (`c`, or `-1` if no other atom is in the class)
+		foreach(j;0..atoms.length) if(j!=c&&find(j)==c) return c;
+		return -1;
+	}
+	ptrdiff_t classOfNormalized(Expression e){ // (of `e` with the representatives of the variables that it mentions, see `congruent`; `-1` if no fact equates it to another value)
+		if(auto v=e.asIntegerConstant()){
+			foreach(i,a;atoms) if(auto w=a.asIntegerConstant()) if(v.get()==w.get()) return nontrivial(find(i));
+			return -1;
+		}
+		if(auto id=cast(Identifier)e) return id.meaning?classOfDecl(id.meaning):-1;
+		if(!hasKnownValueType(e)) return -1;
+		foreach(i,a;atoms) if(isExpression(a)&&syntacticallyEqual(e,normalized[i])) return nontrivial(find(i));
+		return -1;
+	}
+	bool congruent(Expression a,Expression b){ // (the facts equate the values of `a` and `b`, with the representatives of the variables that they mention, e.g., `n` and `m+1` for `n=m+1`, see `knownValuesEqual`)
+		auto ca=classOfNormalized(a);
+		return ca>=0&&ca==classOfNormalized(b);
 	}
 	private size_t index(Expression a){
 		foreach(i,b;atoms) if(same(a,b)) return i;
@@ -4155,6 +4213,15 @@ private struct FactClasses{ // (the classes of the variables and constants that 
 		foreach(i,b;atoms) if(same(a,b)) return find(i);
 		return -1;
 	}
+	bool mentionedInClass(Declaration d){ // (by an expression that the facts equate with another value, e.g., `m` for `n=m+1`, see `rescope`)
+		foreach(i,a;atoms){
+			if(cast(Identifier)a||a.asIntegerConstant()) continue;
+			auto c=find(i);
+			if(!iota(atoms.length).any!(j=>j!=i&&find(j)==c)) continue;
+			if(a.freeIdentifiers.any!(x=>x.meaning&&x.meaning.canonicalSource is d.canonicalSource)) return true;
+		}
+		return false;
+	}
 	ptrdiff_t classOfDecl(Declaration d){ // (that equates `d` with another variable or with a constant)
 		foreach(i,b;atoms) if(auto id=cast(Identifier)b) if(id.meaning.canonicalSource is d.canonicalSource){
 			auto c=find(i);
@@ -4163,7 +4230,7 @@ private struct FactClasses{ // (the classes of the variables and constants that 
 		}
 		return -1;
 	}
-	Expression representative(Declaration d,Scope sc,Location loc){ // (the same for all variables of the class of `d`, with the scope `sc`: its constant, or else the variable declared first)
+	Expression representative(Declaration d,Scope sc,Location loc){ // (the same for all variables of the class of `d`, with the scope `sc`: its constant, or else the variable declared first; the other expressions of the class are not substituted, but compared through `congruent`)
 		auto c=classOfDecl(d);
 		if(c<0) return null;
 		auto type=typeForDecl(d);
@@ -4239,23 +4306,23 @@ private Expression withScope(Expression t,Scope sc,scope bool delegate(Identifie
 }
 Expression rescope(Expression t,Scope sc){ // (`t` with the uses of the variables that the facts visible at `sc` equate to others at `sc`, so that comparisons apply those facts, see `factSubstitution`: the types of the expressions analyzed at `sc`)
 	if(!t||!sc||!t.isSemCompleted()||t.isSemError()||t.isLeafType()) return t;
-	auto facts=sc.visibleFacts();
+	auto facts=sc.visibleEqualities();
 	if(!facts.length) return t;
 	auto classes=FactClasses(facts);
-	bool related(Declaration d){ // (a variable that the facts equate to others, or one whose known value mentions one, e.g., `k` after `k:=m` where `n=m`)
-		if(classes.classOfDecl(d)>=0) return true;
+	bool related(Declaration d){ // (a variable that the facts equate to others or that an expression that they equate to another value mentions, or one whose known value mentions one, e.g., `k` after `k:=m` where `n=m`)
+		if(classes.classOfDecl(d)>=0||classes.mentionedInClass(d)) return true;
 		if(acrossLoop(sc,d.scope_)) return false; // (see `knownForm`)
 		auto kv=knownValueOf(d);
-		return kv&&kv.freeIdentifiers.any!(x=>x.meaning&&classes.classOfDecl(x.meaning)>=0);
+		return kv&&kv.freeIdentifiers.any!(x=>x.meaning&&(classes.classOfDecl(x.meaning)>=0||classes.mentionedInClass(x.meaning)));
 	}
 	return withScope(t,sc,(Identifier id)=>id.scope_ !is sc&&related(id.meaning));
 }
-private bool scopedFacts(Scope s,Scope target){ // (facts visible at `s` that are not visible at `target`, which encloses it)
+private bool scopedFacts(Scope s,Scope target){ // (facts visible at `s` that are not visible at `target`, which encloses it, and equate values, see `factScope`)
 	for(;s&&s !is target;s=s.parentScope()){
 		if(cast(RawProductScope)s) continue;
 		auto bs=cast(BlockScope)s;
 		if(!bs) break;
-		if(bs.facts.length) return true;
+		if(bs.facts.any!(f=>f.equal)) return true;
 		if(bs.isLoopBody) break;
 	}
 	return false;
@@ -4264,23 +4331,35 @@ Expression sanitize(Expression t,Scope target){ // (`t`, a type from a scope nes
 	if(!t||!target||!t.isSemCompleted()||t.isSemError()||t.isLeafType()) return t;
 	return withScope(t,target,(Identifier id)=>id.scope_&&id.scope_ !is target&&id.scope_.isNestedIn(target)&&scopedFacts(id.scope_,target));
 }
-Expression delegate(Identifier) factSubstitution(Expression a,Expression b){ // (the representatives of the variables that the facts at the comparison of `a` and `b` equate to others, see `knownValuesEqual`: the facts visible at the innermost of the scopes of the uses of variables in them that have facts, where it is compared, as the types that leave scopes with facts do not keep uses at those scopes, see `sanitize`; uses at such scopes of which none encloses the others are compared at a scope that encloses them, e.g., at a merge)
+struct FactContext{ // (see `factSubstitution`)
+	Expression delegate(Identifier) representative; // (of a variable that facts equate to other values)
+	bool delegate(Expression,Expression) congruent; // (values that facts equate, with the representatives of the variables that they mention, e.g., `n` and `m+1` for `n=m+1`)
+}
+private Scope factScope(Scope s){ // (the innermost scope that encloses `s` or is `s` and adds facts that equate values, whose visible facts are those of `s` that equate values; `null` if `s` has none)
+	for(;s;s=s.parentScope()){
+		if(cast(RawProductScope)s) continue;
+		auto bs=cast(BlockScope)s;
+		if(!bs) return null;
+		if(bs.facts.any!(f=>f.equal)) return bs;
+		if(bs.isLoopBody) return null;
+	}
+	return null;
+}
+FactContext factSubstitution(Expression a,Expression b){ // (the representatives of the variables that the facts at the comparison of `a` and `b` equate to others, and the values that they equate, see `knownValuesEqual`: the facts visible at the innermost of the scopes of the uses of variables in them that have facts, where it is compared, as the types that leave scopes with facts do not keep uses at those scopes, see `sanitize`; uses at such scopes of which none encloses the others are compared at a scope that encloses them, e.g., at a merge; a scope that adds no facts that equate values counts as the scope that adds the ones that it sees, see `factScope`, e.g., the other branch of `if n=m` within `assert(m=k)`)
 	Scope at=null;
-	Scope[] without; // (scopes of uses that have no facts, which do not decide the scope of the comparison)
 	foreach(e;only(a,b)) foreach(id;e.freeIdentifiers){
-		auto s=id.scope_;
-		if(!s||s is at||without.any!(x=>x is s)) continue;
-		if(!s.visibleFacts().length){ without~=s; continue; }
+		auto s=id.scope_?factScope(id.scope_):null;
+		if(!s||s is at) continue;
 		if(!at||s.isNestedIn(at)){ at=s; continue; }
 		if(at.isNestedIn(s)) continue;
 		while(at&&!s.isNestedIn(at)) at=at.parentScope();
 	}
-	if(!at) return null;
-	auto facts=at.visibleFacts();
-	if(!facts.length) return null;
+	if(!at) return FactContext.init;
+	auto facts=at.visibleEqualities();
+	if(!facts.length) return FactContext.init;
 	auto classes=new FactClasses(facts);
-	if(!classes.atoms.length) return null;
-	return (Identifier id)=>id.meaning?classes.representative(id.meaning,at,id.loc):null;
+	if(!classes.atoms.length) return FactContext.init;
+	return FactContext((Identifier id)=>id.meaning?classes.representative(id.meaning,at,id.loc):null,&classes.congruent);
 }
 private Declaration currentVersion(Declaration d,Scope sc){ // (of the value of `d` at `sc`, which the function of `sc` declares or captures)
 	auto probe=new Identifier(d.canonicalSource.getId);
@@ -4291,7 +4370,7 @@ private Declaration currentVersion(Declaration d,Scope sc){ // (of the value of 
 	return cur;
 }
 Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ // (the first of `types`, the types of a value in the branches of a conditional, that is the type of the values of all of them under the facts of their branches and mentions only variables visible at `parent`, e.g., `𝔹^m` for `𝔹^n` where `n=m` and `𝔹^m` in a branch without that fact, see `BlockScope.facts`; or `null`)
-	if(!branches.any!(b=>b.visibleFacts().length)) return null;
+	if(!branches.any!(b=>b.visibleEqualities().length)) return null;
 	bool outside(Expression t){ // (and current in each branch, not, e.g., a version that a branch changes, which the merge replaces)
 		foreach(id;t.freeIdentifiers){
 			if(!id.meaning||id.meaning.isToplevelDeclaration()) continue;
@@ -6522,7 +6601,7 @@ bool guaranteedSameValues(Expression e1,Expression e2,Location loc,Scope sc,InTy
 	static if(language==silq) if(sameQfreeComputation(e1,e2)) return true;
 	if(!util.among(e1.type,Bool(true),ℕt(true),ℤt(true))||!util.among(e2.type,Bool(true),ℕt(true),ℤt(true)))
 		return false;
-	static if(language==silq) if(e1.isDeterministic()&&e2.isDeterministic()&&sc.visibleFacts().length&&isEqual(e1,e2,null)) return true; // (the facts equate them, see `BlockScope.facts`)
+	static if(language==silq) if(e1.isDeterministic()&&e2.isDeterministic()&&sc.visibleEqualities().length&&isEqual(e1,e2,null)) return true; // (the facts equate them, see `BlockScope.facts`)
 	Expression eq=new EqExp(e1,e2);
 	eq=expressionSemantic(eq,expSemContext(sc,ConstResult.yes,inType));
 	eq.loc=loc;
