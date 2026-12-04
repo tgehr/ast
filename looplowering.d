@@ -4366,17 +4366,40 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	// (the copies of other lifted variables that the recomputations read end up with their recomputed values)
 	foreach(si,ref sl;slices) foreach(w;sorted(sl.carried)) if(auto c=w in renames[si]) stmts~=forgetOf(*c,dupOf(mkId(w)));
 	foreach(v;liftedOrder) stmts~=forgetOf(copyOf[v],dupOf(mkId(v)));
+	static if(language==silq) static bool parametrized(Expression type){ // (it has values that the recomputation may express in terms of logged values, which have no known values, e.g., `3` in `𝔹^3` for `vector(a,0:𝔹)` after `a:=3`, see `knownBranchType`; not the members of unions, see `stateTypes`)
+		return type.freeIdentifiers.any!(id=>true)||!type.subexpressions.any!(x=>!!cast(UnionTy)x)&&type.subexpressions.any!(x=>!!cast(LiteralExp)x);
+	}
+	Expression coerced(Id v,Expression type){ // (the recomputed `v` with its type after the loop, as the version after the loop that the analysis of the loop defines, also for its location, e.g., in the notes of the diagnostics)
+		auto lhs=mkId(v);
+		static if(language==silq) if(auto d=sc.rnsymtab.get(v,null)) lhs.loc=d.loc;
+		return define(lhs,setLoc(new TypeAnnotationExp(mkId(v),cp(type,null),TypeAnnotationType.coercion)));
+	}
 	static if(isDoWhile) foreach(v;sorted(liftedNames)){ // (the recomputation may express the type in terms of logged values)
 		Expression type=null;
 		foreach(d;loop.exitScope.mergedVars) if(d.mergedInto&&d.mergedInto.name&&d.mergedInto.name.id==v) type=typeForDecl(d.mergedInto);
-		if(type&&type.freeIdentifiers.any!(id=>true))
-			stmts~=define(mkId(v),setLoc(new TypeAnnotationExp(mkId(v),cp(type,null),TypeAnnotationType.coercion)));
+		if(type&&parametrized(type))
+			stmts~=coerced(v,type);
+	}
+	static if(language==silq&&!isDoWhile) foreach(v;liftedOrder){ // (also for the other loops, e.g., `𝔹[]` for the recomputed `x` of `for i in 0..k { if c { a:=n·2; measure(x); x:=vector(a,0:𝔹); } else { measure(x); x:=vector(n·2,1:𝔹); } }`, whose type after the loop is `𝔹^(2·n)`; not where the type cannot be coerced from such values, see `coercible`)
+		auto d=sc.rnsymtab.get(v,null);
+		auto type=d&&!cast(DeadDecl)d?typeForDecl(d):null;
+		if(!type||!parametrized(type)||type.subexpressions.any!(x=>!!cast(UnionTy)x)) continue; // (unions: see `stateTypes`)
+		MapSX!(Id,Expression) subst;
+		foreach(id;type.freeIdentifiers){
+			if(!id.meaning||id.id in subst) continue;
+			auto fresh=mk!Identifier(id.loc,freshName());
+			fresh.type=id.type;
+			fresh.setSemCompleted();
+			subst[id.id]=fresh;
+		}
+		if(subst.length&&!typeExplicitConversion(type.substitute(subst),type,TypeAnnotationType.coercion)) continue;
+		stmts~=coerced(v,type);
 	}
 	static if(isDoWhile) foreach(v;sorted(exitLifted)){
 		stmts~=forgetOf(copyOf[v],dupOf(mkId(v)));
 		auto type=exitTypes[v];
-		if(type.freeIdentifiers.any!(id=>true)) // (the recomputation may express the type in terms of logged values)
-			stmts~=define(mkId(v),setLoc(new TypeAnnotationExp(mkId(v),cp(type,null),TypeAnnotationType.coercion)));
+		if(parametrized(type)) // (the recomputation may express the type in terms of logged values)
+			stmts~=coerced(v,type);
 	}
 	static if(isDoWhile) foreach(r;replays) if(r[0] in redefinedExits){ // (see `redefinedExits`)
 		Expression value=r[1];
