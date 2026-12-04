@@ -1183,21 +1183,46 @@ bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (wi
 	auto syntactic=ctx.syntactic,congruent=ctx.congruent;
 	ctx.syntactic=true; // (the known values are already substituted)
 	scope(exit) ctx.syntactic=syntactic, ctx.congruent=congruent;
-	if(!sameLoopContexts(ka,kb,ctx)){ // (without known values and facts, only by the laws of arithmetic, which compare the variables as the syntactic comparison does, e.g., `n+m` and `m+n` for the type of a value that a loop carries and the one that its body computes)
-		import ast.semantic_:arithmeticallyEqual;
-		ctx.congruent=(Expression x,Expression y,ref EqualityContext c)=>arithmeticallyEqual(x,y,c,null);
-		return ctx.congruent(a,b,ctx);
+	auto same=sameLoopContexts(ka,kb,ctx);
+	if(same){
+		ctx.congruent=facts.congruent; // (also the laws of arithmetic, e.g., for `n+m` and `m+n`, see `ast.semantic_.arithmeticallyEqual`)
+		if(ka is a&&kb is b&&!facts.representative){ if(ctx.congruent(ka,kb,ctx)) return true; } // (the comparison of the components failed already)
+		else if(isEqual(ka,kb,&ctx)) return true;
 	}
-	ctx.congruent=facts.congruent; // (also the laws of arithmetic, e.g., for `n+m` and `m+n`, see `ast.semantic_.arithmeticallyEqual`)
-	if(ka is a&&kb is b&&!facts.representative) return ctx.congruent(ka,kb,ctx); // (the comparison of the components failed already)
-	return isEqual(ka,kb,&ctx);
+	if(unchangedInLoopsEqual(a,b,ka,kb,facts.representative,facts.congruent,ctx)) return true;
+	if(same) return false;
+	import ast.semantic_:arithmeticallyEqual;
+	ctx.congruent=(Expression x,Expression y,ref EqualityContext c)=>arithmeticallyEqual(x,y,c,null); // (without known values and facts, only by the laws of arithmetic, which compare the variables as the syntactic comparison does, e.g., `n+m` and `m+n` for the type of a value that a loop carries and the one that its body computes)
+	return ctx.congruent(a,b,ctx);
 }
 static if(language==silq)
-bool sameLoopContexts(Expression a,Expression b,ref EqualityContext ctx){ // (a use in a loop of a variable from outside the loop stands for another variable than its uses outside the loop, as for `--remove-loops`, which passes it as a parameter)
+private bool unchangedInLoopsEqual(Expression a,Expression b,Expression ka,Expression kb,scope Expression delegate(Identifier) representative,bool delegate(Expression,Expression,ref EqualityContext) congruent,ref EqualityContext ctx){ // (`a` and `b`, whose known forms `ka` and `kb` use variables in loops, with the uses in loops and outside of them of the variables that the loops do not change as the same variables, see `sameLoopContexts`, and only with the known values of the variables declared in those loops, not of those from outside of them, which `--remove-loops` passes to the functions of the loops unless the types of the variables at the loops mention them, e.g., `m` for `k:=m+1` before a loop and `m+1` in its body, where the function captures `k`, but has `m` as a parameter, see `ast.scope_.Scope.ScopeState.loopParams`)
+	import ast.declaration:VarDecl,loopContext;
+	import ast.type:freeIdentifiers;
+	Scope[] loops; // (the loop bodies around uses that are not around their variables)
+	foreach(e;only(a,b,ka,kb)) foreach(id;e.freeIdentifiers){
+		auto vd=cast(VarDecl)id.meaning;
+		if(!vd||vd.isToplevelDeclaration()||ctx.isBound(vd)) continue;
+		Scope[] ls;
+		if(loopContext(id.scope_,vd.canonicalSource.scope_,ls)) foreach(l;ls) if(!loops.canFind!(x=>x is l)) loops~=l;
+	}
+	if(!loops.length) return false;
+	bool inLoops(Declaration d){ return d.scope_&&loops.all!(l=>d.scope_.isNestedIn(l)); }
+	auto ia=knownForm(a,&ctx,representative,&inLoops),ib=knownForm(b,&ctx,representative,&inLoops);
+	if(!sameLoopContexts(ia,ib,ctx,true)) return false;
+	ctx.congruent=congruent;
+	return isEqual(ia,ib,&ctx);
+}
+static if(language==silq)
+bool sameLoopContexts(Expression a,Expression b,ref EqualityContext ctx,bool unchanged=false){ // (a use in a loop of a variable from outside the loop stands for another variable than its uses outside the loop, as for `--remove-loops`, which passes it as a parameter; `unchanged`: not if the loops that contain one of the uses but not the other do not change the variable, see `BlockScope.loopChanged`, as the function of a loop captures the variables that the types of the variables at the loop mention, see `ast.scope_.Scope.ScopeState.loopParams`, whose uses in the loop then have their values outside of it, e.g., `m` for `n:=x.length` in the body for `x:𝔹^m`)
 	import ast.declaration:VarDecl,loopContext;
 	import ast.type:freeIdentifiers;
 	Declaration[] sources;
 	Scope[][] contexts;
+	bool changes(Scope l,Declaration d){
+		auto bs=cast(BlockScope)l;
+		return !bs||!d.name||d.name.id in bs.loopChanged;
+	}
 	foreach(e;[a,b]) foreach(id;e.freeIdentifiers){
 		auto vd=cast(VarDecl)id.meaning;
 		if(!vd||vd.isToplevelDeclaration()||ctx.isBound(vd)) continue;
@@ -1206,7 +1231,10 @@ bool sameLoopContexts(Expression a,Expression b,ref EqualityContext ctx){ // (a 
 		if(!loopContext(id.scope_,source.scope_,loops)) return false;
 		auto i=sources.countUntil!(d=>d is source);
 		if(i<0){ sources~=source; contexts~=loops; }
-		else if(!equal!((x,y)=>x is y)(contexts[i],loops)) return false;
+		else if(!equal!((x,y)=>x is y)(contexts[i],loops)){
+			if(!unchanged) return false;
+			foreach(l;chain(contexts[i],loops)) if(contexts[i].canFind!(x=>x is l)!=loops.canFind!(x=>x is l)&&changes(l,source)) return false;
+		}
 	}
 	return true;
 }

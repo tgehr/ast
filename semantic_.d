@@ -3547,6 +3547,14 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 				if(!lsc.splitVars.any!(h=>h.getId==id.meaning.getId)) gone.insert(id.id);
 			}
 			if(!gone.length) continue;
+			static if(language==silq){ // (or the type at the start of the body, where it is the same by the known values of the definitions of the body, as at the merges of other loops, see `knownBranchType`)
+				auto h=lsc.splitVars.find!(h=>h.getId==vd.getId);
+				if(auto ht=typeForDecl(h.front)) if(auto k=knownBranchType([ht,vd.vtype],[cast(Scope)lsc],lsc)){
+					vd.vtype=k;
+					lsc.updateType(vd);
+					continue;
+				}
+			}
 			import ast.looplowering: weakenedExitType;
 			if(auto weak=weakenedExitType(vd.vtype,gone)){
 				vd.vtype=weak;
