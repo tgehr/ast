@@ -11182,6 +11182,11 @@ Expression expressionSemanticImpl(TupleExp tpl,ExpSemContext context){
 	return tpl;
 }
 
+private Expression entryTypes(Expression t,Expression u){ // (the type of the entries of a vector literal of types `t` and `u`: `t` where they are the same by the known values of the variables that they mention, facts or the laws of arithmetic, see `knownValuesEqual`, as the entries are at the same point, e.g., `!𝔹^k` for `[vector(k,false),vector(n,true)]` after `k:=n`, not `!𝔹[]`)
+	auto r=joinTypes(t,u);
+	static if(language==silq) if(r&&r!=t&&t!=bottom&&u&&isEqual(t,u,null)) return t;
+	return r;
+}
 Expression expressionSemanticImpl(VectorExp vec,ExpSemContext context){
 	auto sc=context.sc;
 	Expression t=bottom; bool tok=true;
@@ -11189,7 +11194,7 @@ Expression expressionSemanticImpl(VectorExp vec,ExpSemContext context){
 		exp=expressionSemantic(exp,context);
 		propErr(exp,vec);
 		static if(language==silq) if(!context.inType&&i+1<vec.e.length) holdValue(exp,sc);
-		auto nt = joinTypes(t, exp.type);
+		auto nt = entryTypes(t, exp.type);
 		if(!nt&&tok){
 			if(exp.type){
 				Expression texp;
@@ -11218,7 +11223,7 @@ Expression expressionSemanticImpl(VectorExp vec,ExpSemContext context){
 		}
 		if(weakened){
 			Expression nt=bottom;
-			foreach(exp;vec.e) if(nt) nt=exp.type?joinTypes(nt,exp.type):null;
+			foreach(exp;vec.e) if(nt) nt=exp.type?entryTypes(nt,exp.type):null;
 			if(nt) t=nt;
 		}
 	}
