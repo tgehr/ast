@@ -3538,6 +3538,10 @@ abstract class Scope{
 		}
 		static if(language==silq) MapSX!(Id,Expression) commonTypes; // (of the variables whose versions have different types that are the same under the facts of the branches, see `ast.semantic_.commonBranchType`)
 		static if(language==silq) MapSX!(Id,Expression) knownTypes; // (of the other variables whose versions have different types that are the same by the known values of the variables that they mention, e.g., of locals of the branches, which the merge does not keep, see `ast.semantic_.knownBranchType`)
+		static if(language==silq) bool mergedVersion(Declaration d){ // (the version of a branch of a variable that the merge merges, not a local of a branch; not a type variable, which stands for its value, see `unfoldBranchTypeVariables`)
+			if(!d.name||d in goneLocals||d in goneConstLocals||typeVariableValue(d)) return false;
+			return scopes.any!(s=>s.rnsymtab.get(d.getId,null) is d)&&scopes.all!((s){ auto sd=s.rnsymtab.get(d.getId,null); return sd&&!cast(DeadDecl)sd&&!isConstLocal(sd); });
+		}
 		static if(language==silq) if(scopes.length==2){
 			import ast.semantic_:commonBranchType,knownBranchType,typeForDecl;
 			auto facts=scopes.any!(s=>s.visibleEqualities().length);
@@ -3556,7 +3560,7 @@ abstract class Scope{
 				}
 				if(types[0]==types[1]) return;
 				if(auto c=facts?commonBranchType(types,branches,this):null) commonTypes[id]=c;
-				else if(auto k=knownBranchType(types,branches,this,(Declaration d)=>d in goneLocals||d in goneConstLocals)) knownTypes[id]=k;
+				else if(auto k=knownBranchType(types,branches,this,(Declaration d)=>d in goneLocals||d in goneConstLocals,&mergedVersion)) knownTypes[id]=k;
 			});
 		}
 		static if(language==silq){ // (the locals of the branches that the types of several merged variables mention become `const` locals of this scope, witnesses whose values each branch gives, so that the merge keeps the relations between the variables, e.g., the same length of `x:!ℕ^n` and `y:!ℕ^n` for a local `n` of a branch; also the lengths of vectors that differ between the branches, e.g., of `x:!ℕ^2` and `y:!ℕ^2` in one branch and `x:!ℕ^3` and `y:!ℕ^3` in the other)
@@ -3676,7 +3680,7 @@ abstract class Scope{
 						}
 						bool trivialSplit=sym.canonicalSource is osym.canonicalSource;
 						if(ot&&st){
-							static if(language==silq) if(auto kt=knownTypes.get(sym.getId,null)) ot=st=kt; // (promoted as the types of the versions)
+							static if(language==silq) if(auto kt=knownTypes.get(sym.getId,null)) ot=st=mergeTypeSubst.length?kt.substitute(mergeTypeSubst):kt; // (promoted as the types of the versions, with the merged versions of the variables that they mention, see `mergedVersion`)
 							if(quantumControl&&!trivialSplit){ // automatically promote to quantum if possible
 								if(auto qt=ot.getQuantum)
 									ot=qt;

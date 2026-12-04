@@ -4561,9 +4561,10 @@ private Declaration currentVersion(Declaration d,Scope sc){ // (of the value of 
 	if(cur.scope_&&cur.scope_.getFunction() !is fd&&!(fd&&fd.capturedDecls.any!(x=>x is cur))) return null;
 	return cur;
 }
-private bool outsideBranches(Expression t,Scope[] branches){ // (`t` mentions only variables from outside the branches whose versions are current in each of them, not, e.g., a version that a branch changes, which the merge replaces)
+private bool outsideBranches(Expression t,Scope[] branches,scope bool delegate(Declaration) merged=null){ // (`t` mentions only variables from outside the branches whose versions are current in each of them, not, e.g., a version that a branch changes, which the merge replaces; or versions of the branches that the merge merges (`merged`), which the type of the merged variable mentions with the merged versions instead, see `mergeTypeSubst` in `Scope.merge`, e.g., the version of `n` that a loop with a `return` in a branch merges there)
 	foreach(id;t.freeIdentifiers){
 		if(!id.meaning||id.meaning.isToplevelDeclaration()) continue;
+		if(merged&&merged(id.meaning)) continue;
 		if(id.meaning.scope_&&branches.any!(b=>id.meaning.scope_.isNestedIn(b))) return false;
 		if(branches.any!(b=>!currentVersion(id.meaning,b))) return false;
 	}
@@ -4636,7 +4637,7 @@ Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ /
 	}
 	return null;
 }
-Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent,scope bool delegate(Declaration) gone=null){ // (the first of `types`, the types of a value in the branches of a merge, that is the type of the values of all of them by the known values of the variables that they mention and the laws of arithmetic, see `knownForm` and `sameByArithmetic`, and mentions only variables visible at `parent`, e.g., `!𝔹^k` for `!𝔹^k` after `k:=n` and `!𝔹^n`, or `!𝔹^n` for `!𝔹^m` after `m:=n` in one branch and `!𝔹^n` in the other, where `m` is a local of the branch, which the merge does not keep; not by facts, which do not hold for all of the values there, see `commonBranchType`; or `null`)
+Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent,scope bool delegate(Declaration) gone=null,scope bool delegate(Declaration) merged=null){ // (the first of `types`, the types of a value in the branches of a merge, that is the type of the values of all of them by the known values of the variables that they mention and the laws of arithmetic, see `knownForm` and `sameByArithmetic`, and mentions only variables visible at `parent`, e.g., `!𝔹^k` for `!𝔹^k` after `k:=n` and `!𝔹^n`, or `!𝔹^n` for `!𝔹^m` after `m:=n` in one branch and `!𝔹^n` in the other, where `m` is a local of the branch, which the merge does not keep; not by facts, which do not hold for all of the values there, see `commonBranchType`; or `null`)
 	if(types.any!(t=>!t||!t.isSemCompleted()||t.isSemError())) return null;
 	auto i=types.countUntil!(t=>outsideBranches(t,branches));
 	Scope loop=null; // (the body of the loop that the merge merges, or the innermost loop body around it: not with the known values of the variables from outside of it, which `--remove-loops` passes to the function of the loop, which knows no values for them, also where the types mention them outside of it, e.g., `!𝔹^k` after `k:=n` before the loop and `!𝔹^n` at the end of its body, see `acrossLoop`)
@@ -4647,14 +4648,19 @@ Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent,scop
 		if(!bs) break;
 		if(bs.isLoopBody){ loop=s; break; }
 	}
-	if(i<0) return loop||!gone?null:localForms(types,branches,parent,gone);
+	Expression versions(){ return loop||!gone||!merged?null:mergedForms(types,branches,parent,gone,merged); }
+	if(i<0){
+		if(loop||!gone) return null;
+		if(auto r=localForms(types,branches,parent,gone)) return r;
+		return versions();
+	}
 	bool inLoop(Declaration d){ return d.scope_&&d.scope_.isNestedIn(loop); }
 	Expression[] forms;
 	foreach(t;types){
 		EqualityContext ctx;
 		forms~=knownForm(t,&ctx,null,loop?&inLoop:null);
 	}
-	if(!forms.all!(f=>f is forms[i]||sameByArithmetic(f,forms[i]))) return null;
+	if(!forms.all!(f=>f is forms[i]||sameByArithmetic(f,forms[i]))) return versions();
 	return sanitize(types[i],parent);
 }
 private Expression localForms(Expression[] types,Scope[] branches,Scope parent,scope bool delegate(Declaration) gone){ // (where no type of the branches mentions only variables visible at `parent`: the first of the types with the known values of the locals of their branches that the merge does not keep (`gone`), where those mention only variables visible there and are the same by the laws of arithmetic, e.g., `!𝔹^(n+n)` for `!𝔹^m` after `m:=n+n` in one branch and `!𝔹^k` after `k:=2·n` in the other; not with the values of witnesses, nor in loops, whose merges keep the forms of the types, which `--remove-loops` matches for the parameters of the functions of the loops, see `typeDecayLowerLoop1`)
@@ -4665,6 +4671,27 @@ private Expression localForms(Expression[] types,Scope[] branches,Scope parent,s
 		EqualityContext ctx;
 		auto f=knownForm(t,&ctx,null,&inBranch);
 		if(f is t||!outsideBranches(f,branches)) return null;
+		forms~=f;
+	}
+	if(!forms.all!(f=>f is forms[0]||sameByArithmetic(f,forms[0]))) return null;
+	return sanitize(forms[0],parent);
+}
+private Expression mergedForms(Expression[] types,Scope[] branches,Scope parent,scope bool delegate(Declaration) gone,scope bool delegate(Declaration) merged){ // (where the types mention the versions of the branches of variables that the merge merges (`merged`), e.g., the versions of `n` of the branches for `𝔹^a` after `a:=n+2` in one branch and `𝔹^(n+2)` in the other, after a loop with a `return` in the first branch, which merges a version of `n` there: the types with the known values of the locals of their branches that the merge does not keep (`gone`), where the versions of the same variable stand for its merged version, whose value each of them has on the paths of its branch, see `mergeTypeSubst` in `Scope.merge`; not with their known values, nor where the types mention other versions of the branches, e.g., one that a branch changes after the definition of a local whose known value mentions it)
+	MapSX!(Id,Identifier) representatives; // (the first version of each variable that the types mention, see `knownForm`)
+	Expression representative(Identifier id){
+		auto d=id.meaning;
+		if(!d||!merged(d)) return null;
+		if(auto r=representatives.get(d.getId,null)) return r;
+		representatives[d.getId]=id;
+		return id;
+	}
+	Expression[] forms;
+	foreach(j,t;types){
+		auto b=branches[j];
+		bool inBranch(Declaration d){ return d.scope_&&d.scope_.isNestedIn(b)&&gone(d)&&!isUnionWitness(d); }
+		EqualityContext ctx;
+		auto f=knownForm(t,&ctx,&representative,&inBranch);
+		if(!outsideBranches(f,branches,merged)) return null;
 		forms~=f;
 	}
 	if(!forms.all!(f=>f is forms[0]||sameByArithmetic(f,forms[0]))) return null;
