@@ -4636,10 +4636,9 @@ Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ /
 	}
 	return null;
 }
-Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent){ // (the first of `types`, the types of a value in the branches of a merge, that is the type of the values of all of them by the known values of the variables that they mention and the laws of arithmetic, see `knownForm` and `sameByArithmetic`, and mentions only variables visible at `parent`, e.g., `!𝔹^k` for `!𝔹^k` after `k:=n` and `!𝔹^n`, or `!𝔹^n` for `!𝔹^m` after `m:=n` in one branch and `!𝔹^n` in the other, where `m` is a local of the branch, which the merge does not keep; not by facts, which do not hold for all of the values there, see `commonBranchType`; or `null`)
+Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent,scope bool delegate(Declaration) gone=null){ // (the first of `types`, the types of a value in the branches of a merge, that is the type of the values of all of them by the known values of the variables that they mention and the laws of arithmetic, see `knownForm` and `sameByArithmetic`, and mentions only variables visible at `parent`, e.g., `!𝔹^k` for `!𝔹^k` after `k:=n` and `!𝔹^n`, or `!𝔹^n` for `!𝔹^m` after `m:=n` in one branch and `!𝔹^n` in the other, where `m` is a local of the branch, which the merge does not keep; not by facts, which do not hold for all of the values there, see `commonBranchType`; or `null`)
 	if(types.any!(t=>!t||!t.isSemCompleted()||t.isSemError())) return null;
 	auto i=types.countUntil!(t=>outsideBranches(t,branches));
-	if(i<0) return null;
 	Scope loop=null; // (the body of the loop that the merge merges, or the innermost loop body around it: not with the known values of the variables from outside of it, which `--remove-loops` passes to the function of the loop, which knows no values for them, also where the types mention them outside of it, e.g., `!𝔹^k` after `k:=n` before the loop and `!𝔹^n` at the end of its body, see `acrossLoop`)
 	foreach(b;branches) if(auto bs=cast(BlockScope)b) if(bs.isLoopBody) loop=b;
 	if(!loop) for(Scope s=parent;s;s=s.parentScope()){
@@ -4648,6 +4647,7 @@ Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent){ //
 		if(!bs) break;
 		if(bs.isLoopBody){ loop=s; break; }
 	}
+	if(i<0) return loop||!gone?null:localForms(types,branches,parent,gone);
 	bool inLoop(Declaration d){ return d.scope_&&d.scope_.isNestedIn(loop); }
 	Expression[] forms;
 	foreach(t;types){
@@ -4656,6 +4656,19 @@ Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent){ //
 	}
 	if(!forms.all!(f=>f is forms[i]||sameByArithmetic(f,forms[i]))) return null;
 	return sanitize(types[i],parent);
+}
+private Expression localForms(Expression[] types,Scope[] branches,Scope parent,scope bool delegate(Declaration) gone){ // (where no type of the branches mentions only variables visible at `parent`: the first of the types with the known values of the locals of their branches that the merge does not keep (`gone`), where those mention only variables visible there and are the same by the laws of arithmetic, e.g., `!𝔹^(n+n)` for `!𝔹^m` after `m:=n+n` in one branch and `!𝔹^k` after `k:=2·n` in the other; not with the values of witnesses, nor in loops, whose merges keep the forms of the types, which `--remove-loops` matches for the parameters of the functions of the loops, see `typeDecayLowerLoop1`)
+	Expression[] forms;
+	foreach(j,t;types){
+		auto b=branches[j];
+		bool inBranch(Declaration d){ return d.scope_&&d.scope_.isNestedIn(b)&&gone(d)&&!isUnionWitness(d); }
+		EqualityContext ctx;
+		auto f=knownForm(t,&ctx,null,&inBranch);
+		if(f is t||!outsideBranches(f,branches)) return null;
+		forms~=f;
+	}
+	if(!forms.all!(f=>f is forms[0]||sameByArithmetic(f,forms[0]))) return null;
+	return sanitize(forms[0],parent);
 }
 bool factsDistinct(Expression e1,Expression e2,Scope sc){ // (the facts visible at `sc` imply that the values of `e1` and `e2` differ, see `guaranteedDifferentValues`)
 	auto facts=sc.visibleFacts();

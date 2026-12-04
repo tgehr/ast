@@ -3556,7 +3556,7 @@ abstract class Scope{
 				}
 				if(types[0]==types[1]) return;
 				if(auto c=facts?commonBranchType(types,branches,this):null) commonTypes[id]=c;
-				else if(auto k=knownBranchType(types,branches,this)) knownTypes[id]=k;
+				else if(auto k=knownBranchType(types,branches,this,(Declaration d)=>d in goneLocals||d in goneConstLocals)) knownTypes[id]=k;
 			});
 		}
 		static if(language==silq){ // (the locals of the branches that the types of several merged variables mention become `const` locals of this scope, witnesses whose values each branch gives, so that the merge keeps the relations between the variables, e.g., the same length of `x:!ℕ^n` and `y:!ℕ^n` for a local `n` of a branch; also the lengths of vectors that differ between the branches, e.g., of `x:!ℕ^2` and `y:!ℕ^2` in one branch and `x:!ℕ^3` and `y:!ℕ^3` in the other)
