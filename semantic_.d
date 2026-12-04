@@ -5291,8 +5291,9 @@ Expression defineLhsSemanticImpl(T)(T agg,DefineLhsContext context)if(is(T==Tupl
 				agg.type=tupleTy(agg.e.map!(e=>e.type).array);
 		}else if(agg.e.all!(e=>!!e.type)){ // (also for `⊥`)
 			Expression t=bottom;
+			EqualityContext here; // (the entries are at the same point, see `combineTypes`)
 			foreach(e;agg.e){
-				t=joinTypes(t,e.type);
+				t=joinTypes(t,e.type,&here);
 				if(!t) break;
 			}
 			if(t) agg.type=vectorTy(t, agg.e.length);
@@ -5427,8 +5428,9 @@ Expression defineLhsSemanticImpl(CatExp ce,DefineLhsContext context){
 					ntype2=tupleTy(iota(mid,tt.length).map!(i=>tt[i]).array);
 				}else if(l1||l2){
 					Expression elemTy=bottom;
+					EqualityContext here; // (the components are at the same point, see `combineTypes`)
 					foreach(i;0..tt.length){
-						elemTy=joinTypes(elemTy, tt[i]);
+						elemTy=joinTypes(elemTy, tt[i], &here);
 						if(!elemTy) break;
 					}
 					if(elemTy){
@@ -7503,6 +7505,7 @@ Expression updatedType(Expression baseTy,Expression[] indices,Expression rhsty)i
 	assert(!!baseTy);
 	assert(!!rhsty);
 }do{
+	EqualityContext here; // (the written value and the components that it may replace are at the same point, e.g., `(!𝔹^n)^2` for `t[i]=vector(k,true)` after `k:=n` for `t:(!𝔹^n)^2`, not `!𝔹[]^2`, see `combineTypes`)
 	Expression rec(Expression baseTy,Expression[] indices){
 		if(!indices.length) return rhsty;
 		static if(language==silq){ // (the structure of the value of a type variable, which remains the type if the write does not change it)
@@ -7527,7 +7530,7 @@ Expression updatedType(Expression baseTy,Expression[] indices,Expression rhsty)i
 				if(cast(TupleTy)baseTy){
 					Expression[] ntypes;
 					foreach(i;0..tt.length){
-						auto ntype=joinTypes(tt[i],rec(tt[i],indices[1..$]));
+						auto ntype=joinTypes(tt[i],rec(tt[i],indices[1..$]),&here);
 						if(ntype&&quantumIndex) ntype=ntype.getQuantum();
 						if(!ntype) return null;
 						ntypes~=ntype;
@@ -7539,13 +7542,13 @@ Expression updatedType(Expression baseTy,Expression[] indices,Expression rhsty)i
 				if(auto lit=indices[0].asIntegerConstant(true))
 					if(auto n=vt.num.asIntegerConstant(true))
 						if(lit.get()<0||lit.get()>=n.get()) return baseTy;
-				auto nnext=joinTypes(vt.next,rec(vt.next,indices[1..$]));
+				auto nnext=joinTypes(vt.next,rec(vt.next,indices[1..$]),&here);
 				if(nnext&&quantumIndex) nnext=nnext.getQuantum();
 				if(!nnext) return null;
 				return vectorTy(nnext,vt.num);
 			}
 			if(auto at=cast(ArrayTy)baseTy){
-				auto nnext=joinTypes(at.next,rec(at.next,indices[1..$]));
+				auto nnext=joinTypes(at.next,rec(at.next,indices[1..$]),&here);
 				if(nnext&&quantumIndex) nnext=nnext.getQuantum();
 				if(!nnext) return null;
 				return arrayTy(nnext);
@@ -7652,7 +7655,8 @@ Expression checkIndex(Expression aty,Expression index,IndexExp idx,Scope sc)in{
 	}else if(auto tt=cast(TupleTy)aty){
 		Expression checkTpl(Expression index){
 			Expression next=bottom;
-			foreach(i;0..tt.types.length) next=next?joinTypes(next,tt.types[i]):null;
+			EqualityContext here; // (the components are at the same point, e.g., `!𝔹^k` for `(vector(k,false),vector(n,true))[i]` after `k:=n`, not `!𝔹[]`, see `combineTypes`)
+			foreach(i;0..tt.types.length) next=next?joinTypes(next,tt.types[i],&here):null;
 			if(auto lit=index.asIntegerConstant(index.isSemCompleted)){
 				auto c=lit.get();
 				if(c<0||c>=tt.types.length){
@@ -11108,7 +11112,8 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 	if(!next&&(!mlc||!mrc)){
 		if(tt){
 			next=bottom;
-			foreach(i;0..tt.types.length) next=next?joinTypes(next,tt.types[i]):null;
+			EqualityContext here; // (the components are at the same point, see `combineTypes`)
+			foreach(i;0..tt.types.length) next=next?joinTypes(next,tt.types[i],&here):null;
 		}
 	}
 	if(next){
@@ -11222,19 +11227,15 @@ Expression expressionSemanticImpl(TupleExp tpl,ExpSemContext context){
 	return tpl;
 }
 
-private Expression entryTypes(Expression t,Expression u){ // (the type of the entries of a vector literal of types `t` and `u`: `t` where they are the same by the known values of the variables that they mention, facts or the laws of arithmetic, see `knownValuesEqual`, as the entries are at the same point, e.g., `!𝔹^k` for `[vector(k,false),vector(n,true)]` after `k:=n`, not `!𝔹[]`)
-	auto r=joinTypes(t,u);
-	static if(language==silq) if(r&&r!=t&&t!=bottom&&u&&isEqual(t,u,null)) return t;
-	return r;
-}
 Expression expressionSemanticImpl(VectorExp vec,ExpSemContext context){
 	auto sc=context.sc;
 	Expression t=bottom; bool tok=true;
+	EqualityContext here; // (the entries are at the same point, e.g., `!𝔹^k` for `[vector(k,false),vector(n,true)]` after `k:=n`, not `!𝔹[]`, see `combineTypes`)
 	foreach(i,ref exp;vec.e){
 		exp=expressionSemantic(exp,context);
 		propErr(exp,vec);
 		static if(language==silq) if(!context.inType&&i+1<vec.e.length) holdValue(exp,sc);
-		auto nt = entryTypes(t, exp.type);
+		auto nt = joinTypes(t, exp.type, &here);
 		if(!nt&&tok){
 			if(exp.type){
 				Expression texp;
@@ -11263,7 +11264,7 @@ Expression expressionSemanticImpl(VectorExp vec,ExpSemContext context){
 		}
 		if(weakened){
 			Expression nt=bottom;
-			foreach(exp;vec.e) if(nt) nt=exp.type?entryTypes(nt,exp.type):null;
+			foreach(exp;vec.e) if(nt) nt=exp.type?joinTypes(nt,exp.type,&here):null;
 			if(nt) t=nt;
 		}
 	}
@@ -12094,8 +12095,9 @@ Expression concatType(Expression t1,Expression t2){
 			return tupleTy(chain(iota(tt1.length).map!(i=>tt1[i]),
 					     iota(tt2.length).map!(i=>tt2[i])).array);
 		}
+		EqualityContext here; // (the operands are at the same point, e.g., `(!𝔹^k)^(m+m)` for `vector(m,vector(k,false))~vector(m,vector(n,true))` after `k:=n`, not `!𝔹[]^(m+m)`, see `combineTypes`)
 		if(vt1&&vt2){
-			if(auto netype=joinTypes(vt1.next,vt2.next)){
+			if(auto netype=joinTypes(vt1.next,vt2.next,&here)){
 				auto add=new AddExp(vt1.num,vt2.num);
 				add.type=ℕt(true);
 				add.setSemCompleted();
@@ -12103,7 +12105,7 @@ Expression concatType(Expression t1,Expression t2){
 			}
 		}
 		if(vt1&&tt2){
-			if(auto at=cast(ArrayTy)joinTypes(arrayTy(vt1.next),t2)){
+			if(auto at=cast(ArrayTy)joinTypes(arrayTy(vt1.next),t2,&here)){
 				auto add=new AddExp(vt1.num,LiteralExp.makeInteger(tt2.length));
 				add.type=ℕt(true);
 				add.setSemCompleted();
@@ -12111,14 +12113,14 @@ Expression concatType(Expression t1,Expression t2){
 			}
 		}
 		if(tt1&&vt2){
-			if(auto at=cast(ArrayTy)joinTypes(t1,arrayTy(vt2.next))){
+			if(auto at=cast(ArrayTy)joinTypes(t1,arrayTy(vt2.next),&here)){
 				auto add=new AddExp(LiteralExp.makeInteger(tt1.length),vt2.num);
 				add.type=ℕt(true);
 				add.setSemCompleted();
 				return vectorTy(at.next,add.eval());
 			}
 		}
-		if(auto at=cast(ArrayTy)joinTypes(t1,t2))
+		if(auto at=cast(ArrayTy)joinTypes(t1,t2,&here))
 			return at;
 	}
 	return null;
@@ -12174,8 +12176,9 @@ Expression resolveWildcards(Expression wildcards,Expression analyzed){
 				}
 			}
 			elemTy=bottom;
+			EqualityContext here; // (the components are at the same point, see `combineTypes`)
 			foreach(i;0..tpl.length){
-				elemTy=joinTypes(elemTy, tpl[i]);
+				elemTy=joinTypes(elemTy, tpl[i], &here);
 				if(!elemTy) break;
 			}
 		}else if(auto intTy=isFixedIntTy(analyzed)){
@@ -12213,8 +12216,9 @@ Expression resolveWildcards(Expression wildcards,Expression analyzed){
 				elemTy=vty.next;
 			if(auto tpl=analyzed.isTupleTy){
 				elemTy=bottom;
+				EqualityContext here; // (the components are at the same point, see `combineTypes`)
 				foreach(i;0..tpl.length){
-					elemTy=joinTypes(elemTy, tpl[i]);
+					elemTy=joinTypes(elemTy, tpl[i], &here);
 					if(!elemTy) break;
 				}
 			}

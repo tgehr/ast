@@ -193,7 +193,7 @@ private bool isSubtypeShallow(Expression lhs,Expression rhs,EqualityContext* ctx
 	return lhs.isSubtypeImpl(rhs,ctx);
 }
 
-Expression combineTypes(Expression lhs,Expression rhs,bool meet,bool allowQNumeric=false){ // TODO: more general solution // TODO: ⊤/⊥?
+Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext* here=null,bool allowQNumeric=false){ // TODO: more general solution // TODO: ⊤/⊥? (`here`: the types are at the same point, where the values in them compare also by the known values of the variables that they mention and the facts, e.g., the lengths of vectors, see `ast.expression.knownValuesEqual`; otherwise by the laws of arithmetic alone, as for merges, where those of the branches do not hold, see `sameLengths`)
 	if(!lhs||!rhs) return null;
 	if(isEmpty(lhs)) return meet?lhs:rhs;
 	if(isEmpty(rhs)) return meet?rhs:lhs;
@@ -201,23 +201,23 @@ Expression combineTypes(Expression lhs,Expression rhs,bool meet,bool allowQNumer
 	auto l=lhs.eval(), r=rhs.eval();
 	if(isEmpty(lhs)) return meet?lhs:rhs;
 	if(isEmpty(rhs)) return meet?rhs:lhs;
-	auto result = l.combineTypesImpl(r,meet);
-	static if(language==silq) if(!result&&cast(UnionTy)r&&!cast(UnionTy)l) result=r.combineTypesImpl(l,meet); // (see `UnionTy.combineTypesImpl`)
+	auto result = l.combineTypesImpl(r,meet,here);
+	static if(language==silq) if(!result&&cast(UnionTy)r&&!cast(UnionTy)l) result=r.combineTypesImpl(l,meet,here); // (see `UnionTy.combineTypesImpl`)
 	static if(language==silq) if(!result){ // (through the values of type variables, see `unfoldTypeVariables`)
-		if(isSubtype(l,r)) return meet?lhs:rhs;
-		if(isSubtype(r,l)) return meet?rhs:lhs;
+		if(isSubtype(l,r,here)) return meet?lhs:rhs;
+		if(isSubtype(r,l,here)) return meet?rhs:lhs;
 		auto ul=unfoldTypeVariables(l),ur=unfoldTypeVariables(r);
-		if(ul !is l||ur !is r) result=ul.combineTypesImpl(ur,meet);
+		if(ul !is l||ur !is r) result=ul.combineTypesImpl(ur,meet,here);
 	}
 	if(!allowQNumeric && isQNumeric(result)) return null;
 	return result;
 }
 
-Expression joinTypes(Expression lhs,Expression rhs){
-	return combineTypes(lhs,rhs,false);
+Expression joinTypes(Expression lhs,Expression rhs,EqualityContext* here=null){
+	return combineTypes(lhs,rhs,false,here);
 }
-Expression meetTypes(Expression lhs,Expression rhs){
-	return combineTypes(lhs,rhs,true);
+Expression meetTypes(Expression lhs,Expression rhs,EqualityContext* here=null){
+	return combineTypes(lhs,rhs,true,here);
 }
 
 abstract class Type: Expression{
@@ -255,7 +255,7 @@ class NumericTy: Type{
 		if(!this.classical) return this;
 		return numericTy(this.nty, false);
 	}
-	override Expression combineTypesImpl(Expression r, bool meet){
+	override Expression combineTypesImpl(Expression r, bool meet, EqualityContext* here){
 		auto ty = cast(NumericTy)r;
 		if(!ty) return null;
 		if(meet) return numericTy(min(nty, ty.nty), classical || ty.classical);
@@ -408,7 +408,7 @@ class BottomTy: Type{
 	override bool isSubtypeImpl(Expression r,EqualityContext* ctx){
 		return true;
 	}
-	override Expression combineTypesImpl(Expression r,bool meet){
+	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
 		return meet?this:r;
 	}
 	override BottomTy getClassical(){
@@ -517,10 +517,14 @@ class TupleTy: Type,ITupleTy{
 			return all!(i=>isSubtype(ltup.types[i],rvec.next,ctx))(iota(ltup.types.length));
 		return false;
 	}
-	override Expression combineTypesImpl(Expression r,bool meet){
+	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
 		auto ltup=this,rtup=r.isTupleTy();
 		if(rtup&&ltup.types.length==rtup.length){
-			auto rtypes=zip(ltup.types,iota(rtup.length).map!(i=>rtup[i])).map!((t)=>combineTypes(t.expand,meet)).array;
+			auto rtypes=zip(ltup.types,iota(rtup.length).map!(i=>rtup[i])).map!((t)=>combineTypes(t.expand,meet,here)).array;
+			if(all!(x=>x !is null)(rtypes)) return tupleTy(rtypes);
+		}
+		if(here&&!rtup) if(auto rvec=cast(VectorTy)r) if(isEqual(LiteralExp.makeInteger(ltup.types.length),rvec.num,here)){ // (e.g., `!𝔹^n` after `n:=2`, as for subtyping)
+			auto rtypes=ltup.types.map!(t=>combineTypes(t,rvec.next,meet,here)).array;
 			if(all!(x=>x !is null)(rtypes)) return tupleTy(rtypes);
 		}
 		auto rarr=cast(ArrayTy)r;
@@ -528,16 +532,16 @@ class TupleTy: Type,ITupleTy{
 			if(auto rvec=cast(VectorTy)r)
 				rarr=arrayTy(rvec.next);
 			if(rtup&&!meet){
-				if(auto next=chain(ltup.types,iota(rtup.length).map!(i=>rtup[i])).fold!((a,b)=>combineTypes(a,b,meet))(cast(Expression)bottom))
+				if(auto next=chain(ltup.types,iota(rtup.length).map!(i=>rtup[i])).fold!((a,b)=>combineTypes(a,b,meet,here))(cast(Expression)bottom))
 					rarr=arrayTy(next);
 			}
 		}
 		if(rarr){
 			if(meet){
-				auto rtypes=zip(ltup.types,iota(length).map!(i=>rarr.next)).map!((t)=>combineTypes(t.expand,meet)).array;
+				auto rtypes=zip(ltup.types,iota(length).map!(i=>rarr.next)).map!((t)=>combineTypes(t.expand,meet,here)).array;
 				if(all!(x=>x !is null)(rtypes)) return tupleTy(rtypes);
 			}else{
-				auto rtype=ltup.types.fold!((a,b)=>combineTypes(a,b,meet))(rarr.next);
+				auto rtype=ltup.types.fold!((a,b)=>combineTypes(a,b,meet,here))(rarr.next);
 				if(rtype) return arrayTy(rtype);
 			}
 		}
@@ -634,14 +638,14 @@ class ArrayTy: Type{
 		if(!rarr) return false;
 		return isSubtype(larr.next,rarr.next,ctx);
 	}
-	override Expression combineTypesImpl(Expression r,bool meet){
+	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
 		auto larr=this,rarr=cast(ArrayTy)r;
 		if(rarr){
-			auto combinedNext=combineTypes(larr.next,rarr.next,meet);
+			auto combinedNext=combineTypes(larr.next,rarr.next,meet,here);
 			if(combinedNext) return arrayTy(combinedNext);
 		}
 		if(auto rvec=cast(VectorTy)r){
-			auto nnext=combineTypes(next,rvec.next,meet);
+			auto nnext=combineTypes(next,rvec.next,meet,here);
 			if(nnext){
 				if(meet) return vectorTy(nnext,rvec.num);
 				else return arrayTy(nnext);
@@ -651,10 +655,10 @@ class ArrayTy: Type{
 		}
 		if(auto rtup=r.isTupleTy()){
 			if(meet){
-				auto ntypes=iota(rtup.length).map!(i=>combineTypes(next,rtup[i],meet)).array;
+				auto ntypes=iota(rtup.length).map!(i=>combineTypes(next,rtup[i],meet,here)).array;
 				if(all!(x=>x !is null)(ntypes)) return tupleTy(ntypes);
 			}else{
-				auto rtype=iota(rtup.length).map!(i=>rtup[i]).fold!((a,b)=>a?combineTypes(a,b,meet):null)(next);
+				auto rtype=iota(rtup.length).map!(i=>rtup[i]).fold!((a,b)=>a?combineTypes(a,b,meet,here):null)(next);
 				if(rtype) return arrayTy(rtype);
 			}
 		}
@@ -687,9 +691,10 @@ ArrayTy arrayTy(Expression next)in{
 	})(next);
 }
 
-private bool sameLengths(Expression a,Expression b){ // (of vector types, for joins: also by the laws of arithmetic, e.g., `n+m` and `m+n`, see `ast.semantic_.sameByArithmetic`)
+private bool sameLengths(Expression a,Expression b,EqualityContext* here){ // (of vector types, for joins: also by the laws of arithmetic, e.g., `n+m` and `m+n`, see `ast.semantic_.sameByArithmetic`; `here`: also by the known values of the variables that they mention and the facts, see `combineTypes`)
 	if(a==b) return true;
 	static if(language==silq){
+		if(here) return isEqual(a,b,here);
 		import ast.semantic_:sameByArithmetic;
 		return sameByArithmetic(a,b);
 	}else return false;
@@ -775,9 +780,9 @@ class VectorTy: Type, ITupleTy{
 			return all!(i=>isSubtype(next,rtup[i],ctx))(iota(rtup.length));
 		return false;
 	}
-	override Expression combineTypesImpl(Expression r,bool meet){
+	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
 		if(auto rarr=cast(ArrayTy)r){
-			auto nnext=combineTypes(next,rarr.next,meet);
+			auto nnext=combineTypes(next,rarr.next,meet,here);
 			if(nnext){
 				if(meet) return vectorTy(nnext,num);
 				else return arrayTy(nnext);
@@ -785,9 +790,9 @@ class VectorTy: Type, ITupleTy{
 		}
 		auto lvec=this,rvec=cast(VectorTy)r;
 		if(rvec){
-			auto nnext=combineTypes(lvec.next,rvec.next,meet);
+			auto nnext=combineTypes(lvec.next,rvec.next,meet,here);
 			if(!nnext) return null;
-			if(sameLengths(num,rvec.num)){
+			if(sameLengths(num,rvec.num,here)){
 				return vectorTy(nnext,num);
 			}else if(!meet){
 				return arrayTy(nnext);
@@ -797,12 +802,12 @@ class VectorTy: Type, ITupleTy{
 		if(rtup){
 			bool equal=false;
 			if(ltup) equal=ltup.length==rtup.length;
-			else equal=num==LiteralExp.makeInteger(rtup.length);
+			else equal=num==LiteralExp.makeInteger(rtup.length)||here&&isEqual(num,LiteralExp.makeInteger(rtup.length),here); // (`here`: e.g., `!𝔹^n` after `n:=2`, as for subtyping)
 			if(equal){
-				auto rtypes=iota(rtup.length).map!(i=>combineTypes(next,rtup[i],meet)).array;
+				auto rtypes=iota(rtup.length).map!(i=>combineTypes(next,rtup[i],meet,here)).array;
 				if(all!(x=>x !is null)(rtypes)) return tupleTy(rtypes);
 			}else if(!meet){
-				auto nnext=iota(rtup.length).map!(i=>rtup[i]).fold!((a,b)=>combineTypes(a,b,meet))(next);
+				auto nnext=iota(rtup.length).map!(i=>rtup[i]).fold!((a,b)=>combineTypes(a,b,meet,here))(next);
 				if(nnext) return arrayTy(nnext);
 			}else return null;
 		}
@@ -1379,7 +1384,7 @@ class ProductTy: Type{
 		assert(!!rCod);
 		return isSubtype(lCod,rCod,ctx);
 	}
-	override Expression combineTypesImpl(Expression rhs,bool meet){
+	override Expression combineTypesImpl(Expression rhs,bool meet,EqualityContext* here){
 		auto r=cast(ProductTy)rhs;
 		if(!r) return null;
 		if(!captureAnnotationCombinable(captureAnnotation,r.captureAnnotation,meet)) return null;
@@ -1393,14 +1398,14 @@ class ProductTy: Type{
 		else ncaptureAnnotation=combineCaptureAnnotation(captureAnnotation,r.captureAnnotation,meet);
 		auto nannotation=meet?max(annotation,r.annotation):min(annotation,r.annotation);
 		auto nisClassical=meet?isClassical_||r.isClassical_:isClassical_&&r.isClassical_;
-		auto ndom=combineTypes(dom,r.dom,!meet);
+		auto ndom=combineTypes(dom,r.dom,!meet,here);
 		if(!ndom) return null;
 		auto tpl=isTuple?ndom.isTupleTy():null;
 		if(isTuple!=r.isTuple||isTuple&&!tpl||isTuple&&names!=r.names){
 			auto nl=setTuple(false);
 			auto nr=r.setTuple(false);
 			if(!nl||!nr) return null;
-			return combineTypes(nl,nr,meet);
+			return combineTypes(nl,nr,meet,here);
 		}
 		if(!equal(isConstForSubtyping,r.isConstForSubtyping)||isSquare!=r.isSquare||nargs!=r.nargs)
 			return null;
@@ -1415,7 +1420,7 @@ class ProductTy: Type{
 			auto lCod=codomainAt(vars,isSquare);
 			auto rCod=r.codomainAt(vars,isSquare);
 			if(!lCod||!rCod) return null;
-			auto ncod=combineTypes(lCod,rCod,meet);
+			auto ncod=combineTypes(lCod,rCod,meet,here);
 			if(!ncod) return null;
 			return productTy(nIsConst,names,ndom,ncod,isSquare,isTuple,ncaptureAnnotation,nannotation,nisClassical);
 		}else{
@@ -1435,7 +1440,7 @@ class ProductTy: Type{
 				rCod=r.cod;
 			}
 			if(!lCod||!rCod) return null;
-			auto ncod=combineTypes(lCod,rCod,meet);
+			auto ncod=combineTypes(lCod,rCod,meet,here);
 			if(!ncod) return null;
 			return productTy(nIsConst,nnames,ndom,ncod,isSquare,isTuple,ncaptureAnnotation,nannotation,nisClassical);
 		}
@@ -1667,9 +1672,9 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		}
 		return isSubtype(relabel(freshName(rhs)).cod,rhs,ctx);
 	}
-	override Expression combineTypesImpl(Expression rhs,bool meet){
-		if(isSubtype(rhs,this)) return meet?rhs:this;
-		if(isSubtype(this,rhs)) return meet?this:rhs;
+	override Expression combineTypesImpl(Expression rhs,bool meet,EqualityContext* here){
+		if(isSubtype(rhs,this,here)) return meet?rhs:this;
+		if(isSubtype(this,rhs,here)) return meet?this:rhs;
 		if(!meet){ // (the generalization of the members and `rhs`, which keeps the relations between the lengths of their vectors, e.g., `⋃[m:!ℕ]. (!ℕ^m)^2` for `⋃[n:!ℕ]. (!ℕ^(n+2))^2` and `(!ℕ^1)^2`, see `generalize`)
 			auto n=freshName(rhs),lc=relabel(n).cod;
 			Expression rc=rhs;
@@ -1681,19 +1686,19 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 			}
 			Expression[2][] lengths;
 			Id[] names;
-			if(auto g=generalize(lc,rc,lengths,names,[lc,rc])) if(!g.hasFreeVar(n)&&!(rn&&g.hasFreeVar(rn))){
+			if(auto g=generalize(lc,rc,lengths,names,[lc,rc],here)) if(!g.hasFreeVar(n)&&!(rn&&g.hasFreeVar(rn))){
 				foreach_reverse(name;names) g=unionOf(name,ℕt(true),g);
-				if(isSubtype(this,g)&&isSubtype(rhs,g)) return g;
+				if(isSubtype(this,g,here)&&isSubtype(rhs,g,here)) return g;
 			}
 		}
-		if(auto ru=cast(UnionTy)rhs) if(isEqual(dom,ru.dom,null)){
+		if(auto ru=cast(UnionTy)rhs) if(isEqual(dom,ru.dom,here)){
 			auto n=freshName(ru);
-			if(auto ncod=combineTypes(relabel(n).cod,ru.relabel(n).cod,meet)) return unionOf(n,dom,ncod);
+			if(auto ncod=combineTypes(relabel(n).cod,ru.relabel(n).cod,meet,here)) return unionOf(n,dom,ncod);
 		}
 		auto n=freshName(rhs); // (the members combined with `rhs`, e.g., `!ℕ[]` for `⋃[n:!ℕ]. !ℕ^(n+2)` and `!ℕ^0`)
-		if(auto ncod=combineTypes(relabel(n).cod,rhs,meet)){
+		if(auto ncod=combineTypes(relabel(n).cod,rhs,meet,here)){
 			auto r=unionOf(n,dom,ncod);
-			if(meet?isSubtype(r,this)&&isSubtype(r,rhs):isSubtype(this,r)&&isSubtype(rhs,r)) return r;
+			if(meet?isSubtype(r,this,here)&&isSubtype(r,rhs,here):isSubtype(this,r,here)&&isSubtype(rhs,r,here)) return r;
 		}
 		return null;
 	}
@@ -1712,13 +1717,13 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 	}
 }
 
-private Expression generalize(Expression a,Expression b,ref Expression[2][] lengths,ref Id[] names,Expression[] avoid){ // (a type whose instances are `a` and `b`, with a variable for each pair of different lengths of their vectors, the same variable for the same pair; or `null`, see `UnionTy.combineTypesImpl`)
+private Expression generalize(Expression a,Expression b,ref Expression[2][] lengths,ref Id[] names,Expression[] avoid,EqualityContext* here){ // (a type whose instances are `a` and `b`, with a variable for each pair of different lengths of their vectors, the same variable for the same pair; or `null`, see `UnionTy.combineTypesImpl`; `here`: see `combineTypes`)
 	if(a==b) return a;
 	auto va=cast(VectorTy)a,vb=cast(VectorTy)b;
 	if(va&&vb){
-		auto next=generalize(va.next,vb.next,lengths,names,avoid);
+		auto next=generalize(va.next,vb.next,lengths,names,avoid,here);
 		if(!next) return null;
-		Expression num=sameLengths(va.num,vb.num)?va.num:null;
+		Expression num=sameLengths(va.num,vb.num,here)?va.num:null;
 		foreach(i,p;lengths) if(!num&&p[0]==va.num&&p[1]==vb.num) num=varTy(names[i],ℕt(true));
 		if(!num){
 			auto name=Id.intern("m");
@@ -1731,20 +1736,20 @@ private Expression generalize(Expression a,Expression b,ref Expression[2][] leng
 	}
 	auto aa=cast(ArrayTy)a,ab=cast(ArrayTy)b;
 	if(aa&&ab){
-		auto next=generalize(aa.next,ab.next,lengths,names,avoid);
+		auto next=generalize(aa.next,ab.next,lengths,names,avoid,here);
 		return next?arrayTy(next):null;
 	}
 	auto ta=a.isTupleTy(),tb=b.isTupleTy();
 	if(ta&&tb&&ta.length==tb.length&&(cast(TupleTy)a||cast(TupleTy)b)){
 		Expression[] types;
 		foreach(i;0..ta.length){
-			auto t=generalize(ta[i],tb[i],lengths,names,avoid);
+			auto t=generalize(ta[i],tb[i],lengths,names,avoid,here);
 			if(!t) return null;
 			types~=t;
 		}
 		return tupleTy(types);
 	}
-	return joinTypes(a,b);
+	return joinTypes(a,b,here);
 }
 Expression unionOf(Id name,Expression dom,Expression cod){ // (`⋃[name:dom]. cod`, normalized as by its evaluation, see `UnionTy.evalImpl`)
 	if(!name||!cod.hasFreeVar(name)) if(!isEmpty(dom)) return cod; // (`⋃[x:τ]. ρ ⊆ ρ`, and `ρ ⊆ ⋃[x:τ]. ρ` with any witness)
@@ -2011,10 +2016,10 @@ class VariadicTy: Type{
 		}
 		return false;
 	}
-	override Expression combineTypesImpl(Expression r,bool meet){
+	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
 		if(this==r) return this;
 		if(auto vt=cast(VariadicTy)r){
-			if(!isEqual(next,vt.next,null)) return null; // TODO: combine elementwise
+			if(!isEqual(next,vt.next,here)) return null; // TODO: combine elementwise
 			bool classical=meet?isClassical_||vt.isClassical_:isClassical_&&vt.isClassical_;
 			return variadicTy(next,classical);
 		}
@@ -2247,7 +2252,7 @@ class TypeTy: Type{
 		if(!ty) return false;
 		return typeJoin[this.tyty][ty.tyty] == ty.tyty;
 	}
-	override Expression combineTypesImpl(Expression r,bool meet){
+	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
 		assert(r !is this);
 		auto ty=cast(TypeTy)r;
 		if(!ty) return null;

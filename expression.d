@@ -209,20 +209,22 @@ abstract class Expression: Node{
 			add(UnificationResult(e,meet));
 		}
 		void relax(Expression e,bool meet){
+			EqualityContext here; // (the bounds are at the same point, e.g., from the types of the arguments of a call, see `ast.type.combineTypes`)
 			if(meet){
-				if(upperBound) upperBound=joinTypes(upperBound,e);
+				if(upperBound) upperBound=joinTypes(upperBound,e,&here);
 			}else{
-				if(lowerBound) lowerBound=meetTypes(lowerBound,e);
+				if(lowerBound) lowerBound=meetTypes(lowerBound,e,&here);
 			}
 		}
 		void add(UnificationResult ur){
+			EqualityContext here; // (see `relax`)
 			if(ur.lowerBound){
 				if(!lowerBound) lowerBound=ur.lowerBound;
-				else lowerBound=joinTypes(lowerBound,ur.lowerBound);
+				else lowerBound=joinTypes(lowerBound,ur.lowerBound,&here);
 			}
 			if(ur.upperBound){
 				if(!upperBound) upperBound=ur.upperBound;
-				else upperBound=meetTypes(upperBound,ur.upperBound);
+				else upperBound=meetTypes(upperBound,ur.upperBound,&here);
 			}
 		}
 
@@ -345,7 +347,7 @@ abstract class Expression: Node{
 	bool isSubtypeImpl(Expression rhs,EqualityContext* ctx){
 		return .isEqual(this,rhs,ctx);
 	}
-	Expression combineTypesImpl(Expression rhs,bool meet){
+	Expression combineTypesImpl(Expression rhs,bool meet,EqualityContext* here){ // (`here`: see `ast.type.combineTypes`)
 		if(this == rhs) return this;
 		return null;
 	}
@@ -1496,8 +1498,9 @@ class Identifier: Expression{
 		}
 		if(subst[id].bound(meet)){
 			if(!subst[id].bound(meet).unify(rhs,subst,meet)) return false;
+			EqualityContext here; // (the bound and `rhs` are at the same point, see `UnificationResult.relax`)
 			if((isType(subst[id].bound(meet))||isQNumeric(subst[id].bound(meet)))&&(isType(rhs)||isQNumeric(rhs)))
-				if(auto cmb=combineTypes(subst[id].bound(meet),rhs,meet)){ // TODO: good?
+				if(auto cmb=combineTypes(subst[id].bound(meet),rhs,meet,&here)){ // TODO: good?
 					addSubst(cmb);
 				}
 			return true;
@@ -1540,7 +1543,7 @@ class Identifier: Expression{
 		}
 		return false;
 	}
-	override Expression combineTypesImpl(Expression rhs, bool meet){
+	override Expression combineTypesImpl(Expression rhs, bool meet, EqualityContext* here){
 		if(auto r=cast(Identifier)rhs){
 			if(id==r.id && meaning==r.meaning){
 				if(!isClassical(this)^meet) return this;
@@ -1902,7 +1905,7 @@ class IndexExp: Expression{ //e[a]
 		// TODO: improve
 		return false;
 	}
-	override Expression combineTypesImpl(Expression rhs, bool meet){
+	override Expression combineTypesImpl(Expression rhs, bool meet, EqualityContext* here){
 		if(this == rhs) return this;
 		// TODO: improve
 		return null;
@@ -2151,7 +2154,7 @@ class CallExp: Expression{
 		}
 		return super.isSubtypeImpl(rhs,ctx);
 	}
-	override Expression combineTypesImpl(Expression rhs, bool meet){
+	override Expression combineTypesImpl(Expression rhs, bool meet, EqualityContext* here){
 		if(this == rhs) return this;
 		if(auto rcall = cast(CallExp)rhs){
 			if(isType(type) && isType(rhs) && isSquare==rcall.isSquare){
@@ -2171,9 +2174,9 @@ class CallExp: Expression{
 								assert(rid && rid.meaning == dat);
 								Expression combine(Variance variance,Expression t1,Expression t2){
 									final switch(variance){
-										case Variance.invariant_: return t1==t2 ? t1 : null;
-										case Variance.covariant: return combineTypes(t1,t2,meet);
-										case Variance.contravariant: return combineTypes(t1,t2,!meet);
+										case Variance.invariant_: return t1==t2||here&&isEqual(t1,t2,here) ? t1 : null;
+										case Variance.covariant: return combineTypes(t1,t2,meet,here);
+										case Variance.contravariant: return combineTypes(t1,t2,!meet,here);
 									}
 								}
 								import ast.semantic_: ExpSemContext, callSemantic; // TODO: get rid of this?
@@ -2203,7 +2206,7 @@ class CallExp: Expression{
 				}
 			}
 		}
-		return super.combineTypesImpl(rhs,meet);
+		return super.combineTypesImpl(rhs,meet,here);
 	}
 	override Expression getClassical(){
 		assert(isSemEvaluated());
