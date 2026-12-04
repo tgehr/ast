@@ -239,8 +239,16 @@ abstract class Expression: Node{
 		static if(language==silq){
 			auto ur=unfoldTypeVariables(r);
 			if(ur !is r) return unify(ur,subst,meet);
+			if(sameValues(l,r,subst)) return true;
 		}
 		return false;
+	}
+	static if(language==silq)
+	private static bool sameValues(Expression l,Expression r,ref MapSX!(Id,UnificationResult) subst){ // (classical integers without the variables that the unification determines, by the known values of the variables that they mention, the facts and the laws of arithmetic, see `knownValuesEqual`, e.g., `n sub 1` and `m` after `n:=m+1`, for the value of a generic parameter that an earlier argument determines and that does not simplify to a variable, see `Identifier.unifyImpl`)
+		if(!hasKnownValueType(l)||!hasKnownValueType(r)) return false;
+		import ast.type:freeIdentifiers;
+		if(only(l,r).any!(e=>e.freeIdentifiers.any!(id=>!!(id.id in subst)))) return false;
+		return isEqual(l,r,null);
 	}
 	abstract bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet);
 
