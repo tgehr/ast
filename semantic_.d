@@ -5209,7 +5209,7 @@ Expression defineLhsSemanticImpl(SliceExp slc,DefineLhsContext context){
 Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T==IndexExp)||is(T==SliceExp)){ // (a component that the definition replaces: an index, e.g., `x[i]` in `x[i]:=H(x[i])`, or a slice, e.g., `x[l..r]` in `x[l..r]:=f(x[l..r])`, see `Scope.DeclProp.ComponentReplacement`)
 	assert(!context.constResult);
 	static if(is(T==SliceExp)){
-		if(context.assignment||!context.sc.allowsLinear()) return defineLhsSemanticImplCurrentlyUnsupported(comp,context); // TODO: assignments to slices, e.g., `x[l..r]=v` or `x[l..r]+=v` (not at the top level, which does not write back replaced components)
+		if(!context.sc.allowsLinear()) return defineLhsSemanticImplCurrentlyUnsupported(comp,context); // (not at the top level, which does not write back replaced components)
 		if(cast(IndexExp)unwrap(comp.e)){ // TODO: slices of components, e.g., `x[i][l..r]`
 			context.sc.error("replacement of slice of component not supported yet",comp.loc);
 			comp.setSemError();
@@ -8295,7 +8295,12 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 	Expression tde=null;
 	static if(language==silq)
 	if(sc.allowsLinear){
-		if(cast(IndexExp)ae.e1&&!cast(Identifier)ae.e2){
+		static bool hasComponent(Expression lhs){ // (the right-hand side is evaluated before the components are replaced, also for a tuple, e.g., `(x[0],x[1])=(x[1],x[0])`)
+			if(cast(IndexExp)lhs||cast(SliceExp)lhs) return true;
+			if(auto tpl=cast(TupleExp)lhs) return tpl.e.any!hasComponent;
+			return false;
+		}
+		if(hasComponent(ae.e1)&&!cast(Identifier)ae.e2){
 			auto tmp=temporaryIdentifier(ae.e2.loc);
 			tde=new DefineExp(tmp,ae.e2);
 			tde.loc=ae.loc;
@@ -8317,8 +8322,8 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 	void prepareLhs(Expression lhs){
 		if(auto id=cast(Identifier)lhs){
 			id.byRef=true;
-		}else if(auto idx=cast(IndexExp)lhs){
-			idx.byRef=true;
+		}else if(cast(IndexExp)lhs||cast(SliceExp)lhs){
+			lhs.byRef=true;
 		}else if(auto tpl=cast(TupleExp)lhs){
 			foreach(exp;tpl.e)
 				prepareLhs(exp);
@@ -8689,8 +8694,8 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 		void prepareLhs(Expression lhs){
 			if(auto id=cast(Identifier)lhs){
 				id.byRef=true;
-			}else if(auto idx=cast(IndexExp)lhs){
-				idx.byRef=true;
+			}else if(cast(IndexExp)lhs||cast(SliceExp)lhs){
+				lhs.byRef=true;
 			}
 		}
 		prepareLhs(be.e1);
@@ -11587,7 +11592,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 	}
 	if(sl.isSemError())
 		return sl;
-	static if(language==silq) if(component&&!sl.byRef) if(auto r=replacedSliceSemantic(sl,context)) return r;
+	static if(language==silq) if(component) if(auto r=replacedSliceSemantic(sl,context)) return r; // (also the left-hand side of an assignment, which assigns to the temporary, see `assignExpSemantic`)
 	auto ety=unfoldTypeVariable(sl.e.type); // (the structure of the value of a type variable)
 	auto at=cast(ArrayTy)ety;
 	auto vt=cast(VectorTy)ety;
@@ -11699,6 +11704,10 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 			sl.type=tt[cast(size_t)lc..cast(size_t)rc];
 		}
 	}else if(isEmpty(sl.e.type)){
+		static if(language==silq) if(sl.byRef){ // (a slice that a replacement moves out or writes back stays a component, as an index of an aggregate of type `⊥`, see `promoteQuantumReadAggregates`)
+			sl.type=bottom;
+			return sl;
+		}
 		return sl.e;
 	}else{
 		sc.error(format("type `%s` is not sliceable",sl.e.type),sl.loc);
