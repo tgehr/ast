@@ -3354,6 +3354,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	}
 	static if(language==silq) foreach(x;fcond.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares) foreach(w;oe.witnesses) if(w.scope_ is sc&&sc.rnsymtab.get(w.getId,null) is w) sc.symtabRemove(w); // (`fcond` is not kept: its witnesses are not defined)
 	propErr(fcond,we);
+	static if(language==silq) auto exitFacts=fcond.isSemCompleted()&&!loopContainsReturn(we)?LoopExitFacts.make(conditionFacts(fcond,false),sc):LoopExitFacts.init; // (of the condition that the analysis evaluates after the loop; not after a loop that returns, whose lowering continues the code after the loop in the function of the loop, see `lowerLoopImpl`)
 	static if(language==silq){
 		import ast.type:freeIdentifiers;
 		SetX!Id consumedByCond; // (every evaluation of the condition consumes the same variables, including the final one)
@@ -3378,6 +3379,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		result=lowerLoop(we,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is we,state.earlierScopes);
+	static if(language==silq) exitFacts.add(we,result,sc);
 	return result;
 }
 
@@ -3607,6 +3609,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 	if(xsc) foreach(_,d;xsc.rnsymtab) // (the versions at the exit are only forgotten after the loop, the versions before it can still be forgotten before it, e.g., when the analysis of an enclosing loop continues without them)
 		if(d.scope_ is xsc) if(auto lu=xsc.lastUses.get(d,true)) lu.pinHere();
 	if(xsc&&sc.mergeLoopExit(xsc)) dw.setSemError();
+	static if(language==silq) auto exitFacts=xsc&&dw.cond.isSemCompleted()&&!loopContainsReturn(dw)?LoopExitFacts.make(rebasedFacts(conditionFacts(dw.cond,false,true).filter!(f=>f.sides[].all!(side=>side.freeIdentifiers.all!(id=>!id.meaning||!id.meaning.scope_||!id.meaning.scope_.isNestedIn(lsc)||lsc.splitVars.any!(h=>h.getId==id.meaning.getId)))).array,sc,(Declaration d)=>true),sc):LoopExitFacts.init; // (of the condition at the end of the body, whose versions have the values at the exit, with the versions after the loop; only about variables from outside of the loop, declared outside of its body or split into it: its lowering does not keep the others after the loop; not after a loop that returns, see `statementSemanticImpl(WhileExp)`)
 	dw.exitScope=xsc;
 	if(xsc) xsc.forgottenVarsOnEntry=xsc.forgottenVarsOnEntry.filter!(d=>!exitDrops.canFind(d)).array; // (already forgotten in the body)
 	if(xsc) foreach(d;xsc.mergedVars){ // (variables defined in the loop are forgotten after it unless used later)
@@ -3622,6 +3625,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 		result=lowerLoop(dw,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is dw,state.earlierScopes);
+	static if(language==silq) exitFacts.add(dw,result,sc);
 	return result;
 }
 
@@ -4103,14 +4107,14 @@ Expression definedValue(Expression e){ // (the known value of a variable that `e
 	return r is e?e.eval():r;
 }
 static if(language==silq){
-private Expression factAtom(Expression e){ // (the side of a fact for `e`, a deterministic classical integer, see `Fact`: its known form, if that is a variable without a known value or an integer constant, or else another expression, e.g., `m+1` or `f(m)` for a deterministic function `f`)
+private Expression factAtom(Expression e,bool raw=false){ // (the side of a fact for `e`, a deterministic classical integer, see `Fact`: its known form, if that is a variable without a known value or an integer constant, or else another expression, e.g., `m+1` or `f(m)` for a deterministic function `f`; `raw`: `e`, not its known form, e.g., at the end of the body of a `do`-`while` loop, whose versions have the values at its exit, see `statementSemanticImpl(DoWhileExp)`)
 	if(!e||!e.isSemCompleted()||e.isSemError()||!hasKnownValueType(e)||!e.isDeterministic()||hasBinders(e)) return null;
-	auto k=unwrap(knownForm(e,null));
+	auto k=unwrap(raw?e:knownForm(e,null));
 	if(k.isSemError()) return null;
 	if(auto c=k.asIntegerConstant(true)) return makeIntConstant(c.get,k.type);
 	if(auto id=cast(Identifier)k){
 		auto vd=cast(VarDecl)id.meaning;
-		if(vd&&!vd.isToplevelDeclaration()&&!knownValueOf(vd)&&hasKnownValueType(id)) return id;
+		if(vd&&!vd.isToplevelDeclaration()&&(raw||!knownValueOf(vd))&&hasKnownValueType(id)) return id;
 		return null;
 	}
 	if(!k.isSemCompleted()||!k.type||!hasKnownValueType(k)||!k.isDeterministic()||hasBinders(k)) return null;
@@ -4120,16 +4124,16 @@ private Expression factAtomType(Expression a){ // (of the values of a side of a 
 	if(auto id=cast(Identifier)a) return typeForDecl(id.meaning);
 	return a.type;
 }
-Fact[] conditionFacts(Expression cond,bool polarity){ // (the facts that hold where the classical condition `cond` has the value `polarity`, e.g., `n=m` in the `then` branch of `if n=m`: of the operands of a conjunction where it holds, of those of a disjunction where it does not)
+Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the facts that hold where the classical condition `cond` has the value `polarity`, e.g., `n=m` in the `then` branch of `if n=m`: of the operands of a conjunction where it holds, of those of a disjunction where it does not; `raw`: see `factAtom`)
 	cond=unwrap(cond);
 	if(!cond.type||!cond.type.isClassical()||cond.isSemError()) return null;
-	if(auto ne=cast(UNotExp)cond) return conditionFacts(ne.e,!polarity);
+	if(auto ne=cast(UNotExp)cond) return conditionFacts(ne.e,!polarity,raw);
 	if(polarity){
-		if(auto ae=cast(AndExp)cond) return conditionFacts(ae.e1,true)~conditionFacts(ae.e2,true);
-		if(auto ae=cast(AndThenExp)cond) return conditionFacts(ae.e1,true)~conditionFacts(ae.e2,true);
+		if(auto ae=cast(AndExp)cond) return conditionFacts(ae.e1,true,raw)~conditionFacts(ae.e2,true,raw);
+		if(auto ae=cast(AndThenExp)cond) return conditionFacts(ae.e1,true,raw)~conditionFacts(ae.e2,true,raw);
 	}else{
-		if(auto oe=cast(OrExp)cond) return conditionFacts(oe.e1,false)~conditionFacts(oe.e2,false);
-		if(auto oe=cast(OrElseExp)cond) return conditionFacts(oe.e1,false)~conditionFacts(oe.e2,false);
+		if(auto oe=cast(OrExp)cond) return conditionFacts(oe.e1,false,raw)~conditionFacts(oe.e2,false,raw);
+		if(auto oe=cast(OrElseExp)cond) return conditionFacts(oe.e1,false,raw)~conditionFacts(oe.e2,false,raw);
 	}
 	Expression[2] sides;
 	bool equal;
@@ -4141,7 +4145,7 @@ Fact[] conditionFacts(Expression cond,bool polarity){ // (the facts that hold wh
 	else if(auto ge=cast(GeExp)cond){ if(polarity) return null; sides=[ge.e1,ge.e2]; equal=false; }
 	else return null;
 	foreach(ref s;sides){
-		s=factAtom(s);
+		s=factAtom(s,raw);
 		if(!s) return null;
 	}
 	auto c0=sides[0].asIntegerConstant(),c1=sides[1].asIntegerConstant();
@@ -4627,6 +4631,52 @@ Fact[] loopFunctionFacts(FunctionDef fd){ // (the facts at the loop that `fd` lo
 		r~=Fact(sides,f.equal);
 	}
 	return r;
+}
+Fact[] rebasedFacts(Fact[] facts,Scope sc,scope bool delegate(Declaration) which){ // (`facts` with uses of the current versions at `sc` of the same names instead of the uses of the versions that `which` selects, e.g., the versions after a loop that its lowering by `--remove-loops` defines anew, see `loopExitFacts`; not those that mention a variable that `sc` does not have)
+	Fact[] r;
+	foreach(f;facts){
+		MapSX!(Id,Expression) subst;
+		bool ok=true;
+		foreach(side;f.sides) foreach(id;side.freeIdentifiers){
+			auto d=id.meaning;
+			if(!d||d.isToplevelDeclaration()||!which(d)) continue;
+			auto c=d.name?sc.rnsymtab.get(d.getId,null):null;
+			if(!c||cast(DeadDecl)c){ ok=false; break; }
+			if(c is d) continue;
+			auto nid=new Identifier(c.getId);
+			nid.loc=id.loc;
+			nid.meaning=c;
+			nid.type=typeForDecl(c);
+			nid.scope_=sc;
+			nid.constLookup=true;
+			if(!nid.type){ ok=false; break; }
+			nid.setSemCompleted();
+			if(auto q=subst.getPtr(id.id)){ if((cast(Identifier)*q).meaning !is c){ ok=false; break; } }
+			else subst[id.id]=nid;
+		}
+		if(!ok) continue;
+		if(!subst.length){ r~=f; continue; }
+		Expression[2] sides=[f.sides[0].substitute(subst),f.sides[1].substitute(subst)];
+		r~=Fact(sides,f.equal);
+	}
+	return r;
+}
+struct LoopExitFacts{ // (the facts that the condition of a loop has after it, where it does not hold, e.g., `n=10` after `while n≠10 { n+=1; }`, see `BlockScope.facts`)
+	Fact[] facts; // (with the versions after the loop)
+	SetX!Declaration exitVersions; // (the versions after the loop that `facts` mention, which its lowering by `--remove-loops` defines anew: they become the versions of the same names after the lowered code, see `rebasedFacts`)
+	static LoopExitFacts make(Fact[] facts,Scope sc){
+		LoopExitFacts r;
+		r.facts=facts;
+		foreach(f;facts) foreach(side;f.sides) foreach(id;side.freeIdentifiers)
+			if(id.meaning&&id.meaning.name&&sc.rnsymtab.get(id.meaning.getId,null) is id.meaning) r.exitVersions.insert(id.meaning);
+		return r;
+	}
+	void add(Expression loop,Expression result,Scope sc){ // (for the code after the loop, or after the code that lowers it)
+		if(!facts.length||result.isSemError()) return;
+		auto bs=cast(BlockScope)sc;
+		if(!bs) return;
+		bs.facts~=result is loop?facts:rebasedFacts(facts,sc,(Declaration d)=>d in exitVersions);
+	}
 }
 Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ // (the first of `types`, the types of a value in the branches of a conditional, that is the type of the values of all of them under the facts of their branches and mentions only variables visible at `parent`, e.g., `𝔹^m` for `𝔹^n` where `n=m` and `𝔹^m` in a branch without that fact, see `BlockScope.facts`; or `null`)
 	if(!branches.any!(b=>b.visibleEqualities().length)) return null;
