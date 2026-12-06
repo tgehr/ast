@@ -2904,7 +2904,10 @@ Identifier[] outerForgets(WithExp we){ // (the quantum variables of enclosing bl
 	Identifier[] r;
 	void add(Identifier id){ if(id.type&&!id.type.isClassical()&&!local.canFind(nameOf(id))&&!r.any!(o=>nameOf(o)==nameOf(id))) r~=id; }
 	Identifier[] defining;
-	foreach(x;we.itrans.subexpressions) if(cast(DefineExp)x) defining~=definedIdentifiers(x);
+	foreach(x;we.itrans.subexpressions) if(auto de=cast(DefineExp)x){
+		defining~=definedIdentifiers(x);
+		foreach(y;de.e1.subexpressions) if(auto id=cast(Identifier)y) defining~=id; // (also the arguments that a reversed call defines, e.g., `x` for `flip(x):=t`, the inverse of `with { t:=flip(x); } do { … }`)
+	}
 	foreach(x;we.itrans.subexpressions){
 		if(auto fe=cast(ForgetExp)x){ if(!fe.val) foreach(v;forgottenVariables(fe)) if(auto id=cast(Identifier)unwrap(v)) add(id); }
 		else if(auto ce=cast(CompoundExp)x){ if(ce.blscope_) foreach(id;identifiersOf(ce.blscope_.forgottenVarsOnEntry~ce.blscope_.forgottenVars,ce.loc)) add(id); }

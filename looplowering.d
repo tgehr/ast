@@ -4424,7 +4424,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 static if(language==silq)
 // (the function of a loop in the body of a `with` statement cannot take an aggregate whose components it replaces, e.g., `x`
 // in `with{ t:=x[1]; }do{ repeat 2 { t⊕=x[2]; } }`: the loop is lowered within a `with` statement that borrows the components
-// that it accesses instead, here `with{ c:=x[2]; }do{ repeat 2 { t⊕=c; } }`)
+// that it accesses instead, here `with{ c:=x[2]; }do{ repeat 2 { t⊕=c; } }`, also slices, e.g., `c:=x[2..4]`)
 private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags){
 	if(loopContainsReturn(loop)) return null;
 	SetX!Id aggregates;
@@ -4443,13 +4443,13 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		if(auto fe=cast(ForExp)x) if(fe.var) changed.insert(fe.var.id);
 	});
 	bool fixedIndex(Expression index){ return index.type&&index.type.isClassical()&&index.isDeterministic()&&!index.freeIdentifiers.any!(id=>varName(id) in changed); }
-	IndexExp[][] accesses; // (the components accessed, as the index expressions from the aggregate outward)
+	Expression[][] accesses; // (the components accessed, as the index expressions from the aggregate outward, the last one possibly a slice)
 	WithExp[] isIndicesWiths;
 	bool bad=false;
 	void walk(Expression e){
 		if(!e||bad) return;
 		if(auto ie=cast(IndexExp)e){
-			IndexExp[] path;
+			Expression[] path;
 			Expression base=ie;
 			for(auto j=ie;j;j=cast(IndexExp)unwrap(base)){
 				path=j~path;
@@ -4457,13 +4457,35 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 			}
 			if(isAggregate(unwrap(base))){
 				size_t k=0;
-				while(k<path.length&&fixedIndex(path[k].a)) k++; // (e.g., `x[1]` for `x[1][i]` where `i` changes)
+				while(k<path.length&&fixedIndex((cast(IndexExp)path[k]).a)) k++; // (e.g., `x[1]` for `x[1][i]` where `i` changes)
 				if(!k){
 					bad=true;
 					return;
 				}
 				accesses~=path[0..k];
-				foreach(j;path) walk(j.a);
+				foreach(j;path) walk((cast(IndexExp)j).a);
+				return;
+			}
+		}
+		if(auto sl=cast(SliceExp)e){ // (borrowed as an index, e.g., `x[1..3]`, or the component that it slices if its bounds change, e.g., `x[1]` for `x[1][0..i]`)
+			Expression[] path=[sl];
+			Expression base=sl.e;
+			for(auto j=cast(IndexExp)unwrap(base);j;j=cast(IndexExp)unwrap(base)){
+				path=j~path;
+				base=j.e;
+			}
+			if(isAggregate(unwrap(base))){
+				size_t k=0;
+				while(k+1<path.length&&fixedIndex((cast(IndexExp)path[k]).a)) k++;
+				if(k+1==path.length&&fixedIndex(sl.l)&&fixedIndex(sl.r)) k++;
+				if(!k){
+					bad=true;
+					return;
+				}
+				accesses~=path[0..k];
+				foreach(j;path[0..$-1]) walk((cast(IndexExp)j).a);
+				walk(sl.l);
+				walk(sl.r);
 				return;
 			}
 		}
@@ -4496,15 +4518,34 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	walk(loop);
 	if(bad||!accesses.length) return null;
 	// the borrowed components: the accesses that overlap are borrowed together, as their common prefix (e.g., `x[1]` for
-	// `x[1][0]` and `x[1]`)
-	static struct Component{ Id aggregate; IndexExp[] path; Id name; }
+	// `x[1][0]` and `x[1]`), or as a slice that contains the others (e.g., `x[0..2]` for `x[0..2]` and `x[1]`)
+	static struct Component{ Id aggregate; Expression[] path; Id name; }
 	Component[] components;
 	auto componentIndex=new size_t[](accesses.length);
-	Id aggregateOf(IndexExp[] path){ return varName(cast(Identifier)unwrap(path[0].e)); }
-	int compare(IndexExp[] p,IndexExp[] q){ // (1: overlapping, 0: disjoint, -1: unknown)
+	Id aggregateOf(Expression[] path){
+		auto ie=cast(IndexExp)path[0];
+		return varName(cast(Identifier)unwrap(ie?ie.e:(cast(SliceExp)path[0]).e));
+	}
+	bool within(Expression e,Expression s){ // (an index or a slice within the slice `s` of the same aggregate)
+		auto sl=cast(SliceExp)s;
+		if(!sl) return false;
+		auto ie=cast(IndexExp)e,se=cast(SliceExp)e;
+		auto agg=ie?ie.e:se?se.e:null;
+		if(!agg||!guaranteedSameLocations(agg,sl.e,loop.loc,sc,InType.no)) return false;
+		if(ie) return guaranteedInsideSlice(ie.a,sl,loop.loc,sc,InType.no);
+		return guaranteedOrderedValues(sl.l,se.l,false,loop.loc,sc,InType.no)&&guaranteedOrderedValues(se.r,sl.r,false,loop.loc,sc,InType.no);
+	}
+	int compare(Expression[] p,Expression[] q){ // (1: overlapping, 0: disjoint, 2: `q` within the slice that `p` ends with, 3: `p` within the slice that `q` ends with, -1: unknown)
 		auto d=min(p.length,q.length);
 		if(guaranteedSameLocations(p[d-1],q[d-1],loop.loc,sc,InType.no)) return 1;
-		return guaranteedDifferentLocations(p[d-1],q[d-1],loop.loc,sc,InType.no)?0:-1;
+		if(guaranteedDifferentLocations(p[d-1],q[d-1],loop.loc,sc,InType.no)) return 0;
+		if(p.length==d&&within(q[d-1],p[d-1])) return 2;
+		if(q.length==d&&within(p[d-1],q[d-1])) return 3;
+		return -1;
+	}
+	void merge(ref Expression[] p,Expression[] q,int r){
+		if(r==1) p=p[0..min($,q.length)];
+		else if(r==3) p=q;
 	}
 	foreach(i,path;accesses){
 		componentIndex[i]=components.length;
@@ -4513,7 +4554,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 			auto r=compare(c.path,path);
 			if(r<0) return null;
 			if(r==0) continue;
-			c.path=c.path[0..min($,path.length)];
+			merge(c.path,path,r);
 			componentIndex[i]=j;
 			break;
 		}
@@ -4526,7 +4567,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 			auto r=compare(components[i].path,components[j].path);
 			if(r<0) return null;
 			if(r==0) continue;
-			components[i].path=components[i].path[0..min($,components[j].path.length)];
+			merge(components[i].path,components[j].path,r);
 			foreach(ref k;componentIndex) if(k==j) k=i; else if(k>j) k--;
 			components=components[0..j]~components[j+1..$];
 			merged=true;
@@ -4534,26 +4575,46 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		}
 	}
 	size_t[const(void)*] componentOf; // (the nodes of the accesses that the borrowed components replace)
-	foreach(i,path;accesses) componentOf[cast(const(void)*)path[components[componentIndex[i]].path.length-1]]=componentIndex[i];
+	Expression[const(void)*] offsetOf; // (of the nodes within a borrowed slice that is not the same: its lower bound)
+	foreach(i,path;accesses){
+		auto c=components[componentIndex[i]];
+		auto node=path[c.path.length-1];
+		componentOf[cast(const(void)*)node]=componentIndex[i];
+		if(auto sl=cast(SliceExp)c.path[$-1]) if(!guaranteedSameLocations(node,sl,loop.loc,sc,InType.no)) offsetOf[cast(const(void)*)node]=sl.l;
+	}
 	// (the writes of the components that the loop accesses, see `lowerIndexReplacement`, are writes of the borrowed values instead)
 	bool[const(void)*] flattened;
 	foreach(we;isIndicesWiths){
-		bool[2] accessed=false;
+		bool[2] accessed=false,part=false;
 		foreach(k,s;chain(we.trans.s,we.itrans.s).enumerate){
 			auto de=cast(DefineExp)s;
-			auto ie=de?cast(IndexExp)unwrap(k<we.trans.s.length?de.e2:de.e1):null;
-			accessed[ie&&cast(const(void)*)ie in componentOf]=true;
+			auto ie=de?unwrap(k<we.trans.s.length?de.e2:de.e1):null; // (an index or a slice)
+			auto borrowed=(cast(IndexExp)ie||cast(SliceExp)ie)&&cast(const(void)*)ie in componentOf;
+			accessed[borrowed]=true;
+			if(borrowed) part[!!(cast(const(void)*)ie in offsetOf)]=true;
 		}
-		if(accessed[1]&&accessed[0]) return null;
-		if(accessed[1]) flattened[cast(const(void)*)we]=true;
+		if(accessed[1]&&accessed[0]||part[1]&&part[0]) return null;
+		if(accessed[1]&&!part[1]) flattened[cast(const(void)*)we]=true; // (the replacement of a part of a borrowed slice remains a replacement, of the part of the borrowed value, e.g., `c[1-1]:=X(c[1-1])` for `x[1]:=X(x[1])` and `c:=x[1..3]`)
 	}
 	auto loc=loop.loc;
 	T at(T)(T e){ e.loc=loc; return e; }
 	Expression.CopyArgs cargs;
 	cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
-		if(auto ie=cast(IndexExp)e) if(auto i=cast(const(void)*)ie in componentOf){
-			auto id=mk!Identifier(ie.loc,components[*i].name);
-			return cast(Expression)id;
+		if(cast(IndexExp)e||cast(SliceExp)e) if(auto i=cast(const(void)*)e in componentOf){
+			Expression id=mk!Identifier(e.loc,components[*i].name);
+			if(auto l=cast(const(void)*)e in offsetOf){ // (relative to the lower bound of the borrowed slice)
+				Expression.CopyArgs dargs;
+				Expression rel(Expression b){ return mk!NSubExp(b.loc,b.copy(dargs),(*l).copy(dargs)); }
+				Expression r;
+				if(auto ie=cast(IndexExp)e) r=mk!IndexExp(e.loc,id,rel(ie.a));
+				else{
+					auto sl=cast(SliceExp)e;
+					r=mk!SliceExp(e.loc,id,rel(sl.l),rel(sl.r));
+				}
+				if(e.byRef) setDefLhsByRef(r); // (moved out or written back by a replacement, see `buildIndexReplacements`)
+				return r;
+			}
+			return id;
 		}
 		if(auto we=cast(WithExp)e) if(cast(const(void)*)we in flattened){
 			auto r=mk!CompoundExp(we.loc,chain(we.trans.s,we.bdy.s,we.itrans.s).map!(s=>s.copy(args)).array);
@@ -4568,9 +4629,11 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	Expression[] borrows;
 	foreach(c;components){
 		Expression component=at(new Identifier(c.aggregate));
-		foreach(ie;c.path){
+		foreach(x;c.path){
 			Expression.CopyArgs dargs;
-			component=at(new IndexExp(component,ie.a.copy(dargs)));
+			if(auto ie=cast(IndexExp)x) component=at(new IndexExp(component,ie.a.copy(dargs)));
+			else if(auto sl=cast(SliceExp)x) component=at(new SliceExp(component,sl.l.copy(dargs),sl.r.copy(dargs))); // (borrowed by the `with` statement as an index)
+			else assert(0);
 		}
 		borrows~=at(new DefineExp(at(new Identifier(c.name)),component));
 	}

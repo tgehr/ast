@@ -1615,8 +1615,18 @@ bool writesVariable(Expression body_,Id name){ // (whether the statements assign
 		if(auto ce=cast(CallExp)x) return named(ce.arg); // (a reversed call)
 		return false;
 	}
+	bool readsComponent(Expression e){ // (a component of a variable of the name, e.g., `r[0]`)
+		foreach(y;e.subexpressions){
+			Expression agg=null;
+			if(auto idx=cast(IndexExp)y) agg=idx.e;
+			else if(auto sl=cast(SliceExp)y) agg=sl.e;
+			if(agg&&named(agg)) return true;
+		}
+		return false;
+	}
 	foreach(x;body_.subexpressions){
 		if(auto de=cast(DefineExp)x){ if(named(de.e1)) return true; }
+		else if(auto we=cast(WithExp)x){ if(we.trans&&readsComponent(we.trans)) return true; } // (the transformation of a `with` statement moves the components that it consumes out and back, e.g., `r[0]` for `with{ a:=r[0]; }do{ … }`, see `expressionSemanticImpl(IndexExp)`)
 		else if(auto ae=cast(AAssignExp)x){ if(named(ae.e1)) return true; }
 		else if(auto fe=cast(ForgetExp)x){ if(named(fe.var)) return true; }
 		else if(auto id=cast(Identifier)x){ if(id.moved&&id.id==name) return true; }
@@ -2306,7 +2316,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 	CompoundExp[] prologues,epilogues;
 	bool haveWithTransReplacements=false;
 	static if(language==silq){
-		IndexExp[] unsupported;
+		Expression[] unsupported;
 		bool restructured=false;
 		haveWithTransReplacements=prepareWithTransReplacements(with_,sc,flags,prologues,epilogues,unsupported,restructured);
 		if(restructured){
@@ -5734,8 +5744,7 @@ Expression defineLhsSemanticImpl(T)(T e,DefineLhsContext context)if(isOneOf!(T,u
 	return defineLhsSemanticImplDefault(e,context);
 }
 
-Expression defineLhsSemanticImplLifted(Expression e,DefineLhsContext context){
-	if(auto slc=cast(SliceExp)e) return defineLhsSemanticImpl(slc,context);
+Expression defineLhsSemanticImplLifted(Expression e,DefineLhsContext context){ // (also a slice, e.g., `dup(r[0..2]):=s` in the inverse of `with{ s:=r[0..2]; }do{ … }` for a classical `r`, which forgets `s` with its value, as for an index; not a slice that is replaced, see `defineLhsSemanticImpl(SliceExp)`)
 	auto result=expressionSemantic(e,context.expSem);
 	static if(!isPresemantic){
 		if(context.type&&result.type){
@@ -6152,6 +6161,12 @@ void refreshWithTransReplMeanings(Expression e,Scope sc){
 		refreshWithTransReplMeanings(idx.a,sc);
 		return;
 	}
+	if(auto sl=cast(SliceExp)e){ // (as for an index)
+		refreshWithTransReplMeanings(sl.e,sc);
+		refreshWithTransReplMeanings(sl.l,sc);
+		refreshWithTransReplMeanings(sl.r,sc);
+		return;
+	}
 }
 Scope.DeclProp.ComponentReplacement[][] groupWithTransReplacements(Scope.DeclProp.ComponentReplacement[] crepls){
 	Declaration[] decls;
@@ -6205,11 +6220,11 @@ void blockConvertedAggregates(Scope sc,ConvertedAggregateBlock[] blocks){
 	foreach(block;blocks)
 		sc.blockConvertedAggregate(block.aggregate,block.convertedWrite,block.name);
 }
-bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref CompoundExp[] prologues,ref CompoundExp[] epilogues,ref IndexExp[] unsupported,ref bool restructured){
+bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref CompoundExp[] prologues,ref CompoundExp[] epilogues,ref Expression[] unsupported,ref bool restructured){
 	if(with_.isIndices||mayReturn(with_.trans)) return false; // (a `return` in the transformation is an error, and the trial analysis cannot undo what it does to the enclosing scopes, e.g., the forgets of their variables)
 	bool hasIndexExp=false;
 	foreach(e;with_.trans.subexpressions){
-		if(cast(IndexExp)e){
+		if(cast(IndexExp)e||cast(SliceExp)e){ // (also a slice, which is borrowed as an index)
 			hasIndexExp=true;
 			break;
 		}
@@ -6301,11 +6316,17 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 		crepls=crepls.filter!(crepl=>!crepl.write||crepl.write !in preWrites).array;
 	}
 	crepls=crepls.filter!((crepl){
-		auto idx=cast(IndexExp)crepl.write;
-		if(!idx||crepl.name !in trial.liftedComponents) return true;
+		auto idx=crepl.write; // (an index or a slice)
+		if(!cast(IndexExp)idx&&!cast(SliceExp)idx||crepl.name !in trial.liftedComponents) return true;
 		if(crepl.name in trial.rereadComponents) return false;
-		if(trial.accessedComponents.any!(e=>numIndexes(e)<numIndexes(idx)&&guaranteedOverlappingComponents(idx,e,e.loc,sc,InType.no))) return false; // (e.g., `dup(x[1])` and `t:=x[1][0]`, as `dup(x)` and `t:=x[1]`)
-		auto id=getIdFromIndex(idx);
+		bool mayOverlap(Expression e){ // (another component that the transformation reads and that may overlap the lifted one, which is then copied, as the other one could not be read while it is borrowed, e.g., `dup(x[1])` and `t:=x[1][0]`, as `dup(x)` and `t:=x[1]`, `dup(x[0..2])` and `t:=x[1]`, or, if classical, `a:=x[0]`, `b:=x[1]` and `c:=x[k]`; not the same component, see `rereadComponents`)
+			if(e is idx||guaranteedDisjointComponents(idx,e,e.loc,sc,InType.no)||guaranteedSameLocations(e,idx,e.loc,sc,InType.no)) return false;
+			if(idx.type&&idx.type.isClassical()) return true;
+			if(!guaranteedOverlappingComponents(idx,e,e.loc,sc,InType.no)) return false; // (a quantum component that may alias is not duplicated instead, see `expressionSemanticImpl(IndexExp)`)
+			return numIndexes(e)<numIndexes(idx)||cast(SliceExp)e||cast(SliceExp)idx; // (one that contains it)
+		}
+		if(trial.accessedComponents.any!mayOverlap) return false;
+		auto id=getIdFromComponent(idx);
 		return !id||!id.meaning||accessRoot(id.meaning) !in trial.accessedAggregates;
 	}).array;
 	if(!crepls.length) return false;
@@ -6316,15 +6337,15 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 		foreach(c;e.components) if(isOperand(c,target)) return true;
 		return false;
 	}
-	IndexExp originalIndex(IndexExp idx){ // (the node of the original transformation corresponding to `idx`)
+	Expression originalIndex(Expression idx){ // (the node of the original transformation corresponding to `idx`, an index or a slice)
 		auto j=trialSubexps.countUntil!(e=>e is idx);
-		return j<0?null:cast(IndexExp)origSubexps[j];
+		return j<0?null:origSubexps[j];
 	}
 	// a component accessed within a nested statement of the transformation (e.g., in a branch of an `if`) is not replaced,
 	// as replaced components are extracted before the transformation
 	crepls=crepls.filter!((crepl){
-		auto idx=cast(IndexExp)crepl.write;
-		if(!idx) return true;
+		auto idx=crepl.write;
+		if(!cast(IndexExp)idx&&!cast(SliceExp)idx) return true;
 		auto oidx=originalIndex(idx);
 		return !oidx||with_.trans.s.any!(s=>isOperand(s,oidx));
 	}).array;
@@ -6337,9 +6358,9 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 		}
 		SetX!Id later;
 		foreach(crepl;crepls){
-			auto idx=cast(IndexExp)crepl.write;
-			if(!idx) continue;
-			auto id=getIdFromIndex(idx);
+			auto idx=crepl.write;
+			if(!cast(IndexExp)idx&&!cast(SliceExp)idx) continue;
+			auto id=getIdFromComponent(idx);
 			if(id&&declaredInTrans(id.meaning)||indexIdentifiers(idx).any!(i=>declaredInTrans(i.meaning))) later.insert(crepl.name);
 		}
 		if(later.length){
@@ -6372,9 +6393,9 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 		}
 	}
 	foreach(crepl;crepls){
-		auto idx=cast(IndexExp)crepl.write;
+		auto idx=cast(IndexExp)crepl.write; // (not a slice, which is not borrowed through a type conversion, see `expressionSemanticImpl(SliceExp)`)
 		if(!idx||!pathConverts(idx)) continue;
-		auto oidx=originalIndex(idx);
+		auto oidx=cast(IndexExp)originalIndex(idx);
 		auto k=oidx?with_.trans.s.countUntil!(s=>isOperand(s,oidx)):-1;
 		if(k<0){ // (not found)
 			unsupported~=idx;
@@ -6417,6 +6438,41 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 }
 }
 
+static if(language==silq)
+Expression[] changedSliceBounds(CompoundExp prologue,CompoundExp epilogue,Scope sc){ // (the slices that the prologue of a `with` statement borrows whose bounds its body changes, e.g., `x[0..k]` for `with{ s:=x[0..k]; }do{ k=0; }`, reported before the epilogue is analyzed, see `lowerIndexReplacement`)
+	Expression[] r;
+	foreach(s;prologue.s){
+		auto dr=cast(DefineExp)s;
+		if(!dr||dr.isSemError()) continue;
+		auto tmp=cast(Identifier)unwrap(dr.e1);
+		auto ir=cast(SliceExp)unwrap(dr.e2);
+		if(!tmp||!ir||ir.isSemError()) continue;
+		foreach(t;epilogue.s){
+			auto dw=cast(DefineExp)t;
+			if(!dw) continue;
+			auto wid=cast(Identifier)unwrap(dw.e2);
+			auto iw=cast(SliceExp)unwrap(dw.e1);
+			if(!wid||!iw||wid.id!=tmp.id) continue;
+			Identifier[] modified;
+			bool same=true;
+			foreach(b;[q(ir.l,iw.l),q(ir.r,iw.r)]){
+				auto handler=sc.handler;
+				handler.suppress++; // (the write-back reports the errors, e.g., for a variable that the body consumes)
+				auto nb=expressionSemantic(b[1].copy(),expSemContext(sc,ConstResult.yes,InType.no));
+				handler.suppress--;
+				if(nb.isSemError()||guaranteedSameValues(b[0],nb,ir.loc,sc,InType.no)) continue;
+				same=false;
+				foreach(id;nb.freeIdentifiers) if(id.meaning&&!b[0].freeIdentifiers.any!(jd=>jd.meaning is id.meaning)&&!modified.any!(jd=>jd.name==id.name)) modified~=id;
+			}
+			if(same) continue;
+			sc.error(format("bounds of borrowed slice `%s` may change within `with` body",ir),ir.loc);
+			foreach(id;modified) sc.note(format("`%s` is modified here",id.name),id.meaning.loc);
+			r~=ir;
+		}
+	}
+	return r;
+}
+
 Expression lowerIndexReplacement(CompoundExp[] prologues,CompoundExp[] epilogues,Expression r,Scope sc,ref StmFlags flags){
 	static if(language==silq) sc.clearConsumed();
 	if(!prologues.length||!epilogues.length) return r;
@@ -6424,7 +6480,17 @@ Expression lowerIndexReplacement(CompoundExp[] prologues,CompoundExp[] epilogues
 	assert(prologues.all!(prologue=>prologue.isSemFinal()));
 	assert(r&&r.isSemFinal());
 	Expression current=r;
-	foreach_reverse(eplg;epilogues){
+	static if(language==silq) SetX!Expression changedBounds; // (slices that a `with` statement borrows whose bounds its body changes, see `changedSliceBounds`)
+	foreach_reverse(i,eplg;epilogues){
+		static if(language==silq){
+			auto changed=cast(WithExp)r?changedSliceBounds(prologues[i],eplg,sc):null;
+			foreach(ir;changed) changedBounds.insert(ir);
+			if(changed.length){
+				r.setSemForceError();
+				sc.handler.suppress++; // (the write-back does not type-check, as the type of the borrowed value mentions the old bounds)
+			}
+			scope(exit) if(changed.length) sc.handler.suppress--;
+		}
 		eplg=statementSemanticImpl(eplg,sc,flags,resetConst:false);
 		eplg.setSemCompleted();
 	}
@@ -6447,6 +6513,7 @@ Expression lowerIndexReplacement(CompoundExp[] prologues,CompoundExp[] epilogues
 				if(id.meaning) curIdx[id.name]=id.meaning;
 		auto unmatched=writes.dup;
 		foreach(ir;reads){
+			if(ir in changedBounds) continue; // (reported)
 			bool found=false;
 			foreach(j,iw;unmatched){
 				if(!iw) continue;
@@ -11500,7 +11567,7 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context){ // (a slice
 	auto sc=context.sc,inType=context.inType;
 	auto cid=getIdFromComponent(sl);
 	if(!cid||!cid.meaning) return null;
-	if(context.constResult!=ConstResult.indexed) if(auto trial=sc.getWithTransTrial()) trial.accessedAggregates.insert(accessRoot(cid.meaning)); // (a `with` transformation does not replace slices, see `prepareWithTransReplacements`)
+	if(!sl.byRef&&context.constResult!=ConstResult.indexed) if(auto trial=sc.getWithTransTrial()) trial.accessedComponents~=sl; // (as for an index, see `expressionSemanticImpl(IndexExp)` and `prepareWithTransReplacements`)
 	Expression hoisted(){ // (a copy, see `hoistAliasedConstRead`)
 		Id temp;
 		if(!sc.lookupAliasedConstReadTemp(sl,temp)) return null;
@@ -11518,6 +11585,7 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context){ // (a slice
 	}
 	foreach(i,crepl;crepls){
 		if(!crepl.write||crepl.read||!guaranteedSameLocations(crepl.write,sl,sl.loc,sc,inType)) continue;
+		if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents) trial.rereadComponents.insert(crepl.name); // (as for an index)
 		propErr(crepl.write,sl);
 		if(context.constResult&&!sc.canForget(cid.meaning)){
 			sc.error("replaced component must be consumed",sl.loc);
@@ -11560,6 +11628,9 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context){ // (a slice
 		if(rid.meaning is version_&&cid.scope_&&sameScope){
 			cid.constLookup=true;
 			if(indexReplacementAliasError(crepl,sl,sc,inType,context.constResult)){
+				if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents) // (as for an index)
+					if(!crepl.write.type||crepl.write.type.isClassical()||guaranteedSameLocations(crepl.write,sl,sl.loc,sc,inType))
+						trial.rereadComponents.insert(crepl.name);
 				sl.setSemError();
 				return sl;
 			}
@@ -11743,6 +11814,32 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 		if(auto id=getIdFromDefLhs(sl))
 			if(id.meaning)
 				sc.pushUp(dep,id.meaning);
+		static bool pathConverts(Expression e){ // (e.g., `(t as T)[0..2]`, which is not borrowed: its value is copied or consumed, as before; an index is, after naming the converted value, see `prepareWithTransReplacements`)
+			for(;;){
+				if(auto tae=cast(TypeAnnotationExp)e){
+					if(tae.annotationType!=TypeAnnotationType.annotation) return true;
+					e=tae.e;
+				}else if(auto i=cast(IndexExp)e) e=i.e;
+				else return false;
+			}
+		}
+		if(auto wsc=sc.getWithTransConsumption()){ // (the transformation of a `with` statement borrows a slice that it consumes, as an index, see `expressionSemanticImpl(IndexExp)` and `prepareWithTransReplacements`)
+			if(auto id=getIdFromComponent(sl))
+				if(id.meaning&&!sl.isSemError&&!pathConverts(sl.e)){
+					auto name=freshName();
+					wsc.nameIndex(sl,name);
+					if(!dep.isTop) if(auto trial=sc.getWithTransTrial()) trial.liftedComponents.insert(name);
+					auto var=addVar(name,sl.type,sl.loc,sc);
+					sc.addDependency(var,getDependency(sl,sc));
+					sc.lastUses.definition(var,sl);
+					auto tid=mk!Identifier(sl.loc,name);
+					tid.meaning=var;
+					tid.byRef=true;
+					tid.type=tid.typeFromMeaning;
+					tid.setSemCompleted();
+					return tid;
+				}
+		}
 		if(sl.moved){ // (see `moveSemantic`)
 			sc.error("cannot move slice of aggregate",sl.loc);
 			sl.setSemError();

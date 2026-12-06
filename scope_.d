@@ -2299,7 +2299,8 @@ abstract class Scope{
 		static if(is(T==ReturnExp)) Id[] unknown; // (consumed by an erroneous `return` with code after it, see below)
 		static if(is(T==ReturnExp)){
 			auto erroneous=loc.isSemError(); // (it consumes the variables that it cannot forget without errors, as its expression may have, see `returnExpSemantic`)
-			erroneous|=inUnreachableCode(); // (as it does not run)
+			auto unreachable=!erroneous&&inUnreachableCode(); // (it does not run: without errors, as the code after it, which does not run either, may use the variables that it cannot forget, e.g., `y` for `assert(false); y:=H(1:𝔹); return 0; measure(y);`)
+			erroneous|=unreachable;
 			auto dropsClassical=!codeAfterStatement&&dropsClassicalAtReturn(); // (the unreachable code after the `return` sees the variables that it does not consume, see `hiddenAfterReturn`)
 			bool dropped(Declaration d){ return dropsClassical&&d.scope_ !is this&&isClassicalValue(d); } // (forgetting it has no effect, while consuming it would split it into the other branches; dropping it does not change what blocks the others)
 			if(dropsClassical) returnDropped=true;
@@ -2342,6 +2343,7 @@ abstract class Scope{
 				if(!(d in blockedAtStart?canForgetAppend(loc,d,false)||canForgetAppend(loc,d):canForgetAppend(loc,d))){
 					if(!d.isSemError()){
 						static if(is(T==ReturnExp)) if(erroneous){
+							if(unreachable) continue; // (the code after it sees it)
 							if(!isConst(d)&&canSplit(d)){
 								forgot=true;
 								consume(d,null);
@@ -4903,7 +4905,7 @@ private:
 class WithTransTrial{ // silq: token identifying one activation of the trial analysis of a `with` transformation (whose effects on scopes not belonging to the trial are rolled back)
 	bool active=true;
 	SetX!Declaration accessedAggregates; // variables accessed as a whole (not only through components) in the transformation (see `accessRoot`)
-	IndexExp[] accessedComponents; // components accessed as a whole in the transformation (e.g., `x[1]` in `dup(x[1])`, but not in `x[1][0]`)
+	Expression[] accessedComponents; // components accessed as a whole in the transformation (e.g., `x[1]` in `dup(x[1])`, but not in `x[1][0]`; also slices)
 	SetX!Id liftedComponents; // replacement candidates for consumed components of lifted aggregates (which could be duplicated)
 	SetX!Id rereadComponents; // replacement candidates whose component is read again in the transformation
 }
