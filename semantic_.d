@@ -7243,17 +7243,51 @@ Expression[] sliceRanges(Expression original){ // (the slices within whose bound
 	if(original) componentThroughSlices(original,null,&ranges);
 	return ranges;
 }
-bool guaranteedDisjointAccesses(Expression e1,Expression e2,Location loc,Scope sc,InType inType){ // (the components `e1` and `e2`, also as they are within the bounds of the slices of accesses through slices that they stand for, e.g., `x[0+k]` for `x[0..2][k]`, which is disjoint from `x[2]`, see `IndexExp.throughSlices`)
+bool guaranteedDisjointAccesses(Expression e1,Expression e2,Location loc,Scope sc,InType inType){ // (the components `e1` and `e2`, also as they are within the bounds of the slices of accesses through slices that they stand for, e.g., `x[0+k]` for `x[0..2][k]`, which is disjoint from `x[2]`, see `IndexExp.throughSlices`, and with the facts of the bounds that those accesses check, which hold where both run, e.g., `k+4≤4` for `x[k..k+4][2]` with `x:τ^4`, which makes it `x[2]`, disjoint from `x[3]`)
 	if(guaranteedDisjointComponents(e1,e2,loc,sc,inType)) return true;
-	auto ranges1=sliceRanges(throughSlicesOf(e1)),ranges2=sliceRanges(throughSlicesOf(e2));
-	if(ranges1.any!(r=>guaranteedDisjointComponents(r,e2,loc,sc,inType))) return true;
-	if(ranges2.any!(r=>guaranteedDisjointComponents(e1,r,loc,sc,inType))) return true;
-	return ranges1.any!(r1=>ranges2.any!(r2=>guaranteedDisjointComponents(r1,r2,loc,sc,inType)));
+	auto o1=throughSlicesOf(e1),o2=throughSlicesOf(e2);
+	auto ranges1=sliceRanges(o1),ranges2=sliceRanges(o2);
+	bool withinRanges(){
+		if(ranges1.any!(r=>guaranteedDisjointComponents(r,e2,loc,sc,inType))) return true;
+		if(ranges2.any!(r=>guaranteedDisjointComponents(e1,r,loc,sc,inType))) return true;
+		return ranges1.any!(r1=>ranges2.any!(r2=>guaranteedDisjointComponents(r1,r2,loc,sc,inType)));
+	}
+	if(withinRanges()) return true;
+	return underAccessFacts(e1,e2,sc,()=>guaranteedDisjointComponents(e1,e2,loc,sc,inType)||withinRanges());
+}
+bool underAccessFacts(Expression e1,Expression e2,Scope sc,scope bool delegate() test){ // (`test` with the facts of the bounds that the accesses through slices that the components `e1` and `e2` stand for check, which hold where both run, see `throughSliceFacts`; false if there are none)
+	auto o1=throughSlicesOf(e1),o2=throughSlicesOf(e2);
+	if(!o1&&!o2) return false;
+	Scope s=sc;
+	while(s&&cast(RawProductScope)s) s=s.parentScope();
+	auto bs=cast(BlockScope)s; // (where the facts that are visible at `sc` start, see `Scope.visibleFacts`)
+	if(!bs) return false;
+	Fact[] facts;
+	foreach(o;only(o1,o2)) if(o) facts~=throughSliceFacts(o,sc);
+	if(!facts.length) return false;
+	auto prev=bs.facts;
+	bs.facts=prev~facts; // (assumed for the comparisons, see `factClasses`)
+	scope(exit) bs.facts=prev;
+	return test();
+}
+Fact[] throughSliceFacts(Expression path,Scope sc){ // (of the bounds that the access `path` through slices checks, which hold where it runs, see `throughSliceChecks`)
+	Expression[] checks;
+	if(!throughSliceChecks(path,checks,sc,true)) return null;
+	auto handler=sc.handler;
+	handler.suppress++; // (the checks of an access that the analysis has accepted)
+	scope(exit) handler.suppress--;
+	Fact[] r;
+	foreach(c;checks){
+		auto ac=expressionSemantic(c,expSemContext(sc,ConstResult.yes,InType.no));
+		if(!ac.isSemError()) r~=conditionFacts(ac,true);
+	}
+	return r;
 }
 }
 
 static if(language==silq)
-bool throughSliceChecks(Expression path,ref Expression[] checks,Scope sc){ // (the bounds that the access `path` through slices checks and the component that it accesses does not, see `componentThroughSlices`, unless they are guaranteed, e.g., `i<r-l` and `r≤n` for `x[l..r][i]` with `x:τ^n`; false if the length of an aggregate that it slices is not known, e.g., of an array)
+bool throughSliceChecks(Expression path,ref Expression[] checks,Scope sc,bool analyzed=false){ // (the bounds that the access `path` through slices checks and the component that it accesses does not, see `componentThroughSlices`, unless they are guaranteed, e.g., `i<r-l` and `r≤n` for `x[l..r][i]` with `x:τ^n`; false if the length of an aggregate that it slices is not known, e.g., of an array; `analyzed`: of the analyzed expressions, see `throughSliceFacts`)
+	Expression.CopyArgs cargs={ preserveSemantic: analyzed };
 	Expression[] chain; // (the indices and slices from the aggregate outward)
 	auto base=unwrap(path);
 	for(;;){
@@ -7268,8 +7302,8 @@ bool throughSliceChecks(Expression path,ref Expression[] checks,Scope sc){ // (t
 	Expression len=null; // (if the next node indexes or slices a slice: its length)
 	ℤ offset=0; // (if the next node indexes or slices a slice of a tuple, which has constant bounds: its lower bound)
 	void check(Expression b,Expression bound,bool strict){ // (`0≤b` and `b<bound`, or `b≤bound`)
-		if(!b.type||!isSubtype(b.type,ℕt(true))) if(!guaranteedOrderedValues(LiteralExp.makeInteger(0),b,false,loc,sc,InType.no)) checks~=mk!LeExp(b.loc,LiteralExp.makeInteger(0),b.copy());
-		if(!guaranteedOrderedValues(b,bound,strict,loc,sc,InType.no)) checks~=strict?mk!LtExp(b.loc,b.copy(),bound.copy()):mk!LeExp(b.loc,b.copy(),bound.copy());
+		if(!b.type||!isSubtype(b.type,ℕt(true))) if(!guaranteedOrderedValues(LiteralExp.makeInteger(0),b,false,loc,sc,InType.no)) checks~=mk!LeExp(b.loc,LiteralExp.makeInteger(0),b.copy(cargs));
+		if(!guaranteedOrderedValues(b,bound,strict,loc,sc,InType.no)) checks~=strict?mk!LtExp(b.loc,b.copy(cargs),bound.copy(cargs)):mk!LeExp(b.loc,b.copy(cargs),bound.copy(cargs));
 	}
 	foreach(t,n;chain){
 		auto uty=ty?unfoldTypeVariable(ty):null;
@@ -7300,7 +7334,7 @@ bool throughSliceChecks(Expression path,ref Expression[] checks,Scope sc){ // (t
 				if(!l) return false;
 				offset+=l.get();
 			}
-			len=mk!SubExp(sl.loc,sl.r.copy(),sl.l.copy());
+			len=mk!SubExp(sl.loc,sl.r.copy(cargs),sl.l.copy(cargs));
 		}
 	}
 	return true;
@@ -11348,10 +11382,14 @@ bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expre
 }do{
 	auto comp=access?access:idx;
 	bool indexed=constResult==ConstResult.indexed; // (e.g., `x[1]` in `x[1][1]` while `x[1][0]` is being replaced: the enclosing lookup is checked)
-	if(indexed?guaranteedDifferentLocations(crepl.write,comp,idx.loc,sc,inType):guaranteedDisjointComponents(crepl.write,comp,idx.loc,sc,inType)) return false;
-	if(ranges.any!(r=>guaranteedDisjointComponents(crepl.write,r,idx.loc,sc,inType))) return false; // (e.g., `x[0..2][k]` and `x[3]`)
-	foreach(r;sliceRanges(throughSlicesOf(crepl.write))) // (a component that is replaced through slices is within their bounds, e.g., `x[0..2][k]` and `x[2]`)
-		if(guaranteedDisjointComponents(r,comp,idx.loc,sc,inType)||ranges.any!(s=>guaranteedDisjointComponents(r,s,idx.loc,sc,inType))) return false;
+	bool disjoint(){
+		if(indexed?guaranteedDifferentLocations(crepl.write,comp,idx.loc,sc,inType):guaranteedDisjointComponents(crepl.write,comp,idx.loc,sc,inType)) return true;
+		if(ranges.any!(r=>guaranteedDisjointComponents(crepl.write,r,idx.loc,sc,inType))) return true; // (e.g., `x[0..2][k]` and `x[3]`)
+		foreach(r;sliceRanges(throughSlicesOf(crepl.write))) // (a component that is replaced through slices is within their bounds, e.g., `x[0..2][k]` and `x[2]`)
+			if(guaranteedDisjointComponents(r,comp,idx.loc,sc,inType)||ranges.any!(s=>guaranteedDisjointComponents(r,s,idx.loc,sc,inType))) return true;
+		return false;
+	}
+	if(disjoint()||underAccessFacts(crepl.write,comp,sc,&disjoint)) return false; // (also with the facts of the bounds that accesses through slices check, e.g., `k+4≤4` for `x[k..k+4][2]` with `x:τ^4`, which is then `x[2]`, see `guaranteedDisjointAccesses`)
 	static if(language==silq)
 	if(constResult==ConstResult.yes||constResult==ConstResult.indexed)
 		if(!sc.getWithTransBody())
