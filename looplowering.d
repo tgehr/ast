@@ -4443,8 +4443,13 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		if(auto fe=cast(ForExp)x) if(fe.var) changed.insert(fe.var.id);
 	});
 	bool fixedIndex(Expression index){ return index.type&&index.type.isClassical()&&index.isDeterministic()&&!index.freeIdentifiers.any!(id=>varName(id) in changed); }
+	bool fixedBound(Expression b){ // (also a bound through slices, e.g., `1+0` for `x[1..4][0..2]`, see `componentThroughSlices`)
+		if(!b.type) if(auto ae=cast(AddExp)b) return fixedBound(ae.e1)&&fixedBound(ae.e2);
+		return fixedIndex(b);
+	}
 	Expression[][] accesses; // (the components accessed, as the index expressions from the aggregate outward, the last one possibly a slice; through slices as the components that they access, e.g., `x[1+0]` for `x[1..3][0]`, see `componentThroughSlices`)
 	Expression[][] accessNodes; // (the nodes of the loop that the elements of `accesses` stand for, e.g., `x[1..3][0]` for `x[1+0]`)
+	Expression[][] accessElems; // (the components that those nodes access: the elements of `accesses`, except for a component through slices within a borrowed slice, e.g., `x[0+i]` within `x[0..2]` for `x[0..2][i]:=X(x[0..2][i])`, see `IndexExp.throughSlices`)
 	Expression[] checks; // (the bounds that the accesses through slices check and their borrowed components do not, e.g., `i<3-1` for `x[1..3][i]`, unless guaranteed)
 	WithExp[] isIndicesWiths;
 	bool bad=false;
@@ -4471,11 +4476,14 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 					return null;
 				}
 				foreach(t;0..f) if(t+1<f) if(auto sl=cast(SliceExp)chain[t]) if(!length(sl.e)||!length(sl)){ f=t+1; break; } // (the borrowed component is the slice itself instead)
-				if(!f){
+				auto orig=throughSlicesOf(unwrap(e)); // (the access through slices that the component stands for, e.g., one that a replacement moves out or writes back, see `IndexExp.throughSlices`)
+				SliceExp range=null; // (if a node changes within the loop: the slice of that access within which it is, if its bounds do not change, borrowed instead, e.g., `x[0..2]` for `x[0+i]`)
+				if(orig&&f<chain.length) foreach(r;sliceRanges(orig)) if(auto rs=cast(SliceExp)r) if(numIndexes(rs)==f+1&&fixedBound(rs.l)&&fixedBound(rs.r)) range=rs; // (the innermost one)
+				if(!f&&!range){
 					bad=true;
 					return;
 				}
-				Expression[] path,nodes,nchecks;
+				Expression[] path,nodes,elems,nchecks;
 				Expression cur=unwrap(base),offset=null; // (`offset`: the lower bound of the slices through which the next node accesses its components)
 				Expression.CopyArgs pargs={ preserveSemantic: true };
 				Expression add(Expression b){ return offset?mk!AddExp(b.loc,offset.copy(pargs),b.copy(pargs)):b; }
@@ -4496,6 +4504,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 						}
 						path~=offset||cur !is unwrap(sl.e)?mk!SliceExp(sl.loc,cur,nl,nr):sl;
 						nodes~=n;
+						elems~=path[$-1];
 					}else{
 						auto ie=cast(IndexExp)n;
 						if(offset) check(ie.a,length(ie.e),true);
@@ -4504,10 +4513,27 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 						offset=null;
 						path~=cur;
 						nodes~=n;
+						elems~=cur;
 					}
+				}
+				if(range){
+					path~=mk!SliceExp(range.loc,cur,range.l,range.r);
+					nodes~=chain[f];
+					elems~=chain[f];
+				}
+				if(orig){ // (the access checks the bounds of its slices in the loop: also before it, those that do not change within the loop, as the borrowed component does not check them, e.g., `k<2` for `x[0..2][k]`)
+					bool deterministic=true;
+					for(auto o=unwrap(orig);;){
+						if(auto ie=cast(IndexExp)o){ deterministic&=ie.a.isDeterministic(); o=unwrap(ie.e); }
+						else if(auto sl=cast(SliceExp)o){ deterministic&=sl.l.isDeterministic()&&sl.r.isDeterministic(); o=unwrap(sl.e); }
+						else break;
+					}
+					Expression[] ochecks;
+					if(deterministic&&throughSliceChecks(orig,ochecks,sc)) foreach(c;ochecks) if(!c.freeIdentifiers.any!(id=>varName(id) in changed)) nchecks~=c;
 				}
 				accesses~=path;
 				accessNodes~=nodes;
+				accessElems~=elems;
 				checks~=nchecks;
 				foreach(n;chain){
 					if(auto ie=cast(IndexExp)n) walk(ie.a);
@@ -4606,7 +4632,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	Expression[const(void)*] elementOf; // (of those nodes: the components that they access, see `accesses`)
 	foreach(i,path;accesses){
 		auto c=components[componentIndex[i]];
-		auto elem=path[c.path.length-1],node=accessNodes[i][c.path.length-1];
+		auto elem=accessElems[i][c.path.length-1],node=accessNodes[i][c.path.length-1];
 		componentOf[cast(const(void)*)node]=componentIndex[i];
 		if(auto sl=cast(SliceExp)c.path[$-1]) if(!guaranteedSameLocations(elem,sl,loop.loc,sc,InType.no)){
 			offsetOf[cast(const(void)*)node]=sl.l;

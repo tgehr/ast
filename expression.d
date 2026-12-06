@@ -1836,12 +1836,14 @@ class IndexExp: Expression{ //e[a]
 	static if(language==silq) bool isClassical_=false;
 	else enum isClassical_=true;
 	static if(language==silq) bool moved=false; // (by `move`, which consumes it rather than `dup`ing it, see `moveSemantic`)
+	static if(language==silq) Expression throughSlices; // (the component that an access through slices accesses, as the analysis compares them: that access, within the bounds of whose slices it is, e.g., `x[0..2][i]` for `x[0+i]`, see `ast.semantic_.componentThroughSlices`)
 	this(Expression exp, Expression arg){e=exp; a=arg;}
 	override IndexExp copyImpl(CopyArgs args){
 		auto r=new IndexExp(e.copy(args),a.copy(args));
 		r.isArraySyntax=isArraySyntax;
 		static if(language==silq) r.isClassical_=isClassical_;
 		static if(language==silq) r.moved=moved;
+		static if(language==silq) r.throughSlices=throughSlices;
 		return r;
 	}
 	mixin PrecedenceToString;
@@ -1985,10 +1987,12 @@ class SliceExp: Expression{
 	Expression e;
 	Expression l,r;
 	static if(language==silq) bool moved=false; // (by `move`, see `moveSemantic`)
+	static if(language==silq) Expression throughSlices; // (see `IndexExp.throughSlices`)
 	this(Expression exp, Expression left,Expression right){e=exp; l=left; r=right; }
 	override SliceExp copyImpl(CopyArgs args){
 		auto res=new SliceExp(e.copy(args),l.copy(args),r.copy(args));
 		static if(language==silq) res.moved=moved;
+		static if(language==silq) res.throughSlices=throughSlices;
 		return res;
 	}
 	mixin PrecedenceToString;
@@ -3286,6 +3290,7 @@ class CompoundExp: Expression{
 	static if(language==silq) Expression loweredFrom; // (the analyzed loop that this block lowers, see `lowerLoop`)
 	static if(language==silq) bool lowersLoop; // (also in a copy that does not keep `loweredFrom`)
 	static if(language==silq) Expression[] entryUncomputation,exitUncomputation; // (as `ForgetExp.uncomputation`, for the quantum variables that its scope forgets on entry and at its end)
+	static if(language==silq) CompoundExp boundsChecks; // (of the prologue of a replacement of components through slices: the analyzed checks of the bounds of the slices, which `lowerIndexReplacement` puts before the replacement, see `buildIndexReplacements`)
 
 	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){ // (statements bind local variables that are not free in the overall expression)
 		import ast.substitute:blockFreeVarsImpl;

@@ -693,12 +693,16 @@ abstract class Scope{
 			Expression read;
 			Expression constRead;
 			IndexExp convertedWrite;
+			Expression original; // (the access through slices that `write` stands for, e.g., `x[l..r][i]` for `x[l+i]`, see `ast.semantic_.componentThroughSlices`)
+			Expression[] checks; // (the bounds that `original` checks and `write` does not, see `ast.semantic_.throughSliceChecks`)
 			Expression location(){ return write?write:convertedWrite; }
 			bool blocksAggregate(){ return !write&&convertedWrite; }
 		}
 		ComponentReplacement[] componentReplacements;
-		void nameIndex(Expression index,Id name){
+		void nameIndex(Expression index,Id name,Expression original=null,Expression[] checks=null){
 			auto r=ComponentReplacement(index,name,null);
+			r.original=original;
+			r.checks=checks;
 			if(index.isSemError()) swap(r.write,r.read);
 			componentReplacements~=r;
 		}
@@ -1153,7 +1157,7 @@ abstract class Scope{
 		return false;
 	}
 	final bool componentConstBlocksAllow(Declaration decl,Expression write,Location loc){
-		import ast.semantic_:guaranteedDisjointComponents,InType;
+		import ast.semantic_:guaranteedDisjointAccesses,InType;
 		bool any=false,result=true;
 		for(auto d=decl;d;d=d.splitFrom)
 			foreach(ref prop;nestedDeclProp(d)){
@@ -1163,7 +1167,7 @@ abstract class Scope{
 					nestedComponentConstBlocks((ComponentConstBlock ccb){
 						if(ccb.read !is read) return 0;
 						component=true;
-						if(!guaranteedDisjointComponents(ccb.component,write,loc,this,InType.no))
+						if(!guaranteedDisjointAccesses(ccb.component,write,loc,this,InType.no)) // (also within the bounds of slices, e.g., `x[0..2][k]` and `x[3]`)
 							result=false;
 						return 1;
 					});
@@ -4305,11 +4309,11 @@ abstract class Scope{
 	}
 
 	static if(language==silq)
-	void nameIndex(Expression index,Id name){ // semantic checks that those do not alias
+	void nameIndex(Expression index,Id name,Expression original=null,Expression[] checks=null){ // semantic checks that those do not alias
 		import ast.semantic_:getIdFromComponent;
 		auto id=getIdFromComponent(index);
 		assert(id&&id.meaning);
-		updateDeclProps(id.meaning).nameIndex(index,name);
+		updateDeclProps(id.meaning).nameIndex(index,name,original,checks);
 		declProps.noteReplaced(id.meaning);
 	}
 	static if(language==silq)
