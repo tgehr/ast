@@ -1769,7 +1769,8 @@ abstract class Scope{
 	final Declaration consume(Declaration decl,Identifier use,Expression consumedComponent=null,bool splitting=false,bool constBlockEnded=false){ // (`constBlockEnded`: a lazy consumption at a use where `decl` was `const`, see `LastUse.consume`)
 		if(use&&!decl.isSemError&&!use.isSemError){
 			if(auto read=isConstThroughSplits(decl)){
-				if(!(consumedComponent&&componentConstBlocksAllow(decl,consumedComponent,use.loc))){
+				auto csc=use.scope_&&use.scope_.isNestedIn(this)?use.scope_:this; // (where the component is consumed, e.g., in a branch, where facts can show that it is not borrowed: `k<2` for `x[k]` in `if x[3] { assert(k<2); x[k]:=X(x[k]); }`, also when the consumption reaches the scope of the `const` block)
+				if(!(consumedComponent&&csc.componentConstBlocksAllow(decl,consumedComponent,use.loc))){
 					if(!splitting){
 						for(auto d=decl;d;d=d.splitFrom){
 							foreach(prop;nestedDeclProp(d)){

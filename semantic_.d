@@ -11645,7 +11645,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 					}
 					if(rid.meaning is version_ && cid.scope_ && sameScope){
 						cid.constLookup=true;
-						assert(cid.meaning !is version_||cid.type==rid.type);
+						assert(cid.meaning !is version_||cid.type==rid.type||isArrayLengthView(cid)||isArrayLengthView(rid)); // (a use of an array parameter can view its length, see `arrayLengthView`)
 						if(indexReplacementAliasError(crepl,idx,sc,inType,context.constResult,access is idx?null:access,imprecise,ranges)){
 							static if(language==silq)
 								if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents)

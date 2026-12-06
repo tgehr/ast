@@ -1062,7 +1062,7 @@ final class LastUse{
 		}
 		if(nconstBlock) scope_.noteDependencyResolved(dep);
 		static if(language==silq)
-			if(nconstBlock&&consumedComponent&&scope_.componentConstBlocksAllow(decl,consumedComponent,use.loc))
+			if(nconstBlock&&consumedComponent&&(use&&use.scope_&&use.scope_.isNestedIn(scope_)?use.scope_:scope_).componentConstBlocksAllow(decl,consumedComponent,use.loc)) // (where the component is consumed, as in `Scope.consume`)
 				nconstBlock=null;
 		if(nconstBlock&&dep.isTop){
 			if(!use){

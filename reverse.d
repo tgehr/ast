@@ -2339,6 +2339,10 @@ Expression recomputation(Expression s,Scope sc,Id[] inner=null,Id[] later=null){
 }
 
 static if(language==silq)
+private bool checksAssertion(Expression s){ // (an assertion, also within a nested statement)
+	foreach(x;s.subexpressions) if(cast(AssertExp)x) return true;
+	return false;
+}
 private bool withoutEffect(Expression e){ // (a part that neither defines nor changes values, e.g., an `if` statement whose branches are empty)
 	if(auto ce=cast(CompoundExp)e) return ce.s.all!withoutEffect;
 	if(auto ite=cast(IteExp)e) return withoutEffect(ite.then)&&(!ite.othw||withoutEffect(ite.othw));
@@ -3527,7 +3531,7 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 		foreach_reverse(i,s;statements){
 			auto names=chain(definedNames(s),changed[i]).array;
 			if(noop(s)||!onlyClassical(s)) continue;
-			static if(language==silq) if(!names.length){ dead[i]=!cast(ForgetExp)s; continue; } // (e.g., `with { u:=1; } do { w:=move(v); }`, which forgets its variables itself: its recomputation may read variables of earlier statements that are not recomputed)
+			static if(language==silq) if(!names.length){ dead[i]=!cast(ForgetExp)s&&!checksAssertion(s); continue; } // (e.g., `with { u:=1; } do { w:=move(v); }`, which forgets its variables itself: its recomputation may read variables of earlier statements that are not recomputed; not an assertion, which the reversal checks as well, and whose facts the reversals of later statements may need, e.g., `assert(k<2)` before `if x[3] { x[k]:=X(x[k]); }`)
 			if(!names.length) continue;
 			bool isLocal(Id n){ return copied.canFind(n)||statements[0..i+1].any!(t=>definedNames(t).canFind(n)&&!movedIntoItself(t,n)); } // (not a variable of an enclosing block that a statement only moves into its own new version, e.g., `v` for `(w,v):=(1,v); v+=w;` before `forget(v)`, whose changes the reversal reverts)
 			bool usedUp(Id n){ return usesUp(n,statements[i+1..$])||forgotten.canFind(n)||forgetsIn(s,n)||!availableAfter(s,n); } // (otherwise, it may be used after the block; also one that the statement forgets itself, e.g., at its last use in the body of a `with` statement)
