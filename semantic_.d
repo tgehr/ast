@@ -7093,6 +7093,7 @@ bool guaranteedDifferentValues(Expression e1,Expression e2,Location loc,Scope sc
 	if(!util.among(e1.type,Bool(true),ℕt(true),ℤt(true))||!util.among(e2.type,Bool(true),ℕt(true),ℤt(true)))
 		return false;
 	static if(language==silq) if(factsDistinct(e1,e2,sc)) return true; // (see `BlockScope.facts`)
+	static if(language==silq) if(factsOrdered(e1,e2,true,sc)||factsOrdered(e2,e1,true,sc)) return true; // (one is less than the other, also by the known values of variables, e.g., `i` and `j` after `j:=i+1`, or as values of `!ℕ` are not negative, e.g., `i` and `2·i+1`, see `arithmeticallyOrdered`)
 	Expression neq=mk!NeqExp(loc,e1,e2);
 	neq=expressionSemantic(neq,expSemContext(sc,ConstResult.yes,inType));
 	assert(neq.isSemCompleted());
