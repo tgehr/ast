@@ -4136,13 +4136,14 @@ Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the fac
 		if(auto oe=cast(OrElseExp)cond) return conditionFacts(oe.e1,false,raw)~conditionFacts(oe.e2,false,raw);
 	}
 	Expression[2] sides;
-	bool equal;
+	bool equal=false;
+	auto order=Fact.Order.none; // (for the alias analysis, see `FactClasses.distinct`)
 	if(auto ee=cast(EqExp)cond){ sides=[ee.e1,ee.e2]; equal=polarity; }
 	else if(auto ne=cast(NeqExp)cond){ sides=[ne.e1,ne.e2]; equal=!polarity; }
-	else if(auto le=cast(LtExp)cond){ if(!polarity) return null; sides=[le.e1,le.e2]; equal=false; } // (only `≠`, for the alias analysis)
-	else if(auto ge=cast(GtExp)cond){ if(!polarity) return null; sides=[ge.e1,ge.e2]; equal=false; }
-	else if(auto le=cast(LeExp)cond){ if(polarity) return null; sides=[le.e1,le.e2]; equal=false; }
-	else if(auto ge=cast(GeExp)cond){ if(polarity) return null; sides=[ge.e1,ge.e2]; equal=false; }
+	else if(auto le=cast(LtExp)cond){ sides=polarity?[le.e1,le.e2]:[le.e2,le.e1]; order=polarity?Fact.Order.less:Fact.Order.lessEqual; }
+	else if(auto ge=cast(GtExp)cond){ sides=polarity?[ge.e2,ge.e1]:[ge.e1,ge.e2]; order=polarity?Fact.Order.less:Fact.Order.lessEqual; }
+	else if(auto le=cast(LeExp)cond){ sides=polarity?[le.e1,le.e2]:[le.e2,le.e1]; order=polarity?Fact.Order.lessEqual:Fact.Order.less; }
+	else if(auto ge=cast(GeExp)cond){ sides=polarity?[ge.e2,ge.e1]:[ge.e1,ge.e2]; order=polarity?Fact.Order.lessEqual:Fact.Order.less; }
 	else return null;
 	foreach(ref s;sides){
 		s=factAtom(s,raw);
@@ -4151,7 +4152,7 @@ Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the fac
 	auto c0=sides[0].asIntegerConstant(),c1=sides[1].asIntegerConstant();
 	if(c0&&c1) return null; // (no variable)
 	if(!c0&&!c1&&factAtomType(sides[0])!=factAtomType(sides[1])) return null; // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types)
-	return [Fact(sides,equal)];
+	return [Fact(sides,equal,order)];
 }
 private final class FactClasses{ // (the classes of the variables, constants and other expressions that facts equate, see `Scope.visibleFacts`)
 	Expression[] atoms;
@@ -4311,7 +4312,7 @@ private final class FactClasses{ // (the classes of the variables, constants and
 		}
 		ℤ va,vb;
 		if(constant(a,ca,va)&&constant(b,cb,vb)) return va!=vb;
-		if(ca>=0&&cb>=0&&ca!=cb) foreach(f;facts) if(!f.equal){
+		if(ca>=0&&cb>=0&&ca!=cb) foreach(f;facts) if(!f.equal&&f.order!=Fact.Order.lessEqual){
 			auto c0=classOf(f.sides[0]),c1=classOf(f.sides[1]);
 			if(c0==ca&&c1==cb||c0==cb&&c1==ca) return true;
 		}
@@ -4325,7 +4326,14 @@ private final class FactClasses{ // (the classes of the variables, constants and
 		ctx.syntactic=true;
 		ctx.congruent=&congruent;
 		Arithmetic.Polynomial d;
-		return arithmeticDifference(normalizedForm(a),normalizedForm(b),ctx,equations(),d)&&d.length==1&&Arithmetic.Monomial.init in d;
+		auto na=normalizedForm(a),nb=normalizedForm(b);
+		if(arithmeticDifference(na,nb,ctx,equations(),d)&&d.length==1&&Arithmetic.Monomial.init in d) return true;
+		Fact[] orders; // (the facts that order values or set them apart, e.g., `1<ℓ` for `n-1` and `n-ℓ-1`, or `j≠k` for `j+1` and `k+1`, see `orderedApart`)
+		foreach(f;facts) if(!f.equal){
+			Expression[2] sides=[normalizedForm(f.sides[0]),normalizedForm(f.sides[1])];
+			orders~=Fact(sides,f.equal,f.order);
+		}
+		return orderedApart(na,nb,ctx,equations(),orders);
 	}
 }
 private struct Arithmetic{ // (classical integers as polynomials with rational coefficients in their other subexpressions, the atoms, for comparisons that apply the laws of the arithmetic of integers, e.g., to `n+m` and `m+n`, also with the facts that equate values, e.g., to `n+1` and `m+2` where `n=m+1`, see `arithmeticDifference`)
@@ -4454,6 +4462,47 @@ private bool arithmeticDifference(Expression a,Expression b,ref EqualityContext 
 	Arithmetic.reduce(d,rows,pivots);
 	return true;
 }
+private bool orderedApart(Expression a,Expression b,ref EqualityContext ctx,Expression[2][] equations,Fact[] orders){ // (facts `orders` that order values or set them apart imply that the classical integers `a` and `b` differ: `a-b` is the difference of the sides of such a fact or its negation, plus a constant that keeps it away from zero, e.g., `ℓ` for `n-1` and `n-ℓ-1`, which is `(ℓ-1)+1`, where `1<ℓ`, or `j-k` for `j+1` and `k+1`, where `j≠k`, also with the multiples of the facts `equations` that equate values, see `arithmeticDifference`)
+	if(!orders.length||!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
+	enum maxDepth=32;
+	if(ctx.arithmeticDepth>=maxDepth) return false;
+	++ctx.arithmeticDepth;
+	scope(exit) --ctx.arithmeticDepth;
+	Arithmetic ar;
+	ar.ctx=&ctx;
+	auto d=ar.polynomial(a,0);
+	Arithmetic.add(d,ar.polynomial(b,1),ℚ(-1));
+	if(ar.failed||!d.length) return false;
+	Arithmetic.Polynomial[] rows;
+	Arithmetic.Monomial[] pivots;
+	foreach(eq;equations){
+		auto p=ar.polynomial(eq[0],2);
+		Arithmetic.add(p,ar.polynomial(eq[1],2),ℚ(-1));
+		if(ar.failed) return false;
+		Arithmetic.reduce(p,rows,pivots);
+		Arithmetic.Monomial m;
+		if(!Arithmetic.pivot(p,m)) continue;
+		rows~=p;
+		pivots~=m;
+	}
+	Arithmetic.reduce(d,rows,pivots);
+	foreach(f;orders){
+		auto p=ar.polynomial(f.sides[1],2); // (`p` is at least `low`)
+		Arithmetic.add(p,ar.polynomial(f.sides[0],2),ℚ(-1));
+		if(ar.failed) return false;
+		Arithmetic.reduce(p,rows,pivots);
+		auto low=ℚ(f.order==Fact.Order.less?1:0);
+		foreach(sign;[ℚ(1),ℚ(-1)]){
+			auto r=d.dup;
+			Arithmetic.add(r,p,-sign);
+			if(r.length>1||r.length==1&&Arithmetic.Monomial.init !in r) continue; // (`a-b` is not `sign·p` plus a constant)
+			auto c=Arithmetic.Monomial.init in r?r[Arithmetic.Monomial.init]:ℚ(0);
+			if(!f.order){ if(c==0) return true; continue; } // (`a-b=sign·p≠0`)
+			if(sign>0?low+c>0:c-low<0) return true; // (`a-b≥low+c>0`, or `a-b≤c-low<0`)
+		}
+	}
+	return false;
+}
 bool sameByArithmetic(Expression a,Expression b){ // (`a` and `b` are the same by the laws of arithmetic alone, e.g., `n+m` and `m+n`, without the known values of variables and facts, e.g., for joins, see `ast.type.VectorTy.combineTypesImpl`, as the facts of the branches do not hold where they merge)
 	EqualityContext ctx;
 	ctx.syntactic=true;
@@ -4466,7 +4515,7 @@ bool arithmeticallyEqual(Expression a,Expression b,ref EqualityContext ctx,Expre
 }
 private FactClasses factClasses(Scope sc,Fact[] facts){ // (of the facts visible at `sc`, which it keeps for the next comparisons there with the same facts, as the classes compare the expressions of the facts with each other, see `FactClasses.normalize`)
 	auto bs=cast(BlockScope)sc;
-	if(bs) if(auto c=cast(FactClasses)bs.factClasses) if(c.facts.length==facts.length&&zip(c.facts,facts).all!(p=>p[0].sides[0] is p[1].sides[0]&&p[0].sides[1] is p[1].sides[1]&&p[0].equal==p[1].equal)) return c;
+	if(bs) if(auto c=cast(FactClasses)bs.factClasses) if(c.facts.length==facts.length&&zip(c.facts,facts).all!(p=>p[0].sides[0] is p[1].sides[0]&&p[0].sides[1] is p[1].sides[1]&&p[0].equal==p[1].equal&&p[0].order==p[1].order)) return c;
 	auto r=new FactClasses(facts);
 	if(bs) bs.factClasses=r;
 	return r;
@@ -4628,7 +4677,7 @@ Fact[] loopFunctionFacts(FunctionDef fd){ // (the facts at the loop that `fd` lo
 		}
 		if(!ok) continue;
 		Expression[2] sides=[f.sides[0].substitute(subst),f.sides[1].substitute(subst)];
-		r~=Fact(sides,f.equal);
+		r~=Fact(sides,f.equal,f.order);
 	}
 	return r;
 }
@@ -4657,7 +4706,7 @@ Fact[] rebasedFacts(Fact[] facts,Scope sc,scope bool delegate(Declaration) which
 		if(!ok) continue;
 		if(!subst.length){ r~=f; continue; }
 		Expression[2] sides=[f.sides[0].substitute(subst),f.sides[1].substitute(subst)];
-		r~=Fact(sides,f.equal);
+		r~=Fact(sides,f.equal,f.order);
 	}
 	return r;
 }

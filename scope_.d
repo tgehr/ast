@@ -5465,9 +5465,11 @@ class DataScope: CapturingScope!DatDecl{
 	}
 	override DatDecl getDatDecl(){ return decl; }
 }
-struct Fact{ // (`sides[0]=sides[1]`, or `sides[0]≠sides[1]` if `!equal`: each side is a classical integer variable without a known value, an integer constant, or another deterministic expression in such variables, e.g., `m+1` or `f(m)`, see `ast.semantic_.conditionFacts` and `BlockScope.facts`)
+struct Fact{ // (`sides[0]=sides[1]`, or `sides[0]≠sides[1]` if `!equal`, or, with an `order`, `sides[0]<sides[1]` or `sides[0]≤sides[1]`: each side is a classical integer variable without a known value, an integer constant, or another deterministic expression in such variables, e.g., `m+1` or `f(m)`, see `ast.semantic_.conditionFacts` and `BlockScope.facts`)
 	Expression[2] sides;
 	bool equal;
+	enum Order:ubyte{ none, less, lessEqual } // (`less` implies `≠`, `lessEqual` does not; neither is `equal`)
+	Order order=Order.none;
 }
 class BlockScope: NestedScope{
 	this(Scope parent,Annotation restriction_=Annotation.none,RestrictionCause restrictionCause_=RestrictionCause.init){
