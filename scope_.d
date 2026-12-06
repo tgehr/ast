@@ -1176,6 +1176,23 @@ abstract class Scope{
 			}
 		return any&&result;
 	}
+	final bool componentConstBlocksOnly(Declaration decl){ // (the `const` blocks of `decl` and the versions that it is split from are those of components, see `componentConstBlocksAllow`)
+		bool any=false;
+		for(auto d=decl;d;d=d.splitFrom)
+			foreach(ref prop;nestedDeclProp(d)){
+				foreach(read;prop.constBlock){
+					any=true;
+					bool component=false;
+					nestedComponentConstBlocks((ComponentConstBlock ccb){
+						if(ccb.read !is read) return 0;
+						component=true;
+						return 1;
+					});
+					if(!component) return false;
+				}
+			}
+		return any;
+	}
 	final bool componentConstBlockRedefined(ConstBlockContext context){
 		foreach(ccb;componentConstBlocks[context.numComponentConstBlocks..$])
 			if(peekSymtab(ccb.decl.getId,true) !is ccb.decl)
@@ -1615,7 +1632,7 @@ abstract class Scope{
 	// the component replacements of the versions of the aggregate that `decl` derives from, which also apply to it (through
 	// splits, merges, promotions and writes of other components, e.g., to `x` after `x[2]:=X(x[2]);` in the body of
 	// `with{ t:=x[1]; }do{ … }`), with the versions they are registered for
-	private bool mayHaveComponentReplacements(){ // (some declaration here or in an enclosing scope, see `DeclProps.noteReplaced`)
+	final bool mayHaveComponentReplacements(){ // (some declaration here or in an enclosing scope, see `DeclProps.noteReplaced`)
 		foreach(ref props;&nestedDeclProps) if(props.replaced.length) return true;
 		return false;
 	}
@@ -1770,7 +1787,9 @@ abstract class Scope{
 		if(use&&!decl.isSemError&&!use.isSemError){
 			if(auto read=isConstThroughSplits(decl)){
 				auto csc=use.scope_&&use.scope_.isNestedIn(this)?use.scope_:this; // (where the component is consumed, e.g., in a branch, where facts can show that it is not borrowed: `k<2` for `x[k]` in `if x[3] { assert(k<2); x[k]:=X(x[k]); }`, also when the consumption reaches the scope of the `const` block)
-				if(!(consumedComponent&&csc.componentConstBlocksAllow(decl,consumedComponent,use.loc))){
+				static if(language==silq) bool loopArgument=use.loopArgument&&componentConstBlocksOnly(decl); // (the function of the loop consumes the aggregate, but only changes the components that the analysis of the loop allowed, e.g., `x` for `x[i]` in `if x[3] { for i in 0..2 { x[i]:=X(x[i]); } }`: the condition is evaluated again after the branch to uncompute it, see `IteExp.condForget`)
+				else enum loopArgument=false;
+				if(!(consumedComponent&&csc.componentConstBlocksAllow(decl,consumedComponent,use.loc))&&!loopArgument){
 					if(!splitting){
 						for(auto d=decl;d;d=d.splitFrom){
 							foreach(prop;nestedDeclProp(d)){
@@ -2995,8 +3014,8 @@ abstract class Scope{
 		}
 		return r;
 	}
-	static if(language==silq) final Fact[] visibleEqualities(){ // (the visible facts that equate values, which the comparisons use, see `ast.semantic_.factSubstitution`; the others only serve the alias analysis, see `ast.semantic_.factsDistinct`)
-		return visibleFacts().filter!(f=>f.equal).array;
+	static if(language==silq) final Fact[] visibleEqualities(){ // (the visible facts that equate values, which the comparisons use, see `ast.semantic_.factSubstitution`; the others only serve the alias analysis, see `ast.semantic_.factsDistinct`, also the equalities `Fact.aliasOnly`)
+		return visibleFacts().filter!(f=>f.equal&&!f.aliasOnly).array;
 	}
 	static bool passesThrough(Scope sc){ // (`sc` is a branch of a conditional under quantum control whose branches do not return: the code generator does not split the variables that all of its branches keep on their paths that do not abort, as the paths that abort do not need their values, see `ScopeWriter.genSplit` in hqir.d, so that consumptions on those paths do not change the dependencies, as without quantum control)
 		static if(language==silq){
@@ -5477,6 +5496,7 @@ struct Fact{ // (`sides[0]=sides[1]`, or `sides[0]≠sides[1]` if `!equal`, or, 
 	bool equal;
 	enum Order:ubyte{ none, less, lessEqual } // (`less` implies `≠`, `lessEqual` does not; neither is `equal`)
 	Order order=Order.none;
+	bool aliasOnly=false; // (an equality that only the alias analysis uses, as the facts that are not equalities, not the comparisons of types, see `Scope.visibleEqualities`: of the variable of a `for` loop and the parameter of the function of the loop of `--remove-loops` that defines it, which may have another type, e.g., `!ℤ` for a loop that counts down, see `ast.semantic_.loopVariableFact`)
 }
 class BlockScope: NestedScope{
 	this(Scope parent,Annotation restriction_=Annotation.none,RestrictionCause restrictionCause_=RestrictionCause.init){

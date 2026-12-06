@@ -4422,17 +4422,39 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 }
 
 static if(language==silq)
+bool checkBorrowedComponents(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags){ // (the function of the loop of `--remove-loops`, which the code generator compiles, cannot take an aggregate whose components the code around the loop replaces, but the components that the loop accesses, see `borrowAccessedComponents`: where they cannot be borrowed, the loop is not supported, also without `--remove-loops`, e.g., for `x[i]` in `with { t:=x[2]; } do { for i in 0..4 { if i≠2 { x[i]:=X(x[i]); } } }`)
+	bool unsupported=false;
+	borrowAccessedComponents(loop,state,sc,flags,&unsupported);
+	if(!unsupported) return true;
+	Declaration aggregate=null;
+	visitStm(loop,(Expression x){
+		if(!aggregate) if(auto id=cast(Identifier)x) if(id.meaning&&id.meaning.name&&sc.versionComponentReplacements(id.meaning).length)
+			aggregate=id.meaning;
+	});
+	assert(!!aggregate);
+	sc.error(format("cannot access aggregate `%s` in this loop while its components are being replaced",aggregate.getName),loop.loc);
+	auto crepls=sc.versionComponentReplacements(aggregate);
+	if(crepls.length&&crepls[0][1].location) sc.note("replaced component is here",crepls[0][1].location.loc);
+	sc.note("loop not yet supported by loop lowering pass",loop.loc);
+	return false;
+}
+static if(language==silq)
 // (the function of a loop in the body of a `with` statement cannot take an aggregate whose components it replaces, e.g., `x`
 // in `with{ t:=x[1]; }do{ repeat 2 { t⊕=x[2]; } }`: the loop is lowered within a `with` statement that borrows the components
 // that it accesses instead, here `with{ c:=x[2]; }do{ repeat 2 { t⊕=c; } }`, also slices, e.g., `c:=x[2..4]`)
-private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags){
-	if(loopContainsReturn(loop)) return null;
+private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags,bool* unsupported=null){ // (`unsupported`: only whether the loop accesses such an aggregate where the components cannot be borrowed, see `checkBorrowedComponents`)
+	if(!sc.mayHaveComponentReplacements()) return null;
 	SetX!Id aggregates;
 	visitStm(loop,(Expression x){
 		if(auto id=cast(Identifier)x) if(id.meaning&&id.meaning.name&&sc.versionComponentReplacements(id.meaning).length)
 			aggregates.insert(id.meaning.name.id);
 	});
 	if(!aggregates.length) return null;
+	Expression fail(){
+		if(unsupported) *unsupported=true;
+		return null;
+	}
+	if(loopContainsReturn(loop)) return fail();
 	bool isAggregate(Expression e){
 		auto id=cast(Identifier)e;
 		return id&&id.meaning&&id.meaning.name&&id.meaning.name.id in aggregates;
@@ -4452,7 +4474,41 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	Expression[][] accessElems; // (the components that those nodes access: the elements of `accesses`, except for a component through slices within a borrowed slice, e.g., `x[0+i]` within `x[0..2]` for `x[0..2][i]:=X(x[0..2][i])`, see `IndexExp.throughSlices`)
 	Expression[] checks; // (the bounds that the accesses through slices check and their borrowed components do not, e.g., `i<3-1` for `x[1..3][i]`, unless guaranteed)
 	WithExp[] isIndicesWiths;
+	ForExp[] forLoops; // (around the expression that `walk` visits, within the loop or the loop itself)
 	bool bad=false;
+	SliceExp loopRange(Expression node,Expression agg,Expression length){ // (for an index that is the variable of a `for` loop over a range whose bounds do not change within the loop: the slice of the values of the loop variable, if the bounds keep it within the aggregate, e.g., `x[0..2]` for `x[i]` in `for i in 0..2 { … }`, which the facts of the loop variable set apart from the borrowed components, see `ast.semantic_.forRangeFacts`)
+		auto ie=cast(IndexExp)node;
+		auto id=ie?cast(Identifier)unwrap(ie.a):null;
+		if(!id||!id.meaning||!length) return null;
+		foreach_reverse(fe;forLoops){
+			if(!fe.loopVar||id.meaning.canonicalSource !is fe.loopVar.canonicalSource) continue;
+			auto r=fe.aggr.isRange;
+			if(!r||!r.left.type||!r.right.type||!isSubtype(r.left.type,ℕt(true))||!isSubtype(r.right.type,ℕt(true))||!fixedIndex(r.left)||!fixedIndex(r.right)) return null;
+			auto shape=forRangeShape(r);
+			if(!shape.sign) return null;
+			Expression next(Expression b){ // (`b+1`, analyzed)
+				Expression.CopyArgs pargs={ preserveSemantic: true };
+				auto one=LiteralExp.makeInteger(1);
+				one.loc=b.loc;
+				auto handler=sc.handler;
+				handler.suppress++;
+				scope(exit) handler.suppress--;
+				auto e=expressionSemantic(mk!AddExp(b.loc,b.copy(pargs),one),expSemContext(sc,ConstResult.yes,InType.no));
+				return e.isSemError()?null:e;
+			}
+			Expression lo,hi;
+			if(shape.sign>0){ // (from the left bound to the right one)
+				lo=r.leftExclusive?next(r.left):r.left;
+				hi=r.rightExclusive?r.right:next(r.right);
+			}else{
+				lo=r.rightExclusive?next(r.right):r.right;
+				hi=r.leftExclusive?r.left:next(r.left);
+			}
+			if(!lo||!hi||!guaranteedOrderedValues(lo,hi,false,loop.loc,sc,InType.no)||!guaranteedOrderedValues(hi,length,false,loop.loc,sc,InType.no)) return null; // (the slice is valid before the loop, also where the loop does not run)
+			return mk!SliceExp(ie.loc,agg,lo,hi);
+		}
+		return null;
+	}
 	void walk(Expression e){
 		if(!e||bad) return;
 		if(cast(IndexExp)e||cast(SliceExp)e){ // (an index, or a slice, borrowed as an index, e.g., `x[1..3]`, or the component that it slices if its bounds change, e.g., `x[1]` for `x[1][0..i]`; through slices as the component that it accesses, e.g., `x[1+0]` for `x[1..3][0]`)
@@ -4479,6 +4535,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 				auto orig=throughSlicesOf(unwrap(e)); // (the access through slices that the component stands for, e.g., one that a replacement moves out or writes back, see `IndexExp.throughSlices`)
 				SliceExp range=null; // (if a node changes within the loop: the slice of that access within which it is, if its bounds do not change, borrowed instead, e.g., `x[0..2]` for `x[0+i]`)
 				if(orig&&f<chain.length) foreach(r;sliceRanges(orig)) if(auto rs=cast(SliceExp)r) if(numIndexes(rs)==f+1&&fixedBound(rs.l)&&fixedBound(rs.r)) range=rs; // (the innermost one)
+				if(!f&&!range) range=loopRange(chain[0],unwrap(base),length(unwrap(base)));
 				if(!f&&!range){
 					bad=true;
 					return;
@@ -4563,13 +4620,16 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 				walk(r.step);
 				walk(r.right);
 			}else if(auto c=fe.aggr.isContainer) walk(c.e);
+			forLoops~=fe;
 			walk(fe.bdy);
+			forLoops=forLoops[0..$-1];
 			return;
 		}
 		foreach(c;e.components) walk(c);
 	}
 	walk(loop);
-	if(bad||!accesses.length) return null;
+	if(bad) return fail();
+	if(!accesses.length) return null;
 	// the borrowed components: the accesses that overlap are borrowed together, as their common prefix (e.g., `x[1]` for
 	// `x[1][0]` and `x[1]`), or as a slice that contains the others (e.g., `x[0..2]` for `x[0..2]` and `x[1]`)
 	static struct Component{ Id aggregate; Expression[] path; Id name; }
@@ -4605,7 +4665,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		foreach(j,ref c;components){
 			if(c.aggregate!=aggregateOf(path)) continue;
 			auto r=compare(c.path,path);
-			if(r<0) return null;
+			if(r<0) return fail();
 			if(r==0) continue;
 			merge(c.path,path,r);
 			componentIndex[i]=j;
@@ -4618,13 +4678,42 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		Lmerge: foreach(i;0..components.length) foreach(j;i+1..components.length){
 			if(components[i].aggregate!=components[j].aggregate) continue;
 			auto r=compare(components[i].path,components[j].path);
-			if(r<0) return null;
+			if(r<0) return fail();
 			if(r==0) continue;
 			merge(components[i].path,components[j].path,r);
 			foreach(ref k;componentIndex) if(k==j) k=i; else if(k>j) k--;
 			components=components[0..j]~components[j+1..$];
 			merged=true;
 			break Lmerge;
+		}
+	}
+	{ // (the components that the code around the loop replaces are not borrowed, e.g., `x[2]` within `x[0..4]` for `x[i]` in `for i in 0..4 { if i≠2 { x[i]:=X(x[i]); } }` while it replaces `x[2]`: the body excludes it, but not the slice of the values of the loop variable, see `loopRange`; under the facts of the checks before the borrows, e.g., `k<2` for `x[0+k]` for `x[0..2][k][j]`)
+		Scope s=sc;
+		while(s&&cast(RawProductScope)s) s=s.parentScope();
+		auto bs=cast(BlockScope)s;
+		Fact[] prev,checkFacts;
+		if(bs&&checks.length){
+			auto handler=sc.handler;
+			handler.suppress++;
+			scope(exit) handler.suppress--;
+			foreach(c;checks){
+				auto ac=expressionSemantic(c.copy(),expSemContext(sc,ConstResult.yes,InType.no));
+				if(!ac.isSemError()) checkFacts~=conditionFacts(ac,true);
+			}
+		}
+		if(checkFacts.length){
+			prev=bs.facts;
+			bs.facts=prev~checkFacts;
+		}
+		scope(exit) if(checkFacts.length) bs.facts=prev;
+		foreach(c;components){
+			auto first=c.path[0];
+			auto agg=cast(Identifier)unwrap(cast(IndexExp)first?(cast(IndexExp)first).e:(cast(SliceExp)first).e);
+			if(!agg||!agg.meaning) return fail();
+			foreach(vc;sc.versionComponentReplacements(agg.meaning)){
+				auto w=vc[1].location;
+				if(!w||vc[1].blocksAggregate||!guaranteedDisjointAccesses(w,c.path[$-1],loop.loc,sc,InType.no)) return fail();
+			}
 		}
 	}
 	size_t[const(void)*] componentOf; // (the nodes of the accesses that the borrowed components replace)
@@ -4650,7 +4739,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 			accessed[borrowed]=true;
 			if(borrowed) part[!!(cast(const(void)*)ie in offsetOf)]=true;
 		}
-		if(accessed[1]&&accessed[0]||part[1]&&part[0]) return null;
+		if(accessed[1]&&accessed[0]||part[1]&&part[0]) return fail();
 		if(accessed[1]&&!part[1]) flattened[cast(const(void)*)we]=true; // (the replacement of a part of a borrowed slice remains a replacement, of the part of the borrowed value, e.g., `c[1-1]:=X(c[1-1])` for `x[1]:=X(x[1])` and `c:=x[1..3]`)
 	}
 	auto loc=loop.loc;
@@ -4683,7 +4772,8 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	auto nloop=loop.copy(cargs);
 	bool remains=false;
 	visitStm(nloop,(Expression x){ if(auto id=cast(Identifier)x) if(id.id in aggregates) remains=true; });
-	if(remains) return null;
+	if(remains) return fail();
+	if(unsupported) return null;
 	Expression[] borrows;
 	foreach(c;components){
 		Expression component=at(new Identifier(c.aggregate));
@@ -5123,6 +5213,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		//writeln("?? ",constParams);
 		Expression ncond;
 		Identifier leftName;
+		Identifier startName; // (the first value of the parameter for the loop variable: `leftName`, or another variable where the step aligns it, which keeps `leftName` for the facts of the parameter, see `LoweredForRange`)
 		Expression leftDef;
 		Expression stepDef=null;
 		Expression rightDef;
@@ -5136,6 +5227,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			auto leftInit=range.left; // (the analysis evaluated the bounds before the loop: a copy would be evaluated again, e.g., consume a variable again)
 			leftDef=new DefineExp(leftName,leftInit);
 			leftDef.loc=range.left.loc;
+			startName=leftName;
 			auto rightInit=range.right;
 			rightDef=new DefineExp(rightName,rightInit);
 			rightDef.loc=range.right.loc;
@@ -5152,7 +5244,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 					auto modMatchInit=mk!IDivExp(range.step.loc,add,two);
 					modMatchDef=new DefineExp(modMatchName,modMatchInit);
 					modMatchDef.loc=range.step.loc;
-				}else{
+				}else{ // (see `LoweredForRange.leftStrict`)
 					bool isOne=false;
 					if(auto v=range.step.eval().asIntegerConstant())
 						isOne=util.among(v.get(),-1,1);
@@ -5186,7 +5278,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 					}
 				}
 				if(adjName){
-					adjUpd=new AddAssignExp(leftName.copy(cargsDefault),adjName.copy(cargsDefault));
+					startName=new Identifier(freshName());
+					startName.loc=range.step.loc;
+					auto start=new AddExp(leftName.copy(cargsDefault),adjName.copy(cargsDefault));
+					start.loc=range.step.loc;
+					adjUpd=new DefineExp(startName,start);
 					adjUpd.loc=range.step.loc;
 				}
 			}else if(range.leftExclusive){
@@ -5212,14 +5308,8 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 					ncond.loc=range.loc;
 					return ncond;
 				}
-				if(!range.step||isSubtype(range.step.type,ℕt(true))){
-					return makePositive();
-				}
-				if(auto v=range.step.eval().asIntegerConstant()){
-					if(v.get()<0){
-						return makeNegative();
-					}
-				}
+				auto shape=forRangeShape(range); // (which the facts of the loop variable follow, see `ast.semantic_.forRangeFacts`)
+				if(shape.staticCondition) return shape.sign>0?makePositive():makeNegative();
 				auto zero=LiteralExp.makeInteger(0);
 				zero.loc=range.loc;
 				assert(!!stepName);
@@ -5298,6 +5388,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		}
 		if(loopParams.length==1){
 			auto loopParamDef=mk!DefineExp(loop.loc,lhs[0],constTmpNames[0]);
+			static if(language==silq) loopParamDef.loopVariable=true;
 			nbdy.s=loopParamDef~nbdy.s;
 		}else if(loopParams.length>1){
 			auto loopTpl=mk!TupleExp(loop.var.loc,lhs);
@@ -5350,7 +5441,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		Expression[] stmts;
 		if(!isInfinite){
 			static if(is(T==ForExp)||is(T==RepeatExp)){ // (the initial value of the loop parameter)
-				static if(is(T==ForExp)) Expression init=leftName.copy(cargsDefault);
+				static if(is(T==ForExp)) Expression init=startName.copy(cargsDefault);
 				else Expression init=LiteralExp.makeInteger(0);
 				init.loc=loop.loc;
 				init=new TypeAnnotationExp(init,loopParams[0][2].copy(cargsDefault),TypeAnnotationType.annotation);
@@ -5513,9 +5604,14 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	static if(isDoWhile) visitStm(loop.reset,(Expression x){ if(auto ce=cast(CallExp)x) if(auto ft=cast(FunTy)ce.e.type) fd.weakenAnnotation(ft.annotation,ce); });
 	fd.inferAnnotation=true;
 	static if(language==silq) fd.lowersLoop=true;
+	static if(language==silq&&is(T==ForExp)) if(auto range=loop.aggr.isRange){
+		fd.loweredFor=forRangeShape(range);
+		fd.loweredFor.left=leftName.id;
+		fd.loweredFor.right=rightName.id;
+	}
 	fd.loc=loop.loc;
 	static if(is(T==ForExp)){
-		auto paramTpl2=new TupleExp([cast(Expression)leftName.copy(cargsDefault)]~cast(Expression[])ids(constMovedParams,false));
+		auto paramTpl2=new TupleExp([cast(Expression)startName.copy(cargsDefault)]~cast(Expression[])ids(constMovedParams,false));
 	}else static if(is(T==RepeatExp)){
 		auto zero=LiteralExp.makeInteger(0);
 		zero.loc=loop.loc;
@@ -5565,6 +5661,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		auto id=cast(Identifier)arg;
 		if(!id) continue;
 		id.moved=true; // (an implicit duplication of a classical value is not cancelled by the definition after the call if the type of another live variable mentions it)
+		static if(language==silq) id.loopArgument=true;
 		if(defTpl.e.any!(d=>(cast(Identifier)d)&&(cast(Identifier)d).id==id.id)) continue;
 		// (a moved variable that is not available after the loop is consumed by it, e.g., by the final evaluation of the condition)
 		static if(is(T==WhileExp)) id.loc=loop.cond.loc;

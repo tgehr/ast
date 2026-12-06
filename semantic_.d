@@ -2049,7 +2049,7 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	}
 	ite.then.blscope_.isBranch=ite.othw.blscope_.isBranch=true;
 	ite.then.blscope_.conditional=ite.othw.blscope_.conditional=ite;
-	static if(language==silq) foreach(i,b;[ite.then,ite.othw]) b.blscope_.facts=quantumControl?null:conditionFacts(ite.cond,!i); // (see `BlockScope.facts`)
+	static if(language==silq) foreach(i,b;[ite.then,ite.othw]) b.blscope_.facts=quantumControl?null:branchFacts(ite,!i,sc); // (see `BlockScope.facts`)
 	auto continued=insideDoWhileBody(sc)?null:continuedBranch(ite,!insideLoopBody(sc)); // (also in a loop body, where `--remove-loops` puts the code after the conditional into the other branch, see `guard` in `erpLoopExplicit`, or lowers the loop to a function whose body continues it; not yet in the body of a `do`-`while` loop, where the versions that the code after the conditional continues reach the merge after the condition, which does not keep their dependencies, e.g., `t` for `do { t:=dup(x); if k==0 { return x; } c+=1; } while c<3;`, TODO)
 	auto bothReturn=only(ite.then,ite.othw).all!(b=>definitelyReturns(b)&&returnsOnEveryPath(b)); // (the code generator interleaves their statements as for branches that do not return, and merges their results; in a loop body, `--remove-loops` rewrites the returns, see `erpLoopExplicit`, and the branches do not return)
 	ite.then.blscope_.returningConditional=ite.othw.blscope_.returningConditional=insideLoopBody(sc)&&!continued&&!bothReturn&&(containsReturn(ite.then)||containsReturn(ite.othw)); // (in a loop body, `--remove-loops` rewrites the returns, and guards the code after the conditional by another conditional, see `erpLoopExplicit`, unless it continues the other branch)
@@ -2601,8 +2601,22 @@ Expression statementSemanticImpl(DefineExp de,Scope sc,ref StmFlags flags,bool r
 	static if(language==silq){
 		bool hoisted=false;
 		auto r=hoistingAliasedConstReads(de,sc,flags,containsIndexLookup(de.e1)&&containsIndexLookup(de.e2),()=>defineSemantic(de,sc,flags,resetConst:resetConst),&hoisted);
+		if(de.loopVariable&&!de.isSemError()) loopVariableFact(de,sc);
 		return r;
 	}else return defineSemantic(de,sc,flags,resetConst:resetConst);
+}
+static if(language==silq)
+private void loopVariableFact(DefineExp de,Scope sc){ // (in the function of a `for` loop of `--remove-loops`, the loop variable is its parameter, which the facts of the parameter mention, see `loopFunctionFacts`: also for the uses of the variable in nested loops, which do not have its known value, see `knownForm`, and in the functions of nested loops, as in the body of the loop, where the facts mention the variable, see `forRangeFacts`)
+	auto bs=cast(BlockScope)sc;
+	auto fd=sc.getFunction();
+	auto lhs=cast(Identifier)unwrap(de.e1),rhs=cast(Identifier)unwrap(de.e2); // (by their names: the analysis may replace them, e.g., for a coercion of the parameter to the type of the loop variable)
+	if(!bs||!fd||!fd.loweredFor||!fd.params.length||!lhs||!rhs) return;
+	auto param=fd.params[0];
+	if(!param.name||param.name.id!=(rhs.meaning&&rhs.meaning.name?rhs.meaning.name.id:rhs.id)) return; // (not, e.g., the variable of a nested loop that runs once, see `singleIteration`)
+	auto vd=cast(VarDecl)sc.lookupHere(new Identifier(lhs.meaning&&lhs.meaning.name?lhs.meaning.name.id:lhs.id),false,Lookup.probing,null);
+	if(!vd||vd.isSemError()||vd.scope_ !is sc) return;
+	auto var=factUse(vd,lhs.loc,sc),p=factUse(param,lhs.loc,sc);
+	if(var&&p&&hasKnownValueType(var)&&hasKnownValueType(p)) bs.facts~=Fact([cast(Expression)var,p],true,Fact.Order.none,true);
 }
 Expression statementSemanticImpl(AAssignExp ae,Scope sc,ref StmFlags flags,bool resetConst=true){
 	static if(language==silq) if(!cast(AssignExp)ae&&canHoistAliasedConstReads(sc)&&containsIndexLookup(ae.e1)&&containsIndexLookup(ae.e2))
@@ -3071,11 +3085,14 @@ bool insideLoopBody(Scope sc){
 // analysis pass in which a deferred lowering could still happen.)
 bool shouldLowerLoop(Scope sc){
 	if(!astopt.removeLoops) return false;
+	return lowersLoops(sc)&&!insideLoopBody(sc);
+}
+bool lowersLoops(Scope sc){ // (`--remove-loops` lowers the loops at `sc`, or the enclosing loop, see `shouldLowerLoop`)
 	if(auto fd=sc.getFunction()) if(fd.keepLoops) return false;
 	for(auto s=sc;s;s=s.parentScope()) if(s.droppedCodeAnalysis) return false; // (code that the lowering drops, e.g., a loop with a quantum-controlled `return` at its end, which has no continuation there, see `unreachableSemantic`)
 	static if(language==silq) for(auto s=sc;s;s=s.parentScope()) if(s.copiedLengthAnalysis) return false; // (see `lengthWithoutUse`)
 	if(sc.inUnreachableCode()) return false; // (code that does not run, which the code generator drops)
-	return !insideLoopBody(sc);
+	return true;
 }
 // Run the final ("mode-(b)") loop iteration with `loopFinalPass` set, together
 // with the dummy dependency analysis of the loop-lowering pass when applicable.
@@ -3231,6 +3248,18 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 		}
 		vd.setSemCompleted();
 		if(vd.scope_) fesc.lastUses.definition(vd,null);
+		static if(language==silq) if(!erroneousContainer&&!fe.isSemError()&&vd.scope_) if(auto range=fe.aggr.isRange){ // (the facts of its bounds, see `forRangeFacts`, not those that mention variables that the loop may change, as for the facts from before the loop, see `Scope.visibleFacts`, except for the loop variable, whose facts are about its value in this iteration, also where the body changes or forgets it, e.g., a copy of an analyzed body, whose end forgets it, which the function of the loop of `--remove-loops` analyzes)
+			auto var=new Identifier(vd.getId);
+			var.loc=fe.var.loc;
+			var.meaning=vd;
+			var.type=vd.vtype;
+			var.scope_=fesc;
+			var.constLookup=true;
+			var.setSemCompleted();
+			auto changed=state.loopChanged.dup;
+			changed.remove(vd.name.id);
+			foreach(f;forRangeFacts(range,var)) if(!factMentions(f,changed)) fesc.facts~=f;
+		}
 	}
 	auto iterations=LoopIterations(sc,fe.bdy);
 	while(!converged){ // TODO: limit number of iterations?
@@ -3257,6 +3286,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	static if(language==silq) recordLoopEntryConversions(state,bdy,sc);
 	fe.bdy=bdy;
 	fe.type=unit;
+	static if(language==silq) if(!fe.isSemError()&&lowersLoops(sc)&&!checkBorrowedComponents(fe,state,sc,flags)) fe.setSemError(); // (also without `--remove-loops`, see `ast.looplowering.borrowAccessedComponents`)
 	fe.setSemCompleted();
 	Expression result=fe;
 	if(fe.isSemCompleted()&&shouldLowerLoop(sc))
@@ -3383,6 +3413,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	if(bdy) we.bdy=bdy;
 	static if(language==silq) recordLoopEntryConversions(state,bdy,sc);
 	we.type=isTrue(we.cond)?bottom:unit;
+	static if(language==silq) if(!we.isSemError()&&lowersLoops(sc)&&!checkBorrowedComponents(we,state,sc,flags)) we.setSemError(); // (also without `--remove-loops`, see `ast.looplowering.borrowAccessedComponents`)
 	we.setSemCompleted();
 	Expression result=we;
 	if(we.isSemCompleted()&&shouldLowerLoop(sc))
@@ -3434,6 +3465,7 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	static if(language==silq) recordLoopEntryConversions(state,bdy,sc);
 	re.bdy=bdy;
 	re.type=isPositive(re.num)&&definitelyReturns(re.bdy)?bottom:unit;
+	static if(language==silq) if(!re.isSemError()&&lowersLoops(sc)&&!checkBorrowedComponents(re,state,sc,flags)) re.setSemError(); // (also without `--remove-loops`, see `ast.looplowering.borrowAccessedComponents`)
 	re.setSemCompleted();
 	Expression result=re;
 	if(re.isSemCompleted()&&shouldLowerLoop(sc))
@@ -3629,6 +3661,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 		constForgets~=decl;
 	}
 	dw.type=definitelyReturns(bdy)||isTrue(dw.cond)?bottom:unit;
+	static if(language==silq) if(!dw.isSemError()&&lowersLoops(sc)&&!checkBorrowedComponents(dw,state,sc,flags)) dw.setSemError(); // (also without `--remove-loops`, see `ast.looplowering.borrowAccessedComponents`)
 	dw.setSemCompleted();
 	Expression result=dw;
 	if(dw.isSemCompleted()&&shouldLowerLoop(sc))
@@ -4161,8 +4194,43 @@ Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the fac
 	}
 	auto c0=sides[0].asIntegerConstant(),c1=sides[1].asIntegerConstant();
 	if(c0&&c1) return null; // (no variable)
-	if(!c0&&!c1&&factAtomType(sides[0])!=factAtomType(sides[1])) return null; // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types)
+	if(!c0&&!c1&&equal&&factAtomType(sides[0])!=factAtomType(sides[1])) return null; // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types; but an order or a difference of values holds whatever their types, e.g., `i<n` for `i:!ℤ` and `n:!ℕ`)
 	return [Fact(sides,equal,order)];
+}
+LoweredForRange forRangeShape(ForRange range){ // (how the function of a `for` loop over `range` of `--remove-loops` bounds its parameter for the loop variable, see `makeForCond` and `modMatchName` in `ast.looplowering`, without the names of its bounds)
+	LoweredForRange r;
+	if(!range.step||isSubtype(range.step.type,ℕt(true))){
+		r.sign=1;
+		r.staticCondition=true;
+	}else if(auto v=range.step.eval().asIntegerConstant()){ // (also a constant of type `!ℤ` that is not negative, e.g., `-(-1)` for the reversal of `(n..-1..0]`, see `ForRange.copyReversed`)
+		r.sign=v.get()<0?-1:1;
+		r.staticCondition=true;
+	}
+	bool updated=!range.step; // (the first value is the left bound, or the next value for an exclusive one, not a value that the step aligns, see `startName`)
+	if(range.step&&range.leftExclusive!=range.rightExclusive){
+		auto v=range.step.eval().asIntegerConstant();
+		updated=!range.leftExclusive||v&&util.among(v.get(),-1,1);
+	}
+	r.leftStrict=range.leftExclusive&&!updated;
+	return r;
+}
+Fact[] forRangeFacts(ForRange range,Expression var){ // (the facts that hold for the value `var` of the variable of a `for` loop over `range` in its body, as an assertion at its start that it is within the values of the bounds before the loop would establish, e.g., `l≤i` and `i<r` for `i` in `[l..r)`, or `r<i` and `i≤l` for a negative step: those that the function of the loop of `--remove-loops` has as well, see `forRangeShape` and `loopFunctionFacts`)
+	auto shape=forRangeShape(range);
+	if(!shape.sign) return null;
+	Fact[] r;
+	void order(Expression a,Expression b,bool strict){
+		if(!a||!b||a.asIntegerConstant()&&b.asIntegerConstant()) return;
+		r~=Fact([a,b],false,strict?Fact.Order.less:Fact.Order.lessEqual);
+	}
+	auto l=factAtom(range.left);
+	if(shape.sign>0) order(l,var,range.leftExclusive);
+	else order(var,l,range.leftExclusive);
+	if(shape.staticCondition){
+		auto b=factAtom(range.right);
+		if(shape.sign>0) order(var,b,range.rightExclusive);
+		else order(b,var,range.rightExclusive);
+	}
+	return r;
 }
 private final class FactClasses{ // (the classes of the variables, constants and other expressions that facts equate, see `Scope.visibleFacts`)
 	Expression[] atoms;
@@ -4638,7 +4706,7 @@ private bool scopedFacts(Scope s,Scope target){ // (facts visible at `s` that ar
 		if(cast(RawProductScope)s) continue;
 		auto bs=cast(BlockScope)s;
 		if(!bs) break;
-		if(bs.facts.any!(f=>f.equal)) return true;
+		if(bs.facts.any!(f=>f.equal&&!f.aliasOnly)) return true;
 	}
 	return false;
 }
@@ -4655,7 +4723,7 @@ private Scope factScope(Scope s){ // (the innermost scope that encloses `s` or i
 		if(cast(RawProductScope)s) continue;
 		auto bs=cast(BlockScope)s;
 		if(!bs) return null;
-		if(bs.facts.any!(f=>f.equal)) return bs;
+		if(bs.facts.any!(f=>f.equal&&!f.aliasOnly)) return bs;
 	}
 	return null;
 }
@@ -4726,34 +4794,74 @@ SetX!Id loopChangedNames(Expression[] parts...){ // (the names of the variables 
 	});
 	return r;
 }
-Fact[] loopFunctionFacts(FunctionDef fd){ // (the facts at the loop that `fd` lowers, see `ast.looplowering`, as in its body, see `Scope.visibleFacts`: for the variables that the loop does not change, which `fd` captures or has as `const` parameters of the same names; not those that mention the variables that the loop changes, which `fd` passes on as other parameters)
+private Identifier factUse(Declaration d,Location loc,Scope at){ // (a use of `d` for a side of a fact, see `Fact`)
+	auto r=new Identifier(d.getId);
+	r.loc=loc;
+	r.meaning=d;
+	r.type=typeForDecl(d);
+	r.scope_=at;
+	r.constLookup=true;
+	if(!r.type) return null;
+	r.setSemCompleted();
+	return r;
+}
+private Expression inLoopFunction(FunctionDef fd,Expression e){ // (`e`, a side of a fact at the loop that `fd` lowers, with the `const` parameters of `fd` instead of the variables of the same names that they stand for, see `loopFunctionFacts`; `null` if it mentions a variable that the loop changes)
+	auto sc=fd.scope_;
+	MapSX!(Id,Expression) subst;
+	foreach(id;e.freeIdentifiers){
+		auto d=id.meaning;
+		if(!d||d.isToplevelDeclaration()||!d.name) continue;
+		if(fd.params.any!(p=>p is d)) continue; // (a parameter, see `loweredFor`)
+		auto i=fd.params.countUntil!(p=>p.name&&p.name.id==d.name.id);
+		if(i<0) continue; // (captured, or not in the loop)
+		auto p=fd.params[i];
+		if(!p.isConst||!currentVersion(d,sc)) return null; // (a version that the loop changes, which `fd` passes on as a parameter that is not `const`, or another version than the one at the loop, whose value the parameter has)
+		auto nid=factUse(p,id.loc,fd.body_.blscope_);
+		if(!nid) return null;
+		if(auto q=subst.getPtr(id.id)){ if((cast(Identifier)*q).meaning !is p) return null; }
+		else subst[id.id]=nid;
+	}
+	return e.substitute(subst);
+}
+private Expression loweredForBound(FunctionDef fd,Id name){ // (the value of the variable `name` for a bound of the `for` loop that `fd` lowers before its definition, in its body, see `LoweredForRange`)
+	auto sc=fd.scope_;
+	auto d=sc.lookup(new Identifier(name),true,false,Lookup.probing,null);
+	if(!d||cast(DeadDecl)d) return null;
+	auto u=factUse(d,fd.loc,sc);
+	auto b=u?factAtom(u):null;
+	return b?inLoopFunction(fd,b):null;
+}
+Fact[] loopFunctionFacts(FunctionDef fd){ // (the facts at the loop that `fd` lowers, see `ast.looplowering`, as in its body, see `Scope.visibleFacts`: for the variables that the loop does not change, which `fd` captures or has as `const` parameters of the same names; not those that mention the variables that the loop changes, which `fd` passes on as other parameters; for a `for` loop, also the bound of its parameter for the loop variable from which it increases or decreases, see `LoweredForRange`, and the other one in the branch of its condition, see `branchFacts`)
 	auto sc=fd.scope_;
 	if(!sc||!fd.body_||!fd.body_.blscope_) return null;
 	Fact[] r;
 	foreach(f;sc.visibleFacts()){
-		MapSX!(Id,Expression) subst;
-		bool ok=true;
-		foreach(side;f.sides) foreach(id;side.freeIdentifiers){
-			auto d=id.meaning;
-			if(!d||d.isToplevelDeclaration()||!d.name) continue;
-			auto i=fd.params.countUntil!(p=>p.name&&p.name.id==d.name.id);
-			if(i<0) continue; // (captured, or not in the loop)
-			auto p=fd.params[i];
-			if(!p.isConst||!currentVersion(d,sc)){ ok=false; break; } // (a version that the loop changes, which `fd` passes on as a parameter that is not `const`, or another version than the one at the loop, whose value the parameter has)
-			auto nid=new Identifier(p.getId);
-			nid.loc=id.loc;
-			nid.meaning=p;
-			nid.type=typeForDecl(p);
-			nid.scope_=fd.body_.blscope_;
-			nid.constLookup=true;
-			if(!nid.type){ ok=false; break; }
-			nid.setSemCompleted();
-			if(auto q=subst.getPtr(id.id)){ if((cast(Identifier)*q).meaning !is p){ ok=false; break; } }
-			else subst[id.id]=nid;
+		Expression[2] sides=[inLoopFunction(fd,f.sides[0]),inLoopFunction(fd,f.sides[1])];
+		if(sides[0]&&sides[1]) r~=Fact(sides,f.equal,f.order,f.aliasOnly);
+	}
+	if(auto lf=fd.loweredFor) if(lf.sign&&fd.params.length) if(auto var=factUse(fd.params[0],fd.loc,fd.body_.blscope_)){ // (the parameter for the loop variable is first, see `ast.looplowering`)
+		if(auto l=loweredForBound(fd,lf.left)){
+			auto order=lf.leftStrict?Fact.Order.less:Fact.Order.lessEqual;
+			r~=lf.sign>0?Fact([l,var],false,order):Fact([var,l],false,order);
 		}
-		if(!ok) continue;
-		Expression[2] sides=[f.sides[0].substitute(subst),f.sides[1].substitute(subst)];
-		r~=Fact(sides,f.equal,f.order);
+	}
+	return r;
+}
+Fact[] branchFacts(IteExp ite,bool polarity,Scope sc){ // (of a branch of `ite`, see `conditionFacts`; in the function of a `for` loop of `--remove-loops`, the branch of its condition also has the fact of the condition with the value of the bound instead of the parameter for it, as the loop variable in the body of the loop, see `forRangeFacts`)
+	auto r=conditionFacts(ite.cond,polarity);
+	if(!polarity||r.length!=1) return r;
+	auto fd=sc.getFunction();
+	if(!fd||!fd.loweredFor||!fd.loweredFor.staticCondition||!fd.params.length||!fd.body_||!fd.body_.blscope_||!fd.scope_) return r;
+	auto i=fd.params.countUntil!(p=>p.name&&p.name.id==fd.loweredFor.right);
+	if(i<0) return r;
+	bool isParam(Expression e,Parameter p){ auto id=cast(Identifier)e; return id&&id.meaning is p; }
+	foreach(k;0..2) if(isParam(r[0].sides[k],fd.params[i])&&isParam(r[0].sides[1-k],fd.params[0])){
+		if(auto b=loweredForBound(fd,fd.loweredFor.right)){
+			auto f=r[0];
+			f.sides[k]=b;
+			r~=f;
+		}
+		break;
 	}
 	return r;
 }
@@ -4782,7 +4890,7 @@ Fact[] rebasedFacts(Fact[] facts,Scope sc,scope bool delegate(Declaration) which
 		if(!ok) continue;
 		if(!subst.length){ r~=f; continue; }
 		Expression[2] sides=[f.sides[0].substitute(subst),f.sides[1].substitute(subst)];
-		r~=Fact(sides,f.equal,f.order);
+		r~=Fact(sides,f.equal,f.order,f.aliasOnly);
 	}
 	return r;
 }
@@ -4986,11 +5094,11 @@ Expression defineLhsSemanticImpl(IteExp ite,DefineLhsContext context){ // TODO: 
 	if(ite.othw && !ite.othw.blscope_) ite.othw.blscope_ = new BlockScope(sc, restriction_, RestrictionCause(quantumControl?ite:null));
 	ite.then.blscope_.isBranch=true;
 	ite.then.blscope_.conditional=ite;
-	static if(language==silq) ite.then.blscope_.facts=quantumControl?null:conditionFacts(ite.cond,true); // (see `BlockScope.facts`)
+	static if(language==silq) ite.then.blscope_.facts=quantumControl?null:branchFacts(ite,true,sc); // (see `BlockScope.facts`)
 	if(ite.othw){
 		ite.othw.blscope_.isBranch=true;
 		ite.othw.blscope_.conditional=ite;
-		static if(language==silq) ite.othw.blscope_.facts=quantumControl?null:conditionFacts(ite.cond,false);
+		static if(language==silq) ite.othw.blscope_.facts=quantumControl?null:branchFacts(ite,false,sc);
 	}
 	ite.then=branchBlockSemanticLhs(ite.then, context, quantumControl);
 	if(!ite.othw){
@@ -10445,11 +10553,11 @@ Expression expressionSemanticImpl(IteExp ite,ExpSemContext context){
 	if(ite.othw && !ite.othw.blscope_) ite.othw.blscope_ = new BlockScope(sc, restriction_, RestrictionCause(quantumControl?ite:null));
 	ite.then.blscope_.isBranch=true;
 	ite.then.blscope_.conditional=ite;
-	static if(language==silq) ite.then.blscope_.facts=quantumControl?null:conditionFacts(ite.cond,true); // (see `BlockScope.facts`)
+	static if(language==silq) ite.then.blscope_.facts=quantumControl?null:branchFacts(ite,true,sc); // (see `BlockScope.facts`)
 	if(ite.othw){
 		ite.othw.blscope_.isBranch=true;
 		ite.othw.blscope_.conditional=ite;
-		static if(language==silq) ite.othw.blscope_.facts=quantumControl?null:conditionFacts(ite.cond,false);
+		static if(language==silq) ite.othw.blscope_.facts=quantumControl?null:branchFacts(ite,false,sc);
 	}
 	static if(language==silq){
 		auto crepls=sc.allComponentReplacements(); // (each branch may consume a replaced component)

@@ -360,6 +360,14 @@ class ToplevelDefinition: FixedPointDeclaration{
 	override string toString(){ return text("toplevel definition `",definition,"`"); }
 }
 
+static if(language==silq)
+struct LoweredForRange{ // (of the function of a `for` loop over a range that `ast.looplowering` defines, see `FunctionDef.loweredFor`)
+	Id left,right; // (the variables for the bounds that the code before the definition defines, the left one updated to the first value of the parameter for the loop variable, unless the step aligns it; the right one is passed as the parameter of the same name, which the condition of the function compares with it)
+	int sign; // (of the step: the parameter increases from the first value if it is positive, decreases if it is negative; `0` if it is not known)
+	bool leftStrict; // (the parameter is never the value of the left variable: an exclusive bound, unless the variable is updated to the next value)
+	bool staticCondition; // (the condition compares the parameter with the right bound, without a branch on the sign of the step)
+	bool opCast(T:bool)()const{ return !!right; }
+}
 class FunctionDef: FixedPointDeclaration{
 	alias ftypeFinal=typeFinal;
 	Parameter[] params;
@@ -368,6 +376,7 @@ class FunctionDef: FixedPointDeclaration{
 	auto annotation=Annotation.none;
 	bool inferAnnotation=false;
 	static if(language==silq) bool lowersLoop=false; // (the function of a loop that `ast.looplowering` defines, whose non-`const` parameters the call moves)
+	static if(language==silq) LoweredForRange loweredFor; // (the function of a `for` loop over a range: how its first parameter, for the loop variable, relates to the bounds, see `ast.semantic_.loopFunctionFacts`)
 	Location annotationLoc; // (explicit annotation)
 	Expression[Annotation.max+1] weakenedBy; // weakenedBy[a]: why inferred annotation is below `a`
 	void weakenAnnotation(Annotation annotation,Expression cause){
@@ -387,6 +396,7 @@ class FunctionDef: FixedPointDeclaration{
 		annotation=fd.annotation;
 		inferAnnotation=fd.inferAnnotation;
 		static if(language==silq) lowersLoop=fd.lowersLoop;
+		static if(language==silq) loweredFor=fd.loweredFor;
 		annotationLoc=fd.annotationLoc;
 		weakenedBy=fd.weakenedBy;
 		attributes=fd.attributes.dup;
