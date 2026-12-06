@@ -4114,7 +4114,7 @@ private Expression factAtom(Expression e,bool raw=false){ // (the side of a fact
 	if(auto c=k.asIntegerConstant(true)) return makeIntConstant(c.get,k.type);
 	if(auto id=cast(Identifier)k){
 		auto vd=cast(VarDecl)id.meaning;
-		if(vd&&!vd.isToplevelDeclaration()&&(raw||!knownValueOf(vd))&&hasKnownValueType(id)) return id;
+		if(vd&&!vd.isToplevelDeclaration()&&hasKnownValueType(id)) return id; // (also one whose known value its known form does not use, e.g., of a variable from before a loop in its body, which is a variable without a known value there, e.g., `d` for `x[b..d]` and `x[d+1..8]` in `for t in 0..c { … }` after `d:=a+1`)
 		return null;
 	}
 	if(!k.isSemCompleted()||!k.type||!hasKnownValueType(k)||!k.isDeterministic()||hasBinders(k)) return null;
@@ -5294,13 +5294,6 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 		if(auto idx=cast(IndexExp)unwrap(comp.e)){ // (a slice of a component, e.g., `x[i][l..r]`)
 			analyzeIndex(idx);
 			propErr(idx,comp);
-			if(!comp.isSemError()) for(auto idx2=idx;idx2;idx2=cast(IndexExp)unwrap(idx2.e)){
-				if(idx2.a.type&&!idx2.a.type.isClassical()){ // TODO
-					sc.error("replacement of slice of component with quantum index not supported yet",idx2.a.loc);
-					comp.setSemError();
-					break;
-				}
-			}
 		}
 		void analyzeBound(ref Expression b,string which){ // (as an index: the write-back evaluates it again, see `buildIndexReplacements`)
 			auto loc=b.loc;
@@ -5322,24 +5315,6 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 		}
 		analyzeBound(comp.l,"lower");
 		analyzeBound(comp.r,"upper");
-		Expression[] aggregateTypes(Expression e){ // (of the aggregates that the slice may be of, e.g., of the components of `x` for `x[i][l..r]` with `x:(𝔹×!𝔹)×(!𝔹×𝔹)`, whose slices are moved separately, see `hqir.genIndexRead`, not of their join; the index expressions are analyzed, but not the component itself)
-			e=unwrap(e);
-			if(auto idx=cast(IndexExp)e){
-				if(!idx.a.type) return [];
-				Expression[] r;
-				foreach(aty;aggregateTypes(idx.e)){
-					auto tt=cast(TupleTy)unfoldTypeVariable(aty);
-					if(tt&&!idx.a.asIntegerConstant(true)) r~=tt.types; // (as `updatedType`)
-					else if(auto ity=indexType(aty,idx.a)) r~=ity;
-				}
-				return r;
-			}
-			return e.type?[e.type]:[];
-		}
-		if(!comp.isSemError()&&(!comp.l.eval().asIntegerConstant()||!comp.r.eval().asIntegerConstant())&&aggregateTypes(comp.e).any!(aty=>!!cast(TupleTy)unfoldTypeVariable(aty))){ // TODO
-			sc.error("replacement of slice of tuple with bounds that are not constants not supported yet",comp.loc);
-			comp.setSemError();
-		}
 	}
 	if(comp.byRef){
 		auto result=expressionSemantic(comp,context.expSem);
@@ -6027,8 +6002,7 @@ void replacePromotedMeanings(Expression e,ref MapX!(Declaration,Declaration) rep
 
 MapX!(Declaration,Declaration) promoteQuantumReadAggregates(Expression[] reads,CompoundExp prologue,Scope sc){ // promote aggregate to quantum for by-ref quantum reads
 	MapX!(Declaration,Declaration) replacements;
-	foreach(read;reads){
-		if(!read) continue;
+	static Expression component(Expression read){
 		auto de=cast(DefineExp)read;
 		assert(!!de);
 		Expression comp=de.e2;
@@ -6037,6 +6011,37 @@ MapX!(Declaration,Declaration) promoteQuantumReadAggregates(Expression[] reads,C
 			if(!lef) break;
 			comp=lef;
 		}
+		return comp;
+	}
+	static Expression promotedType(Expression comp,VarDecl prev,bool first){ // (the type to which a read of the component `comp` promotes its aggregate, whose current version is `prev`, if any)
+		auto idx=cast(IndexExp)comp,sl=cast(SliceExp)comp;
+		if(!idx&&!sl||!comp.byRef||!comp.type||!prev||!prev.vtype) return null;
+		bool anyQuantum=false,quantumTuple=false; // (a tuple that a quantum index selects from is promoted to a vector, e.g., `𝔹×𝔹` to `𝔹^2`, also for a slice of a component, e.g., `x[i][l..r]`)
+		for(auto idx2=idx?idx:cast(IndexExp)sl.e;idx2;idx2=cast(IndexExp)idx2.e){
+			if(!idx2.a.type||idx2.a.type.isClassical()) continue;
+			anyQuantum=true;
+			quantumTuple|=!!cast(TupleTy)idx2.e.type;
+		}
+		bool quantumPromotion=anyQuantum&&(!prev.vtype.isQuantum||quantumTuple);
+		bool dynamicSlice=sl&&(!sl.l.eval().asIntegerConstant()||!sl.r.eval().asIntegerConstant()); // (a tuple that a slice with bounds that are not constants is moved out of is promoted to a vector, as the write-back of the slice's own type would, e.g., `𝔹×!𝔹×𝔹` to `𝔹^3` for `t[0..k]` and `(𝔹×!𝔹)×(!𝔹×𝔹)` to `(𝔹^2)^2` for `t[i][0..k]`, see `updatedSliceType`)
+		if(!quantumPromotion&&!dynamicSlice) return null;
+		auto type=updatedType(comp,comp.type,first?null:prev.vtype);
+		assert(type||!quantumPromotion||sl); // (for a slice, the write-back reports a value that does not fit, see `updatedSliceType`)
+		if(type&&(quantumPromotion&&first||!isEqual(prev.vtype,type,null))) return type;
+		return null;
+	}
+	auto present=reads.filter!(read=>!!read).array;
+	bool promotes(Expression read){
+		auto comp=component(read);
+		auto cid=getIdFromComponent(comp);
+		return cid&&cid.meaning&&promotedType(comp,cast(VarDecl)cid.meaning,true);
+	}
+	auto ordered=present.filter!(read=>!promotes(read)).array~present.filter!promotes.array; // (the reads that promote the aggregate last, so that the promotion does not change the types of the others, e.g., of `x[j][1]` for `(x[i][0],x[j][1]):=…` with `x:(!𝔹^2)^2` and a quantum `i`, which promotes `x` to `(𝔹^2)^2`: the components are disjoint, so the order of the reads does not matter otherwise)
+	if(equal!"a is b"(prologue.s,present)) prologue.s=ordered;
+	else ordered=present;
+	foreach(read;ordered){
+		auto de=cast(DefineExp)read;
+		auto comp=component(read);
 		auto idx=cast(IndexExp)comp;
 		if(!idx&&!cast(SliceExp)comp||!comp.byRef){
 			sc.error("component is already being replaced",de.loc);
@@ -6044,37 +6049,33 @@ MapX!(Declaration,Declaration) promoteQuantumReadAggregates(Expression[] reads,C
 			prologue.setSemForceError();
 			continue;
 		}
-		bool anyQuantum=false,quantumTuple=false; // (a tuple that a quantum index selects from is promoted to a vector, e.g., `𝔹×𝔹` to `𝔹^2`; not for a slice, whose aggregate has classical indices, see `defineLhsComponentSemantic`)
-		for(auto idx2=idx;idx2;idx2=cast(IndexExp)idx2.e){
-			if(idx2.a.type.isClassical()) continue;
-			anyQuantum=true;
-			quantumTuple|=!!cast(TupleTy)idx2.e.type;
-		}
-		if(anyQuantum){
-			auto cid=getIdFromIndex(idx);
-			assert(!!cid);
+		auto sl=cast(SliceExp)comp;
+		if(auto cid=getIdFromComponent(comp)){
 			auto prev=cid.meaning?cast(VarDecl)replacements.get(cid.meaning,cid.meaning):null;
-			if(prev&&prev.vtype&&(!prev.vtype.isQuantum||quantumTuple)){
-				auto type=updatedType(idx,idx.type,prev is cid.meaning?null:prev.vtype);
-				assert(!!type);
-				if(prev is cid.meaning||!isEqual(prev.vtype,type,null)){
-					if(auto meaning=sc.consume(prev,cid,idx)){
-						assert(meaning is prev);
-						auto dep=getDependency(cid,sc);
-						auto var=addVar(meaning.name.id,type,idx.loc,sc);
-						var.promotedFrom=meaning;
-						sc.deriveVersion(meaning,var);
-						sc.addDependency(var,dep);
-						idx.replacements~=AAssignExp.Replacement(meaning,var);
-						replacements[cid.meaning]=var;
-						sc.declProps.moveComponentReplacements(meaning,var);
-						sc.lastUses.definition(var,de);
-					}
+			if(auto type=promotedType(comp,prev,prev is cid.meaning)){
+				if(auto meaning=sc.consume(prev,cid,comp)){
+					assert(meaning is prev);
+					auto dep=getDependency(cid,sc);
+					auto var=addVar(meaning.name.id,type,comp.loc,sc);
+					var.promotedFrom=meaning;
+					sc.deriveVersion(meaning,var);
+					sc.addDependency(var,dep);
+					if(idx) idx.replacements~=AAssignExp.Replacement(meaning,var);
+					else sl.replacements~=AAssignExp.Replacement(meaning,var);
+					replacements[cid.meaning]=var;
+					sc.declProps.moveComponentReplacements(meaning,var);
+					sc.lastUses.definition(var,de);
 				}
 			}
 		}
-		if(replacements.length)
+		if(replacements.length){
 			replacePromotedMeanings(de.e2,replacements,sc);
+			if(!de.isSemError()&&de.e1.type&&de.e2.type&&!isEqual(de.e1.type,de.e2.type,null)){ // TODO (the promotion by an earlier read changes the type of this one, which then promotes as well, see above)
+				sc.error("replacement of components whose reads promote the aggregate differently not supported yet",de.loc);
+				de.setSemForceError();
+				prologue.setSemForceError();
+			}
+		}
 	}
 	if(replacements.length) sc.clearConsumed(); // (as after the reads, which are statements: e.g., the transformation of a `with` statement is analyzed in a nested scope, which would keep the dependency of the consumed version)
 	return replacements;
@@ -7933,14 +7934,13 @@ private Expression updatedSliceType(Expression baseTy,SliceExp sl,Expression rhs
 			auto lo=cast(size_t)l,hi=cast(size_t)r;
 			return tupleTy(iota(tt.length).map!(i=>lo<=i&&i<hi?rtt[i-lo]:tt[i]).array);
 		}
-		if(cast(TupleTy)baseTy){
-			Expression[] ntypes;
+		if(cast(TupleTy)baseTy){ // (bounds that are not constants: a vector of the join, from which the slice is moved, as the read promotes the tuple to a vector, see `promoteQuantumReadAggregates`; also where the write-back of another component made the vector a tuple again, e.g., `t[2..4]` for `(t[0..k],t[2..4])=(v,w)`, see `hqir.implSliceSwap`)
+			Expression next=elem;
 			foreach(i;0..tt.length){
-				auto ntype=joinTypes(tt[i],elem,here);
-				if(!ntype) return null;
-				ntypes~=ntype;
+				next=joinTypes(next,tt[i],here);
+				if(!next) return null;
 			}
-			return tupleTy(ntypes);
+			return vectorTy(next,tt.length);
 		}
 	}
 	if(auto vt=cast(VectorTy)baseTy){

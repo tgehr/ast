@@ -2048,6 +2048,8 @@ class SliceExp: Expression{
 	}
 
 	override Annotation getAnnotation(){ return min(e.getAnnotation(), l.getAnnotation(), r.getAnnotation()); }
+
+	AAssignExp.Replacement[] replacements; // (the promotion of the aggregate of a replaced slice, as for an index, see `ast.semantic_.promoteQuantumReadAggregates`)
 }
 
 string tupleToString(Expression e,bool isSquare){
