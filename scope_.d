@@ -688,17 +688,17 @@ abstract class Scope{
 	static struct DeclProp{
 		Identifier[] constBlock;
 		static struct ComponentReplacement{
-			IndexExp write; // null for temporary conversion
+			Expression write; // null for temporary conversion (an index, or a slice, see `ast.semantic_.getIdFromComponent`)
 			Id name;
-			IndexExp read;
-			IndexExp constRead;
+			Expression read;
+			Expression constRead;
 			IndexExp convertedWrite;
-			IndexExp location(){ return write?write:convertedWrite; }
+			Expression location(){ return write?write:convertedWrite; }
 			bool blocksAggregate(){ return !write&&convertedWrite; }
 		}
 		ComponentReplacement[] componentReplacements;
-		void nameIndex(IndexExp index,Id name){
-			auto r=ComponentReplacement(index,name,IndexExp.init);
+		void nameIndex(Expression index,Id name){
+			auto r=ComponentReplacement(index,name,null);
 			if(index.isSemError()) swap(r.write,r.read);
 			componentReplacements~=r;
 		}
@@ -1116,11 +1116,11 @@ abstract class Scope{
 	}
 	static struct ComponentConstBlock{
 		Declaration decl;
-		IndexExp component;
+		Expression component; // (an index, or a slice, see `ast.semantic_.getIdFromComponent`)
 		Identifier read;
 	}
 	private ComponentConstBlock[] componentConstBlocks;
-	final void recordComponentConstBlock(Declaration decl,Identifier read,IndexExp component)in{
+	final void recordComponentConstBlock(Declaration decl,Identifier read,Expression component)in{
 		assert(decl&&!decl.isToplevelDeclaration);
 		assert(!!read);
 		assert(!!component);
@@ -1152,7 +1152,7 @@ abstract class Scope{
 					if(!isComponentConstBlock(read)) return true;
 		return false;
 	}
-	final bool componentConstBlocksAllow(Declaration decl,IndexExp write,Location loc){
+	final bool componentConstBlocksAllow(Declaration decl,Expression write,Location loc){
 		import ast.semantic_:guaranteedDisjointComponents,InType;
 		bool any=false,result=true;
 		for(auto d=decl;d;d=d.splitFrom)
@@ -1543,13 +1543,13 @@ abstract class Scope{
 	static struct OuterConstRead{
 		Declaration decl;
 		Identifier read;
-		IndexExp component;
+		Expression component;
 	}
 	OuterConstRead[]* outerConstReads=null; // (const reads of outer variables that are reset, e.g., within a `let` expression in a `const` position)
 	private void recordOuterConstReads(R)(Declaration decl,R reads){
 		if(!outerConstReads||decl.scope_&&decl.scope_.isNestedIn(this)&&!decl.splitFrom) return;
 		foreach(read;reads){
-			IndexExp component=null;
+			Expression component=null;
 			foreach(ccb;componentConstBlocks) if(ccb.read is read) component=ccb.component;
 			*outerConstReads~=OuterConstRead(decl,read,component);
 		}
@@ -1762,7 +1762,7 @@ abstract class Scope{
 		}
 		return read;
 	}
-	final Declaration consume(Declaration decl,Identifier use,IndexExp consumedComponent=null,bool splitting=false,bool constBlockEnded=false){ // (`constBlockEnded`: a lazy consumption at a use where `decl` was `const`, see `LastUse.consume`)
+	final Declaration consume(Declaration decl,Identifier use,Expression consumedComponent=null,bool splitting=false,bool constBlockEnded=false){ // (`constBlockEnded`: a lazy consumption at a use where `decl` was `const`, see `LastUse.consume`)
 		if(use&&!decl.isSemError&&!use.isSemError){
 			if(auto read=isConstThroughSplits(decl)){
 				if(!(consumedComponent&&componentConstBlocksAllow(decl,consumedComponent,use.loc))){
@@ -1966,7 +1966,7 @@ abstract class Scope{
 	}
 
 	protected bool consumedOnDivergingPath=false; // (by a nested scope, on a path that does not reach the end of a branch, see `NestedScope.consumeImpl`)
-	protected Declaration consumeImpl(Declaration odecl,Declaration ndecl,ref Expression type,bool remove,Identifier use,IndexExp consumedComponent=null,bool splitting=false)in{
+	protected Declaration consumeImpl(Declaration odecl,Declaration ndecl,ref Expression type,bool remove,Identifier use,Expression consumedComponent=null,bool splitting=false)in{
 		assert(odecl is ndecl||!remove);
 	}do{
 		assert(odecl.scope_ is this&&ndecl.scope_ is this);
@@ -2023,7 +2023,7 @@ abstract class Scope{
 		return rnsym?rnsymtab.get(name,null):symtab.get(name,null);
 	}
 
-	final bool isConsumable(Identifier id,Declaration meaning=null,IndexExp consumedComponent=null)in{
+	final bool isConsumable(Identifier id,Declaration meaning=null,Expression consumedComponent=null)in{
 		assert(id.isSemError||id.meaning||meaning);
 	}do{
 		if(!meaning) meaning=id.meaning;
@@ -2052,7 +2052,7 @@ abstract class Scope{
 		auto vd=cast(VarDecl)meaning;
 		return vd&&vd.definition&&vd.definition.constLocal;
 	}
-	final bool checkConsumable(Identifier id,Declaration meaning=null,IndexExp consumedComponent=null,bool forget=false,bool synthesized=false)in{
+	final bool checkConsumable(Identifier id,Declaration meaning=null,Expression consumedComponent=null,bool forget=false,bool synthesized=false)in{
 		assert(id.isSemError||id.meaning||meaning);
 	}do{
 		if(!meaning) meaning=id.meaning;
@@ -4303,17 +4303,17 @@ abstract class Scope{
 	}
 
 	static if(language==silq)
-	void nameIndex(IndexExp index,Id name){ // semantic checks that those do not alias
-		import ast.semantic_:getIdFromIndex;
-		auto id=getIdFromIndex(index);
+	void nameIndex(Expression index,Id name){ // semantic checks that those do not alias
+		import ast.semantic_:getIdFromComponent;
+		auto id=getIdFromComponent(index);
 		assert(id&&id.meaning);
 		updateDeclProps(id.meaning).nameIndex(index,name);
 		declProps.noteReplaced(id.meaning);
 	}
 	static if(language==silq)
-	void reregisterComponentReplacement(IndexExp write,Id name,IndexExp read){
-		import ast.semantic_:getIdFromIndex;
-		auto id=getIdFromIndex(write);
+	void reregisterComponentReplacement(Expression write,Id name,Expression read){
+		import ast.semantic_:getIdFromComponent;
+		auto id=getIdFromComponent(write);
 		assert(id&&id.meaning);
 		updateDeclProps(id.meaning).componentReplacements~=DeclProp.ComponentReplacement(write,name,read);
 		declProps.noteReplaced(id.meaning);
@@ -4943,7 +4943,7 @@ class NestedScope: Scope{
 		return parent.inferenceMode;
 	}
 
-	private void splitIntoActiveNestedScopes(Declaration odecl,Declaration ndecl,Identifier use,IndexExp consumedComponent,bool splitting){ // (`ndecl` replaced `odecl` in this scope while it has active nested scopes)
+	private void splitIntoActiveNestedScopes(Declaration odecl,Declaration ndecl,Identifier use,Expression consumedComponent,bool splitting){ // (`ndecl` replaced `odecl` in this scope while it has active nested scopes)
 		foreach(nsc;activeNestedScopes){
 			Expression type;
 			if(auto cdecl=nsc.consumeImpl(odecl,ndecl,type,false,use,consumedComponent,splitting)){
@@ -4958,7 +4958,7 @@ class NestedScope: Scope{
 			}
 		}
 	}
-	override Declaration consumeImpl(Declaration odecl,Declaration ndecl,ref Expression type,bool remove,Identifier use,IndexExp consumedComponent=null,bool splitting=false)in{
+	override Declaration consumeImpl(Declaration odecl,Declaration ndecl,ref Expression type,bool remove,Identifier use,Expression consumedComponent=null,bool splitting=false)in{
 		assert(odecl is ndecl||!remove);
 	}do{
 		if(this is odecl.scope_) return super.consumeImpl(odecl,ndecl,type,remove,use,consumedComponent,splitting);
@@ -5582,7 +5582,7 @@ class TypeScope: BlockScope{
 	override DatDecl getDatDecl(){ return origin?origin.getDatDecl():null; } // TODO: ok?
 	override NestedScope[] getSiblingScopes(){ return siblingScopes; }
 	override int outerDeclProps(scope int delegate(ref DeclProps) dg){ return 0; }
-	override Declaration consumeImpl(Declaration odecl,Declaration ndecl,ref Expression type,bool remove,Identifier use,IndexExp consumedComponent=null,bool splitting=false)in{
+	override Declaration consumeImpl(Declaration odecl,Declaration ndecl,ref Expression type,bool remove,Identifier use,Expression consumedComponent=null,bool splitting=false)in{
 		assert(odecl is ndecl||!remove);
 	}do{
 		if(this is odecl.scope_) return super.consumeImpl(odecl,ndecl,type,remove,use,consumedComponent,splitting);

@@ -163,6 +163,13 @@ private void walkShallow(Expression e,scope void delegate(Expression) dg){
 private Id varName(Identifier id){
 	return id.meaning&&id.meaning.name?id.meaning.name.id:id.id;
 }
+private Expression componentRoot(Expression e){ // (the aggregate of a component, e.g., `x` for `x[i][j]` and `x[l..r]`)
+	for(;;){
+		if(auto ie=cast(IndexExp)e) e=ie.e;
+		else if(auto sl=cast(SliceExp)e) e=sl.e;
+		else return e;
+	}
+}
 private bool sameDeps(ref Dependency a,ref Dependency b){
 	if(a.dependencies.length!=b.dependencies.length) return false;
 	foreach(x;a.dependencies) if(x !in b.dependencies) return false;
@@ -434,10 +441,8 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}
 		void addDefs(Expression lhs,bool fresh){
 			visitStm(lhs,(Expression x){
-				if(auto ie=cast(IndexExp)x){
-					Expression r=ie;
-					while(cast(IndexExp)r) r=(cast(IndexExp)r).e;
-					if(auto id=cast(Identifier)r) strongDef(vname(id));
+				if(cast(IndexExp)x||cast(SliceExp)x){
+					if(auto id=cast(Identifier)componentRoot(x)) strongDef(vname(id));
 				}else if(auto id=cast(Identifier)x) if(!id.constLookup){
 					strongDef(vname(id));
 					if(fresh) info.fresh.insert(vname(id));
@@ -488,13 +493,10 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				});
 				if(we.itrans) visitStm(we.itrans,(Expression y){ if(auto de=cast(DefineExp)y) addDefs(de.e1,false); }); // (the inverse writes back what the transformation borrows, also classical variables, e.g., `k` for `with { c:=k; } do { c:=X(c); }`)
 				if(we.isIndices) foreach(st;we.trans.s) if(auto de=cast(DefineExp)st){ // (the write-back of an index assignment also updates a classical aggregate, e.g., `arr` for `arr[0]=5`)
-					Expression r=de.e2;
-					while(auto ie=cast(IndexExp)r) r=ie.e;
-					if(auto id=cast(Identifier)r) if(id.type&&id.type.isClassical()) strongDef(vname(id));
+					if(auto id=cast(Identifier)componentRoot(de.e2)) if(id.type&&id.type.isClassical()) strongDef(vname(id));
 				}
 			}else if(auto ae=cast(AAssignExp)x){
-				Expression lhs=ae.e1;
-				while(cast(IndexExp)lhs) lhs=(cast(IndexExp)lhs).e;
+				Expression lhs=componentRoot(ae.e1);
 				if(auto id=cast(Identifier)lhs) strongDef(vname(id));
 				else addDefs(ae.e1,false);
 			}else if(auto ce=cast(CallExp)x){
@@ -2803,9 +2805,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					assigned.insert(id);
 					if(ae) foreach(r;ae.replacements) if(r.new_&&r.new_.name&&r.new_.name.id==varName(id)) if(auto t=typeForDecl(r.new_)) assignedTypes[id]=t;
 				}
-			}else if(auto ie=cast(IndexExp)e){
-				Expression r=ie;
-				while(auto ie2=cast(IndexExp)r) r=ie2.e;
+			}else if(cast(IndexExp)e||cast(SliceExp)e){
+				auto r=componentRoot(e);
 				if(auto id=cast(Identifier)r) partial.insert(id);
 				else lhs(r,false,false);
 			}else if(auto tae=cast(TypeAnnotationExp)e) lhs(tae.e,strong,fresh,ae);
@@ -2817,10 +2818,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		visitStm(s,(Expression x){
 			if(auto de=cast(DefineExp)x) lhs(de.e1,true,true);
 			else if(auto ae=cast(AAssignExp)x) lhs(ae.e1,!!cast(AssignExp)x,false,cast(AssignExp)x);
-			else if(auto ie=cast(IndexExp)x){
-				Expression r=ie;
-				while(auto ie2=cast(IndexExp)r) r=ie2.e;
-				if(auto id=cast(Identifier)r) indexed.insert(id);
+			else if(cast(IndexExp)x||cast(SliceExp)x){
+				if(auto id=cast(Identifier)componentRoot(x)) indexed.insert(id);
 			}
 		});
 		bool definesRecomputed(Identifier id){ return recomputedAs(id,assignedTypes.get(id,id.type)); }
@@ -2916,10 +2915,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						n.defs.insert(name);
 						if(whole) n.strong.insert(name);
 					}else n.cdefs.insert(name);
-				}else if(auto ie=cast(IndexExp)e){
-					Expression r=ie;
-					while(auto ie2=cast(IndexExp)r) r=ie2.e;
-					written(r,false);
+				}else if(cast(IndexExp)e||cast(SliceExp)e){
+					written(componentRoot(e),false);
 				}else if(auto tae=cast(TypeAnnotationExp)e) written(tae.e,whole);
 				else if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) written(c,whole);
 				else if(auto vec=cast(VectorExp)e) foreach(c;vec.e) written(c,whole);

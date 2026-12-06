@@ -740,6 +740,22 @@ class Checker {
 		}
 	}
 
+	void implLhs(ast_exp.SliceExp e) { // (the write-back of a replaced slice, see `ast.semantic_.buildIndexReplacements`)
+		visExpr(e.l);
+		visExpr(e.r);
+		auto expectedType = ast_sem.sliceType(e.e.type, e);
+		assert(e.type == expectedType, format("slice type mismatch: %s has type %s, sliced with %s..%s results in %s instead of %s at %s", e.e, e.e.type, e.l, e.r, expectedType, e.type, e.loc));
+		auto sube = cast(ast_exp.Identifier) e.e;
+		assert(!!sube, format("TODO: LHS slice expression [[ %s ]] on %s bottom not identifier", e, e.loc));
+		auto decl = sube.meaning;
+		assert(sube.type == typeForDecl(decl), format("LHS sliced identifier type mismatch: [[ %s ]] on %s; type %s != decl type %s", e, e.loc, sube.type, typeForDecl(decl)));
+		if(decl.getId !in vars || vars[decl.getId] is null) {
+			defineVar(decl, "LHS", e);
+		} else {
+			getVar(decl, true, "LHS", e);
+		}
+	}
+
 	void implLhs(ast_exp.Expression e) {
 		assert(0, format("TODO: Unsupported LHS type %s: %s", typeid(e).name, e));
 	}

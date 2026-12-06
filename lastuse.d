@@ -244,7 +244,7 @@ final class LastUse{
 	NestedScope[] nestedAfter;
 	LastUse prev=null,next=null;
 	size_t index; // (in the order the last uses of the scope were added)
-	IndexExp consumedComponent=null; // (a consumption allowed because this specific component is not borrowed)
+	Expression consumedComponent=null; // (a consumption allowed because this specific component is not borrowed)
 
 	private bool mentions(Declaration x,bool below){ // (whether the walks of `updateDependenciesOnConsumptionLocal` substitute `x`, or a version split from `x`, here, see `LastUses.mayReceive`)
 		bool has(ref Dependency d){
@@ -376,7 +376,7 @@ final class LastUse{
 			slu.markConsumed(null,false);
 		}
 	}
-	private void markConsumed(Identifier theUse,bool isForget,bool fromNested=false,IndexExp component=null,bool copy=false,Scope from=null){ // (`copy`: of a version that an enclosing scope consumes; `from`: the nested scope that consumes it)
+	private void markConsumed(Identifier theUse,bool isForget,bool fromNested=false,Expression component=null,bool copy=false,Scope from=null){ // (`copy`: of a version that an enclosing scope consumes; `from`: the nested scope that consumes it)
 		if(!use) use=theUse;
 		if(!consumedComponent&&use is theUse) consumedComponent=component; // (consumed by the same use)
 		//imported!"util.io".writeln("MARKING CONSUMED: ",this," ",use?text(use.loc):"<?>");
@@ -2273,7 +2273,7 @@ struct LastUses{
 		//imported!"util.io".writeln("MADE: ",parent);
 		add(new LastUse(LastUse.Kind.constUse,use.scope_,use.meaning,use,parent));
 	}
-	void consumption(Declaration decl,Identifier use,Scope sc,IndexExp consumedComponent=null)in{
+	void consumption(Declaration decl,Identifier use,Scope sc,Expression consumedComponent=null)in{
 		assert(here(decl)||decl.isSemError(),text(decl," ",lastUses," ",cast(void*)decl," ",lastUses.keys.filter!(d=>d.getName is decl.getName).map!(d=>cast(void*)d)));
 		assert(!!sc);
 		if(use){

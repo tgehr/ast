@@ -1026,10 +1026,10 @@ struct EqualityContext{
 				if(auto de=cast(DefineExp)stmt) foreach(w;de.witnesses) acc~=w; // (and the witnesses that it declares, e.g., the length of an array that it opens, see `ast.substitute.statementWitnessesImpl`)
 				if(auto ae=cast(AssignExp)stmt) foreach(w;ae.witnesses) acc~=w;
 				if(auto wi=cast(WithExp)stmt) if(wi.isIndices){ // (the inverse transformation writes back the components, redefining the aggregates)
-					import ast.semantic_:getIdFromIndex;
+					import ast.semantic_:getIdFromComponent;
 					if(wi.itrans) foreach(x;wi.itrans.s)
-						if(auto de=cast(DefineExp)x) if(auto idx=cast(IndexExp)de.e1)
-							if(auto id=getIdFromIndex(idx)) if(id.meaning) acc~=id.meaning;
+						if(auto de=cast(DefineExp)x)
+							if(auto id=getIdFromComponent(de.e1)) if(id.meaning) acc~=id.meaning;
 				}
 				if(merged) mergedVersions(stmt,acc);
 			}
@@ -2861,12 +2861,12 @@ class WithExp: Expression{
 	}do{
 		Declaration meaning;
 		foreach(e;(old?trans:itrans).s){
-			import ast.semantic_:unwrap,getIdFromIndex;
+			import ast.semantic_:unwrap,getIdFromComponent;
 			auto de=cast(DefineExp)e;
 			assert(!!de,text(this," ",e," ",typeid(e)));
-			auto idx=cast(IndexExp)unwrap(old?de.e2:de.e1);
-			assert(idx&&idx.byRef);
-			auto id=getIdFromIndex(idx);
+			auto idx=unwrap(old?de.e2:de.e1);
+			assert((cast(IndexExp)idx||cast(SliceExp)idx)&&idx.byRef);
+			auto id=getIdFromComponent(idx);
 			assert(id);
 			if(!id.meaning) return null;
 			if(!meaning) meaning=id.meaning;

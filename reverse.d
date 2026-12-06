@@ -1932,8 +1932,9 @@ Expression[] transStatements(WithExp we){ // (also those of nested blocks, e.g.,
 	return r;
 }
 
-Id classicalBase(Expression e){ // (the classical variable of a component, e.g., `a` for `a[i][j]`)
+Id classicalBase(Expression e){ // (the classical variable of a component, e.g., `a` for `a[i][j]`, or of a slice, e.g., `a` for `a[l..r]`)
 	e=unwrap(e);
+	if(auto sl=cast(SliceExp)e) e=unwrap(sl.e);
 	while(auto idx=cast(IndexExp)e) e=unwrap(idx.e);
 	auto id=cast(Identifier)e;
 	return id&&id.type&&id.type.isClassical()?nameOf(id):Id();
@@ -2041,7 +2042,7 @@ private Id[][3] changes(Expression e,Id[]* consumedOut=null,Id[] consumedBefore=
 			void lhs(Expression x){ // (components of the left-hand side, e.g., of a swap `(a[0],a[1]):=(a[1],a[0])`)
 				x=unwrap(x);
 				if(auto tpl=cast(TupleExp)x) foreach(y;tpl.e) lhs(y);
-				else if(cast(IndexExp)x) if(auto b=classicalBase(x)) change(b);
+				else if(cast(IndexExp)x||cast(SliceExp)x) if(auto b=classicalBase(x)) change(b);
 			}
 			lhs(de.e1);
 			rec(de.e1);
@@ -2093,6 +2094,7 @@ bool readsBesidesUpdates(Expression e,Id name){ // (whether a statement reads a 
 		if(auto id=cast(Identifier)e) return !target&&nameOf(id)==name;
 		if(target){
 			if(auto idx=cast(IndexExp)e) return rec(idx.e,true)||rec(idx.a);
+			if(auto sl=cast(SliceExp)e) return rec(sl.e,true)||rec(sl.l)||rec(sl.r);
 			if(auto tpl=cast(TupleExp)e) return tpl.e.any!(x=>rec(x,true));
 		}
 		if(auto ae=isOpAssignExp(e)) return rec(ae.e1,true)||rec(ae.e2);
@@ -2995,15 +2997,16 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 		bool isLocal(Declaration d){ return isVersionOf(d,local); }
 		void base(Expression e){
 			e=unwrap(e);
+			if(auto sl=cast(SliceExp)e) e=unwrap(sl.e);
 			while(auto idx=cast(IndexExp)e) e=unwrap(idx.e);
 			if(auto id=cast(Identifier)e) if(!id.meaning||!isLocal(id.meaning)) add(r.writes,nameOf(id));
 		}
-		void lhs(Expression e){ // (components of the left-hand side of a definition, e.g., of a swap `(a[0],a[1]):=(a[1],a[0])`)
+		void lhs(Expression e){ // (components of the left-hand side of a definition, e.g., of a swap `(a[0],a[1]):=(a[1],a[0])`, or slices)
 			e=unwrap(e);
 			if(auto tpl=cast(TupleExp)e) foreach(y;tpl.e) lhs(y);
 			else if(auto vec=cast(VectorExp)e) foreach(y;vec.e) lhs(y);
 			else if(auto ce=cast(CatExp)e){ lhs(ce.e1); lhs(ce.e2); }
-			else if(cast(IndexExp)e) base(e);
+			else if(cast(IndexExp)e||cast(SliceExp)e) base(e);
 		}
 		Identifier[] restored; // (moves by the transformations of `with` statements of variables that their inverses restore, where the bodies do not change what the transformations define, e.g., `t` for `with { s:=t; } do { x⊕=s; }`: the statement does not change them, unless the inverse forgets them, see `outerForgets`)
 		foreach(x;s.subexpressions) if(auto we=cast(WithExp)x) if(we.itrans){
@@ -3278,6 +3281,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 			void forgotten(Identifier id){ if(id.meaning&&id.type&&!id.type.isClassical()&&!r.any!(o=>nameOf(o)==nameOf(id))) r~=id; }
 			void base(Expression e){
 				e=unwrap(e);
+				if(auto sl=cast(SliceExp)e) e=unwrap(sl.e);
 				while(auto idx=cast(IndexExp)e) e=unwrap(idx.e);
 				if(auto id=cast(Identifier)e) add(other,[nameOf(id)]);
 			}
@@ -3286,7 +3290,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 				if(auto tpl=cast(TupleExp)e) foreach(y;tpl.e) lhs(y);
 				else if(auto vec=cast(VectorExp)e) foreach(y;vec.e) lhs(y);
 				else if(auto ce=cast(CatExp)e){ lhs(ce.e1); lhs(ce.e2); }
-				else if(cast(IndexExp)e) base(e);
+				else if(cast(IndexExp)e||cast(SliceExp)e) base(e);
 			}
 			void visit(Expression e){
 				if(auto ce=cast(CompoundExp)e){
