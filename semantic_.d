@@ -7144,6 +7144,48 @@ Identifier getIdFromComponent(Expression e){ // (the aggregate of a replaced com
 	}
 	return null;
 }
+static if(language==silq){
+Expression componentThroughSlices(Expression e,bool* imprecise=null,Expression[]* ranges=null){ // (an index or a slice whose aggregate is a slice of a variable or of a component of one, e.g., `x[1..3][0]`, as the component that it accesses, e.g., `x[1+0]`, or `x[1+0..1+2]` for `x[1..4][0..2]`, which the analysis compares with the components that are being replaced; null otherwise; `imprecise`: the access is only known to be within the slice, e.g., `x[1..3]` for `x[1..3][q]` with a quantum `q`; `ranges`: the slices within which it accesses components, e.g., `x[1..3]` for `x[1..3][k]`)
+	bool through=false,within=false;
+	Expression[] rs;
+	auto r=componentThroughSlicesImpl(e,through,within,rs);
+	if(imprecise) *imprecise=within;
+	if(ranges) *ranges=rs;
+	return through?r:null;
+}
+private Expression componentThroughSlicesImpl(Expression e,ref bool through,ref bool within,ref Expression[] ranges){
+	e=unwrap(e);
+	if(cast(Identifier)e) return e;
+	Expression offset(Expression l,Expression i){
+		Expression.CopyArgs cargs={ preserveSemantic: true };
+		return mk!AddExp(i.loc,l.copy(cargs),i.copy(cargs));
+	}
+	if(auto idx=cast(IndexExp)e){
+		auto agg=componentThroughSlicesImpl(idx.e,through,within,ranges);
+		if(!agg||within) return agg;
+		if(auto sl=cast(SliceExp)agg){
+			through=true;
+			if(!idx.a.type||!idx.a.type.isClassical()){ // (e.g., a quantum index)
+				within=true;
+				return sl;
+			}
+			ranges~=sl; // (the index is within its bounds if the access succeeds)
+			return mk!IndexExp(idx.loc,unwrap(sl.e),offset(sl.l,idx.a));
+		}
+		return agg is unwrap(idx.e)?idx:mk!IndexExp(idx.loc,agg,idx.a);
+	}
+	if(auto sl=cast(SliceExp)e){
+		auto agg=componentThroughSlicesImpl(sl.e,through,within,ranges);
+		if(!agg||within) return agg;
+		if(auto asl=cast(SliceExp)agg){
+			through=true;
+			return mk!SliceExp(sl.loc,unwrap(asl.e),offset(asl.l,sl.l),offset(asl.l,sl.r));
+		}
+		return agg is unwrap(sl.e)?sl:mk!SliceExp(sl.loc,agg,sl.l,sl.r);
+	}
+	return null;
+}
+}
 
 Identifier getIdFromDefLhs(Expression e){
 	if(auto idx=cast(IndexExp)unwrap(e)) return getIdFromDefLhs(idx.e);
@@ -11110,9 +11152,11 @@ bool containsCollidingDefineOrAssign(Expression e){ // TODO: get rid of this
 	return containsIndexLookup(e1)&&containsIndexLookup(e2);
 }
 
-bool hoistAliasedConstRead(Scope hsc,Expression idx,Scope sc){ // (an index or a slice, see `getIdFromComponent`) TODO: replace with more general solution
-	if(!getIdFromComponent(idx)) return false;
-	if(auto base=getIdFromComponent(idx)){
+bool hoistAliasedConstRead(Scope hsc,Expression idx,Scope sc){ // (an index or a slice, also through slices, see `getIdFromComponent` and `componentThroughSlices`) TODO: replace with more general solution
+	auto base=getIdFromComponent(idx);
+	if(!base) if(auto c=componentThroughSlices(idx)) base=getIdFromComponent(c);
+	if(!base) return false;
+	{
 		auto id=mk!Identifier(idx.loc,base.meaning&&base.meaning.name?base.meaning.name.id:base.id); // (an analyzed identifier has the renamed name of its declaration, e.g., `x'` for a variable `x` of a nested function while one of an enclosing function is visible, but the declaration is looked up by its name)
 		auto decl=lookupMeaning(id,Lookup.probing,sc,false,null);
 		if(!decl) return false;
@@ -11177,12 +11221,14 @@ Expression wrapAliasedConstReadDefs(Expression r,Expression stmt,Scope sc){
 }
 
 static if(language==silq)
-bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expression idx,Scope sc,InType inType,ConstResult constResult)in{
+bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expression idx,Scope sc,InType inType,ConstResult constResult,Expression access=null,bool imprecise=false,Expression[] ranges=[])in{ // (`access`, `imprecise`, `ranges`: the component that `idx` accesses through slices, see `componentThroughSlices`)
 	assert(!!crepl.write);
 	assert(cast(IndexExp)idx||cast(SliceExp)idx);
 }do{
+	auto comp=access?access:idx;
 	bool indexed=constResult==ConstResult.indexed; // (e.g., `x[1]` in `x[1][1]` while `x[1][0]` is being replaced: the enclosing lookup is checked)
-	if(indexed?guaranteedDifferentLocations(crepl.write,idx,idx.loc,sc,inType):guaranteedDisjointComponents(crepl.write,idx,idx.loc,sc,inType)) return false;
+	if(indexed?guaranteedDifferentLocations(crepl.write,comp,idx.loc,sc,inType):guaranteedDisjointComponents(crepl.write,comp,idx.loc,sc,inType)) return false;
+	if(ranges.any!(r=>guaranteedDisjointComponents(crepl.write,r,idx.loc,sc,inType))) return false; // (e.g., `x[0..2][k]` and `x[3]`)
 	static if(language==silq)
 	if(constResult==ConstResult.yes||constResult==ConstResult.indexed)
 		if(!sc.getWithTransBody())
@@ -11196,8 +11242,8 @@ bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expre
 			}
 	if(auto cd=cast(ConsumedDecl)sc.rnsymtab.get(crepl.name,null)) if(cd.use&&cd.use.erroneousUse) return true; // (error recovery: consumed by an erroneous expression, e.g., `tqx(x[0])`, as for a variable, see `consumedByError`)
 	if(!crepl.write.isSemError()&&!idx.isSemError()){
-		auto surely=indexed?guaranteedSameLocations(crepl.write,idx,idx.loc,sc,inType):guaranteedOverlappingComponents(crepl.write,idx,idx.loc,sc,inType);
-		if(cast(SliceExp)idx){
+		auto surely=!imprecise&&(indexed?guaranteedSameLocations(crepl.write,comp,idx.loc,sc,inType):guaranteedOverlappingComponents(crepl.write,comp,idx.loc,sc,inType));
+		if(cast(SliceExp)comp){
 			if(surely) sc.error("slice overlaps consumed value",idx.loc);
 			else sc.error("slice may overlap consumed value",idx.loc);
 		}else if(surely){
@@ -11408,8 +11454,12 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 		bool replaceIndex=false;
 		size_t replaceIndexLoc=size_t.max;
 		auto cid=getIdFromIndex(idx);
+		Expression access=idx; // (the component that it accesses, also through slices, e.g., `x[1+0]` for `x[1..3][0]`, see `componentThroughSlices`)
+		bool imprecise=false;
+		Expression[] ranges;
+		if(!cid&&!inType) if(auto c=componentThroughSlices(idx,&imprecise,&ranges)){ access=c; cid=getIdFromComponent(c); }
 		if(cid&&cid.meaning&&!idx.byRef&&context.constResult!=ConstResult.indexed)
-			if(auto trial=sc.getWithTransTrial()) trial.accessedComponents~=idx;
+			if(auto trial=sc.getWithTransTrial()) trial.accessedComponents~=access;
 		auto creplDecl=cid?cid.meaning:null;
 		auto crepls=creplDecl?sc.componentReplacements(creplDecl):[];
 		if(!crepls.length&&creplDecl&&sc.getWithTransBody()){ // TODO: needed?
@@ -11428,7 +11478,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 	}
 	static if(language==silq)
 	if(creplDecl){
-		foreach(i,crepl;crepls){
+		if(access is idx) foreach(i,crepl;crepls){ // (not through slices: the right-hand side of a replacement consumes the component itself, and a read through slices of one that is being replaced is an error)
 			static assert(is(typeof(crepl):T*,T));
 			if(crepl.write&&!crepl.read&&guaranteedSameLocations(crepl.write,idx,idx.loc,sc,inType)){
 				auto rid=getIdFromComponent(crepl.write);
@@ -11463,10 +11513,10 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 					if(rid.meaning is version_ && cid.scope_ && sameScope){
 						cid.constLookup=true;
 						assert(cid.meaning !is version_||cid.type==rid.type);
-						if(indexReplacementAliasError(crepl,idx,sc,inType,context.constResult)){
+						if(indexReplacementAliasError(crepl,idx,sc,inType,context.constResult,access is idx?null:access,imprecise,ranges)){
 							static if(language==silq)
 								if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents)
-									if(!crepl.write.type||crepl.write.type.isClassical()||guaranteedSameLocations(crepl.write,idx,idx.loc,sc,inType)) // (a quantum component that may alias is not duplicated instead)
+									if(!crepl.write.type||crepl.write.type.isClassical()||!imprecise&&guaranteedSameLocations(crepl.write,access,idx.loc,sc,inType)) // (a quantum component that may alias is not duplicated instead)
 										trial.rereadComponents.insert(crepl.name);
 							idx.setSemError();
 							break;
@@ -11554,20 +11604,20 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 	}
 	static if(language==silq)
 	if(!idx.byRef&&context.constResult!=ConstResult.indexed&&!idx.isSemError()){
-		if(auto baseId=getIdFromIndex(idx))
+		if(auto baseId=access is idx?getIdFromIndex(idx):getIdFromComponent(access))
 			if(baseId.meaning&&baseId.constLookup&&!baseId.meaning.isPinned&&!baseId.meaning.isToplevelDeclaration()&&!baseId.typeofSuppressedCapture)
-				sc.recordComponentConstBlock(baseId.meaning,baseId,idx);
+				sc.recordComponentConstBlock(baseId.meaning,baseId,access);
 	}
 	idx.setSemCompleted();
 	return idx;
 }
 
 static if(language==silq)
-Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context){ // (a slice of an aggregate whose components are being replaced: the slice that is replaced itself, which the right-hand side reads as the value that it borrows, e.g., `x[1..n]` in `x[1..n]:=f(x[1..n])`, or another one that must not overlap them; see `expressionSemanticImpl(IndexExp)`)
+Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression access=null,bool imprecise=false,Expression[] ranges=[]){ // (a slice of an aggregate whose components are being replaced: the slice that is replaced itself, which the right-hand side reads as the value that it borrows, e.g., `x[1..n]` in `x[1..n]:=f(x[1..n])`, or another one that must not overlap them; see `expressionSemanticImpl(IndexExp)`; `access`: the component that a slice of a slice accesses, see `componentThroughSlices`)
 	auto sc=context.sc,inType=context.inType;
-	auto cid=getIdFromComponent(sl);
+	auto cid=getIdFromComponent(access?access:sl);
 	if(!cid||!cid.meaning) return null;
-	if(!sl.byRef&&context.constResult!=ConstResult.indexed) if(auto trial=sc.getWithTransTrial()) trial.accessedComponents~=sl; // (as for an index, see `expressionSemanticImpl(IndexExp)` and `prepareWithTransReplacements`)
+	if(!sl.byRef&&context.constResult!=ConstResult.indexed) if(auto trial=sc.getWithTransTrial()) trial.accessedComponents~=access?access:sl; // (as for an index, see `expressionSemanticImpl(IndexExp)` and `prepareWithTransReplacements`)
 	Expression hoisted(){ // (a copy, see `hoistAliasedConstRead`)
 		Id temp;
 		if(!sc.lookupAliasedConstReadTemp(sl,temp)) return null;
@@ -11583,7 +11633,7 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context){ // (a slice
 			crepls=sc.componentReplacements(creplDecl);
 		}
 	}
-	foreach(i,crepl;crepls){
+	if(!access) foreach(i,crepl;crepls){ // (not through slices, as for an index)
 		if(!crepl.write||crepl.read||!guaranteedSameLocations(crepl.write,sl,sl.loc,sc,inType)) continue;
 		if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents) trial.rereadComponents.insert(crepl.name); // (as for an index)
 		propErr(crepl.write,sl);
@@ -11627,9 +11677,10 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context){ // (a slice
 		}
 		if(rid.meaning is version_&&cid.scope_&&sameScope){
 			cid.constLookup=true;
-			if(indexReplacementAliasError(crepl,sl,sc,inType,context.constResult)){
+			if(context.constResult==ConstResult.indexed) continue; // (the aggregate of an index or of a slice, which is checked as the component that it accesses through this slice instead, e.g., `x[1+0]` for `x[1..3][0]`, see `componentThroughSlices`)
+			if(indexReplacementAliasError(crepl,sl,sc,inType,context.constResult,access,imprecise,ranges)){
 				if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents) // (as for an index)
-					if(!crepl.write.type||crepl.write.type.isClassical()||guaranteedSameLocations(crepl.write,sl,sl.loc,sc,inType))
+					if(!crepl.write.type||crepl.write.type.isClassical()||!imprecise&&guaranteedSameLocations(crepl.write,access?access:sl,sl.loc,sc,inType))
 						trial.rereadComponents.insert(crepl.name);
 				sl.setSemError();
 				return sl;
@@ -11649,6 +11700,10 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 			}
 		}
 		auto component=!context.inType&&!!getIdFromComponent(sl); // (a slice of a variable or of a component of one, which the analysis checks against the components that are being replaced)
+		Expression access=sl; // (the component that it accesses, also through slices, e.g., `x[1+0..1+1]` for `x[1..3][0..1]`, see `componentThroughSlices`)
+		bool imprecise=false;
+		Expression[] ranges;
+		if(!component&&!context.inType) if(auto c=componentThroughSlices(sl,&imprecise,&ranges)){ access=c; component=true; }
 	}else enum component=false;
 	auto aggContext=component?context.nestAggregate(sl.e):context.nestConst;
 	sl.e=expressionSemantic(sl.e,aggContext);
@@ -11687,7 +11742,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 	}
 	if(sl.isSemError())
 		return sl;
-	static if(language==silq) if(component) if(auto r=replacedSliceSemantic(sl,context)) return r; // (also the left-hand side of an assignment, which assigns to the temporary, see `assignExpSemantic`)
+	static if(language==silq) if(component) if(auto r=replacedSliceSemantic(sl,context,access is sl?null:access,imprecise,ranges)) return r; // (also the left-hand side of an assignment, which assigns to the temporary, see `assignExpSemantic`)
 	auto ety=unfoldTypeVariable(sl.e.type); // (the structure of the value of a type variable)
 	auto at=cast(ArrayTy)ety;
 	auto vt=cast(VectorTy)ety;
@@ -11851,9 +11906,9 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 	}
 	static if(language==silq)
 	if(component&&!sl.byRef&&context.constResult!=ConstResult.indexed&&!sl.isSemError()){
-		if(auto baseId=getIdFromComponent(sl))
+		if(auto baseId=getIdFromComponent(access))
 			if(baseId.meaning&&baseId.constLookup&&!baseId.meaning.isPinned&&!baseId.meaning.isToplevelDeclaration()&&!baseId.typeofSuppressedCapture)
-				sc.recordComponentConstBlock(baseId.meaning,baseId,sl);
+				sc.recordComponentConstBlock(baseId.meaning,baseId,access);
 	}
 	return sl;
 }
