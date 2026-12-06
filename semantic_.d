@@ -5210,11 +5210,6 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 	assert(!context.constResult);
 	static if(is(T==SliceExp)){
 		if(!context.sc.allowsLinear()) return defineLhsSemanticImplCurrentlyUnsupported(comp,context); // (not at the top level, which does not write back replaced components)
-		if(cast(IndexExp)unwrap(comp.e)){ // TODO: slices of components, e.g., `x[i][l..r]`
-			context.sc.error("replacement of slice of component not supported yet",comp.loc);
-			comp.setSemError();
-			return comp;
-		}
 	}
 	Expression analyzeAggregate(E)(E e,DefineLhsContext context){
 		auto next=unwrap(e.e);
@@ -5269,6 +5264,7 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 	if(auto r=analyzeAggregate(comp,context))
 		if(comp.isSemError()||!cast(T)unwrap(r))
 			return r;
+	static if(is(T==IndexExp)) if(!context.sc.allowsLinear()) return defineLhsSemanticImplCurrentlyUnsupported(comp,context); // (not at the top level, as for a slice, e.g., `y[0]:=4`, which it would not write back; not a reversed call, e.g., `f[x]:=g[y]`, see `analyzeAggregate`)
 	auto sc=context.sc;
 	void analyzeIndex(IndexExp e){
 		if(auto idx=cast(IndexExp)unwrap(e.e)){
@@ -5295,6 +5291,17 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 	}
 	static if(is(T==IndexExp)) analyzeIndex(comp);
 	else{
+		if(auto idx=cast(IndexExp)unwrap(comp.e)){ // (a slice of a component, e.g., `x[i][l..r]`)
+			analyzeIndex(idx);
+			propErr(idx,comp);
+			if(!comp.isSemError()) for(auto idx2=idx;idx2;idx2=cast(IndexExp)unwrap(idx2.e)){
+				if(idx2.a.type&&!idx2.a.type.isClassical()){ // TODO
+					sc.error("replacement of slice of component with quantum index not supported yet",idx2.a.loc);
+					comp.setSemError();
+					break;
+				}
+			}
+		}
 		void analyzeBound(ref Expression b,string which){ // (as an index: the write-back evaluates it again, see `buildIndexReplacements`)
 			auto loc=b.loc;
 			b=expressionSemantic(b,context.expSem.nestConst);
@@ -5315,7 +5322,21 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 		}
 		analyzeBound(comp.l,"lower");
 		analyzeBound(comp.r,"upper");
-		if(!comp.isSemError()&&comp.e.type&&cast(TupleTy)unfoldTypeVariable(comp.e.type)&&(!comp.l.eval().asIntegerConstant()||!comp.r.eval().asIntegerConstant())){ // TODO
+		Expression[] aggregateTypes(Expression e){ // (of the aggregates that the slice may be of, e.g., of the components of `x` for `x[i][l..r]` with `x:(𝔹×!𝔹)×(!𝔹×𝔹)`, whose slices are moved separately, see `hqir.genIndexRead`, not of their join; the index expressions are analyzed, but not the component itself)
+			e=unwrap(e);
+			if(auto idx=cast(IndexExp)e){
+				if(!idx.a.type) return [];
+				Expression[] r;
+				foreach(aty;aggregateTypes(idx.e)){
+					auto tt=cast(TupleTy)unfoldTypeVariable(aty);
+					if(tt&&!idx.a.asIntegerConstant(true)) r~=tt.types; // (as `updatedType`)
+					else if(auto ity=indexType(aty,idx.a)) r~=ity;
+				}
+				return r;
+			}
+			return e.type?[e.type]:[];
+		}
+		if(!comp.isSemError()&&(!comp.l.eval().asIntegerConstant()||!comp.r.eval().asIntegerConstant())&&aggregateTypes(comp.e).any!(aty=>!!cast(TupleTy)unfoldTypeVariable(aty))){ // TODO
 			sc.error("replacement of slice of tuple with bounds that are not constants not supported yet",comp.loc);
 			comp.setSemError();
 		}
@@ -7346,7 +7367,8 @@ bool erroneousComponent(Expression e){ // (an erroneous index or bound of the co
 }
 void componentOverlapError(Expression other,Expression comp,Scope sc){ // (the components `other` and `comp`, which are replaced together, may overlap)
 	auto surely=guaranteedOverlappingComponents(other,comp,comp.loc,sc,InType.no);
-	auto otherSlice=!!cast(SliceExp)unwrap(other),slice=!!cast(SliceExp)unwrap(comp);
+	auto e=componentsAtSameDepth(other,comp); // (as the alias analysis compares them, e.g., the indices `x[0]` and `x[0]` for `x[0]` and `x[0][1..3]`)
+	auto otherSlice=!!cast(SliceExp)e[0],slice=!!cast(SliceExp)e[1];
 	if(!otherSlice&&!slice){
 		sc.error(surely?"indices refer to same value in reassignment":"indices may refer to same value in reassignment",comp.loc);
 		sc.note("other index is here",other.loc);
@@ -7829,7 +7851,9 @@ Expression updatedType(Expression baseTy,Expression[] indices,Expression rhsty,S
 				if(auto lit=indices[0].asIntegerConstant(true)){
 					auto c=lit.get();
 					if(c<0||c>=tt.length) return baseTy;
-					return tupleTy(iota(tt.length).map!(i=>i==c?rec(tt[i],indices[1..$]):tt[i]).array);
+					auto ntype=rec(tt[cast(size_t)c],indices[1..$]);
+					if(!ntype) return null; // (the value does not fit the component, e.g., a pair for a bit of an integer, or an array of unknown length for a slice)
+					return tupleTy(iota(tt.length).map!(i=>i==c?ntype:tt[i]).array);
 				}
 				if(cast(TupleTy)baseTy){
 					Expression[] ntypes;

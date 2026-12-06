@@ -740,12 +740,19 @@ class Checker {
 		}
 	}
 
-	void implLhs(ast_exp.SliceExp e) { // (the write-back of a replaced slice, see `ast.semantic_.buildIndexReplacements`)
+	void implLhs(ast_exp.SliceExp e) { // (the write-back of a replaced slice, see `ast.semantic_.buildIndexReplacements`, also of a component, e.g., `x[i][l..r]`)
+		ast_exp.IndexExp[] inner;
+		for(auto sube = cast(ast_exp.IndexExp) e.e; sube; sube = cast(ast_exp.IndexExp) sube.e) inner ~= sube;
+		foreach_reverse(sube; inner) visExpr(sube.a); // (evaluated before the bounds)
 		visExpr(e.l);
 		visExpr(e.r);
 		auto expectedType = ast_sem.sliceType(e.e.type, e);
 		assert(e.type == expectedType, format("slice type mismatch: %s has type %s, sliced with %s..%s results in %s instead of %s at %s", e.e, e.e.type, e.l, e.r, expectedType, e.type, e.loc));
-		auto sube = cast(ast_exp.Identifier) e.e;
+		foreach(sube; inner) {
+			auto expectedItemType = ast_sem.indexType(sube.e.type, sube.a);
+			assert(sube.type == expectedItemType, format("index type mismatch: %s has type %s, indexed with %s results in %s instead of %s at %s", sube.e, sube.e.type, sube.a, expectedItemType, sube.type, sube.loc));
+		}
+		auto sube = inner.length ? cast(ast_exp.Identifier) inner[$-1].e : cast(ast_exp.Identifier) e.e;
 		assert(!!sube, format("TODO: LHS slice expression [[ %s ]] on %s bottom not identifier", e, e.loc));
 		auto decl = sube.meaning;
 		assert(sube.type == typeForDecl(decl), format("LHS sliced identifier type mismatch: [[ %s ]] on %s; type %s != decl type %s", e, e.loc, sube.type, typeForDecl(decl)));
