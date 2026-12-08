@@ -9488,6 +9488,20 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 	}
 	Declaration var=null;
 	auto id=cast(Identifier)be.e1;
+	auto resultType=ce.type;
+	static if(language==psi) if(!be.isSemError()&&ce.type) if(auto idx=cast(IndexExp)be.e1){
+		// The operation computes an element. The replacement binds the
+		// updated aggregate, just as for an ordinary indexed assignment.
+		if(auto root=getIdFromIndex(idx)){
+			if(auto t=updatedType(idx,ce.type)){
+				id=root;
+				resultType=t;
+			}else{
+				sc.error("incompatible indexed compound assignment",be.loc);
+				be.setSemError();
+			}
+		}
+	}
 	if(id&&id.meaning&&id.meaning.name){
 		void consume(){
 			id.constLookup=false;
@@ -9497,8 +9511,9 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 		void define(Dependency dependency,DefinitionSources sources){
 			auto origId=id.meaning.name.id;
 			assert(!var);
-			var=addVar(origId,ce.type?ce.type:!ce.e1.isSemError()?typeForDecl(id.meaning):null,be.loc,sc,be); // (error recovery: keep the type if the operation does not type check, but not where the previous version is erroneous, as its type may not be the type of the operation, e.g., `!ℤ` for `x%=n` with `n:!ℕ`: the new version is erroneous as well)
+			var=addVar(origId,resultType?resultType:!ce.e1.isSemError()?typeForDecl(id.meaning):null,be.loc,sc,be); // (error recovery: keep the type if the operation does not type check, but not where the previous version is erroneous, as its type may not be the type of the operation, e.g., `!ℤ` for `x%=n` with `n:!ℕ`: the new version is erroneous as well)
 			static if(language==silq) if(auto nvd=cast(VarDecl)var) nvd.knownValue=definedValue(ce); // (the new version, see `knownValueOf`)
+			static if(language==psi) if(cast(IndexExp)be.e1) sc.deriveVersion(id.meaning,var);
 			be.replacements~=AAssignExp.Replacement(id.meaning,var);
 			if(var.scope_ is sc){
 				sc.addDependency(var,dependency);
