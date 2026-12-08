@@ -635,7 +635,7 @@ class DatParameter: Parameter{
 		super(true,name,type);
 	}
 	override DatParameter copyImpl(CopyArgs args){
-		return new DatParameter(variance,copyNameImpl(args),dtype.copy(args));
+		return new DatParameter(variance,copyNameImpl(args),dtype ? dtype.copy(args) : null);
 	}
 	override string toString(){
 		final switch(variance)with(Variance){
