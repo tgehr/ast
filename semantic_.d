@@ -15048,6 +15048,11 @@ private ReturnExp mayReturnImplDefault(Expression e){
 }
 
 static if(language==psi){
+// A backend may check the signature without constructing a symbolic measure.
+// Return a negative arity after reporting an error to the supplied handler.
+static if(__traits(hasMember,astopt,"sampleFromArity")){
+	private alias sampleArity=astopt.sampleFromArity;
+}else{
 import sym.dexpr;
 struct VarMapping{
 	DNVar orig;
@@ -15140,6 +15145,12 @@ SampleFromInfo analyzeSampleFrom(CallExp ce,ErrorHandler err,Distribution dist=n
 	return SampleFromInfo(false,retVars,paramVars,newDist);
 }
 
+private ptrdiff_t sampleArity(CallExp ce,ErrorHandler err){
+	auto info=analyzeSampleFrom(ce,err);
+	return info.error ? -1 : cast(ptrdiff_t)info.retVars.length;
+}
+}
+
 void inferImpure(Scope sc,Expression cause){
 	FunctionDef reason=null;
 	sc.restriction(reason);
@@ -15159,14 +15170,14 @@ Expression handleSampleFrom(CallExp ce,Scope sc,InType inType){
 		return ce;
 	}
 	inferImpure(sc,ce);
-	auto info=analyzeSampleFrom(ce,sc.handler);
-	if(info.error){
+	auto arity=sampleArity(ce,sc.handler);
+	if(arity<0){
 		ce.setSemError();
 	}else{
 		 // TODO: this special casing is not very nice:
-		ce.type=info.retVars.length==1?ℝ(true):tupleTy((cast(Expression)ℝ(true)).repeat(info.retVars.length).array);
+		ce.type=arity==1?ℝ(true):tupleTy((cast(Expression)ℝ(true)).repeat(cast(size_t)arity).array);
 	}
-	if(auto tpl=cast(TupleExp)ce.arg){
+	if(auto tpl=cast(TupleExp)ce.arg) if(tpl.e.length){
 		foreach(ref arg;tpl.e[1..$]){
 			arg=expressionSemantic(arg,context.nestConst);
 			propErr(arg,ce.arg);
