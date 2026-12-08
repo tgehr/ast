@@ -13148,7 +13148,8 @@ Expression minusType(Expression t){
 Expression bitNotType(Expression t){
 	if(isEmpty(t)) return t;
 	if(auto num = isNumericTy(t)){
-		if(num == NumericType.ℕt) num = NumericType.ℤt;
+		// Bitwise complement uses the signed integer embedding even for 0 and 1.
+		if(num == NumericType.Bool || num == NumericType.ℕt) num = NumericType.ℤt;
 		return numericTy(num, t.isClassical());
 	}
 	if(isFixedIntTy(t)) return t;
