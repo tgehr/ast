@@ -309,13 +309,13 @@ Expression evalNumericSum(TokenType op)(Location loc, Expression ne1, Expression
 		if(auto le1=cast(LiteralExp)me1.e1){
 			if(ne2.isDeterministic() && me1.e2==ne2){
 				auto a = make!op(loc, le1, make(1));
-				return make!(Tok!"·")(loc, a, me1.e2);
+				if(factorInnerOK!op(a) && soundCommonFactor!op(me1.e2)) return make!(Tok!"·")(loc, a, me1.e2); // (for `sub`, not where the difference of the coefficients is negative, e.g., `k sub 2·k`, which is `0` for `k=0`, as `(1 sub 2)·k` always fails, see `factorInnerOK`)
 			}
 			if(auto me2=cast(BinaryExp!(Tok!"·"))ne2){
 				if(auto le2=cast(LiteralExp)me2.e1){
 					if(me1.e2.isDeterministic() && me1.e2==me2.e2){
 						auto a = make!op(loc, le1, le2);
-						return make!(Tok!"·")(loc, a, me1.e2);
+						if(factorInnerOK!op(a) && soundCommonFactor!op(me1.e2)) return make!(Tok!"·")(loc, a, me1.e2);
 					}
 				}
 			}
@@ -325,7 +325,7 @@ Expression evalNumericSum(TokenType op)(Location loc, Expression ne1, Expression
 		if(auto le2=cast(LiteralExp)me2.e1){
 			if(ne1.isDeterministic() && me2.e2==ne1){
 				auto a = make!op(loc, make(1), le2);
-				return make!(Tok!"·")(loc, a, ne1);
+				if(factorInnerOK!op(a) && soundCommonFactor!op(ne1)) return make!(Tok!"·")(loc, a, ne1);
 			}
 		}
 	}

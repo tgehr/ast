@@ -5496,7 +5496,7 @@ struct Fact{ // (`sides[0]=sides[1]`, or `sides[0]≠sides[1]` if `!equal`, or, 
 	bool equal;
 	enum Order:ubyte{ none, less, lessEqual } // (`less` implies `≠`, `lessEqual` does not; neither is `equal`)
 	Order order=Order.none;
-	bool aliasOnly=false; // (an equality that only the alias analysis uses, as the facts that are not equalities, not the comparisons of types, see `Scope.visibleEqualities`: of the variable of a `for` loop and the parameter of the function of the loop of `--remove-loops` that defines it, which may have another type, e.g., `!ℤ` for a loop that counts down, see `ast.semantic_.loopVariableFact`)
+	bool aliasOnly=false; // (an equality that only the alias analysis uses, as the facts that are not equalities, not the comparisons of types, see `Scope.visibleEqualities`: of the variable of a `for` loop and the parameter of the function of the loop of `--remove-loops` that defines it, which may have another type, e.g., `!ℤ` for a loop that counts down, see `ast.semantic_.loopVariableFact`, and of conditions that compare values of different types, e.g., `i=l` for `i:!ℤ` and `l:!ℕ`, see `ast.semantic_.conditionFacts`)
 }
 class BlockScope: NestedScope{
 	this(Scope parent,Annotation restriction_=Annotation.none,RestrictionCause restrictionCause_=RestrictionCause.init){

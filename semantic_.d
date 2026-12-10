@@ -4194,8 +4194,8 @@ Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the fac
 	}
 	auto c0=sides[0].asIntegerConstant(),c1=sides[1].asIntegerConstant();
 	if(c0&&c1) return null; // (no variable)
-	if(!c0&&!c1&&equal&&factAtomType(sides[0])!=factAtomType(sides[1])) return null; // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types; but an order or a difference of values holds whatever their types, e.g., `i<n` for `i:!ℤ` and `n:!ℕ`)
-	return [Fact(sides,equal,order)];
+	auto aliasOnly=!c0&&!c1&&equal&&factAtomType(sides[0])!=factAtomType(sides[1]); // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types: an equality only for the alias analysis, see `Fact.aliasOnly`, as an order or a difference of values, which hold whatever their types, e.g., `i<n` for `i:!ℤ` and `n:!ℕ`, or `i=l` for the variable `i` of a `for` loop that counts down, whose known value in the function of the loop of `--remove-loops` is a parameter of type `!ℤ`, see `ast.looplowering`)
+	return [Fact(sides,equal,order,aliasOnly)];
 }
 LoweredForRange forRangeShape(ForRange range){ // (how the function of a `for` loop over `range` of `--remove-loops` bounds its parameter for the loop variable, see `makeForCond` and `modMatchName` in `ast.looplowering`, without the names of its bounds)
 	LoweredForRange r;
@@ -4524,15 +4524,93 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 		low=ℚ(0);
 		foreach(m,c;p){
 			if(!m.length){ low=c; continue; }
-			if(c<0) return false;
-			for(size_t i=0;i<m.length;){
-				size_t j=i;
-				while(j<m.length&&m[j]==m[i]) j++;
-				if((j-i)%2&&!nonNegative(atoms[m[i]])) return false;
-				i=j;
-			}
+			if(c<0||!nonNegativeMonomial(m)) return false;
 		}
 		return true;
+	}
+	bool nonNegativeMonomial(Monomial m){ // (a product of atoms that are not negative and of squares)
+		for(size_t i=0;i<m.length;){
+			size_t j=i;
+			while(j<m.length&&m[j]==m[i]) j++;
+			if((j-i)%2&&!nonNegative(atoms[m[i]])) return false;
+			i=j;
+		}
+		return true;
+	}
+	bool implied(Polynomial d,ℚ need,Polynomial[] bounds){ // (the bounds `q≥0` and the monomials that are not negative, see `nonNegativeMonomial`, imply `d≥need`, where `d` has integer values: the Fourier–Motzkin elimination of the monomials, as independent rational variables, derives a contradiction from them and `need-1-d≥0`, e.g., `i<3` from `i<k` and `k≤2`, see `arithmeticallyOrdered`; only with the bounds that share monomials with `d`, also through other bounds; false if there are too many, see `maxBounds`)
+		enum maxBounds=64;
+		Polynomial goal;
+		if(need-ℚ(1)!=0) goal[Monomial.init]=need-ℚ(1);
+		add(goal,d,ℚ(-1));
+		Polynomial[] cs=[goal];
+		bool[Monomial] relevant;
+		foreach(m,_;goal) if(m.length) relevant[m]=true;
+		auto used=new bool[](bounds.length);
+		for(bool changed=true;changed;){
+			changed=false;
+			foreach(i,q;bounds){
+				if(used[i]||!q.byKey.any!(m=>m.length&&!!(m in relevant))) continue;
+				foreach(m,_;q) if(m.length) relevant[m]=true;
+				cs~=q;
+				used[i]=changed=true;
+			}
+		}
+		if(cs.length==1) return false; // (no bound shares a monomial with `d`, see `lowerBound`)
+		auto ms=relevant.keys;
+		sort!((a,b)=>cmp(a,b)<0)(ms); // (in a deterministic order)
+		foreach(m;ms) if(nonNegativeMonomial(m)){
+			Polynomial q;
+			q[m]=ℚ(1);
+			cs~=q;
+		}
+		if(cs.length>maxBounds) return false;
+		static bool samePolynomial(Polynomial p,Polynomial q){
+			if(p.length!=q.length) return false;
+			foreach(m,c;p){
+				auto e=m in q;
+				if(!e||!(*e==c)) return false;
+			}
+			return true;
+		}
+		auto eliminated=new bool[](ms.length);
+		for(;;){
+			foreach(q;cs) if(q.length==1&&Monomial.init in q&&q[Monomial.init]<0) return true; // (`c≥0` for `c<0`)
+			ptrdiff_t best=-1;
+			size_t bestCount;
+			foreach(k,m;ms){
+				if(eliminated[k]) continue;
+				size_t np=0,nn=0;
+				foreach(q;cs) if(auto c=m in q){ if(*c>0) np++; else nn++; }
+				if(!np&&!nn){ eliminated[k]=true; continue; }
+				auto count=cs.length-np-nn+np*nn;
+				if(best<0||count<bestCount){ best=k; bestCount=count; }
+			}
+			if(best<0||bestCount>maxBounds) return false;
+			eliminated[best]=true;
+			auto m=ms[best];
+			Polynomial[] next,pos,neg;
+			foreach(q;cs){
+				if(auto c=m in q){
+					if(*c>0) pos~=q;
+					else neg~=q;
+				}else next~=q;
+			}
+			foreach(p;pos) foreach(n;neg){
+				Polynomial r;
+				add(r,p,-n[m]);
+				add(r,n,p[m]);
+				Monomial rm;
+				if(!pivot(r,rm)){ // (a constant: `c≥0`)
+					if(r.length&&r[Monomial.init]<0) return true;
+					continue;
+				}
+				auto c=r[rm];
+				Polynomial t; // (normalized, to find duplicates)
+				add(t,r,ℚ(1)/(c<0?-c:c));
+				if(!next.any!(q=>samePolynomial(q,t))) next~=t;
+			}
+			cs=next;
+		}
 	}
 	static bool nonNegative(Expression e){
 		auto nt=e.type?isNumericTy(e.type):NumericType.none;
@@ -4635,6 +4713,7 @@ private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref Equ
 	auto need=ℚ(strict?1:0);
 	ℚ low;
 	if(ar.lowerBound(d,low)&&low>=need) return true;
+	Arithmetic.Polynomial[] bounds; // (`p-1≥0` for `less`, `p≥0` for `lessEqual`)
 	foreach(f;orders){
 		if(!f.order) continue;
 		auto p=ar.polynomial(f.sides[1],2); // (`p` is at least `0`, or `1` for `less`)
@@ -4644,8 +4723,10 @@ private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref Equ
 		auto r=d.dup;
 		Arithmetic.add(r,p,ℚ(-1));
 		if(ar.lowerBound(r,low)&&low+ℚ(f.order==Fact.Order.less?1:0)>=need) return true; // (`b-a=p+r≥low(p)+low(r)`)
+		if(f.order==Fact.Order.less) Arithmetic.add(p,[Arithmetic.Monomial.init:ℚ(1)],ℚ(-1));
+		bounds~=p;
 	}
-	return false;
+	return ar.implied(d,need,bounds); // (several facts, e.g., `i<3` from `i<k` and `k≤2`)
 }
 bool sameByArithmetic(Expression a,Expression b){ // (`a` and `b` are the same by the laws of arithmetic alone, e.g., `n+m` and `m+n`, without the known values of variables and facts, e.g., for joins, see `ast.type.VectorTy.combineTypesImpl`, as the facts of the branches do not hold where they merge)
 	EqualityContext ctx;
@@ -4659,7 +4740,7 @@ bool arithmeticallyEqual(Expression a,Expression b,ref EqualityContext ctx,Expre
 }
 private FactClasses factClasses(Scope sc,Fact[] facts){ // (of the facts visible at `sc`, which it keeps for the next comparisons there with the same facts, as the classes compare the expressions of the facts with each other, see `FactClasses.normalize`)
 	auto bs=cast(BlockScope)sc;
-	if(bs) if(auto c=cast(FactClasses)bs.factClasses) if(c.facts.length==facts.length&&zip(c.facts,facts).all!(p=>p[0].sides[0] is p[1].sides[0]&&p[0].sides[1] is p[1].sides[1]&&p[0].equal==p[1].equal&&p[0].order==p[1].order)) return c;
+	if(bs) if(auto c=cast(FactClasses)bs.factClasses) if(c.facts.length==facts.length&&zip(c.facts,facts).all!(p=>p[0].sides[0] is p[1].sides[0]&&p[0].sides[1] is p[1].sides[1]&&p[0].equal==p[1].equal&&p[0].order==p[1].order&&p[0].aliasOnly==p[1].aliasOnly)) return c;
 	auto r=new FactClasses(facts);
 	if(bs) bs.factClasses=r;
 	return r;
