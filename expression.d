@@ -2417,6 +2417,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
 		static if(op==Tok!":=") bool[] exitWitnessesCarried; // (the variables of `exitWitnesses` that the loop carries)
 		static if(op==Tok!":=") Expression[] exitTypes; // (the types in the body of the loop of the components of the left-hand side that mention `exitWitnesses`)
+		static if(op==Tok!":=") bool exitOpening; // (it opens an array after a loop whose exit facts mention its length, see `ast.semantic_.openExitArrays`: the fact that the witness is the length of the array relates the witness to those facts, see `ast.semantic_.openingFact`)
 		static if(op==Tok!"←") bool loopExit; // (of the values that the function of a lowered loop returns for the variables that it passes as `const`, whose new versions stand for those after the loop, see `ast.looplowering.linkLoweredVariables`)
 	}
 	static if(op==Tok!"→"){
@@ -2459,6 +2460,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 				r.exitWitnesses=exitWitnesses;
 				r.exitWitnessesCarried=exitWitnessesCarried;
 				r.exitTypes=exitTypes;
+				r.exitOpening=exitOpening;
 			}
 			static if(language==silq) static if(op==Tok!"←") r.loopExit=loopExit;
 			return r;
@@ -3185,6 +3187,7 @@ class WhileExp: Expression{
 	Expression cond;
 	CompoundExp bdy;
 	bool noSplit=false;
+	static if(language==silq) bool exitOpened=false; // (its analysis follows it with definitions that open the arrays whose lengths its exit facts mention, see `ast.semantic_.openExitArrays`, which a copy of the analyzed code has as well)
 	this(Expression cond,CompoundExp bdy){
 		this.cond=cond;
 		this.bdy=bdy;
@@ -3192,6 +3195,7 @@ class WhileExp: Expression{
 	override WhileExp copyImpl(CopyArgs args){
 		auto r=new WhileExp(cond.copy(args),bdy.copy(args));
 		r.noSplit=noSplit;
+		static if(language==silq) r.exitOpened=exitOpened;
 		return r;
 	}
 	override string toString(){ return _brk("while "~cond.toString()~bdy.toString()); }
@@ -3216,6 +3220,7 @@ class DoWhileExp: Expression{
 	Expression cond;
 	CompoundExp reset; // (without it, the variables defined by the body are forgotten implicitly before the next iteration)
 	bool noSplit=false;
+	static if(language==silq) bool exitOpened=false; // (see `WhileExp.exitOpened`)
 	this(CompoundExp bdy,Expression cond,CompoundExp reset){
 		this.bdy=bdy;
 		this.cond=cond;
@@ -3225,6 +3230,7 @@ class DoWhileExp: Expression{
 		auto r=new DoWhileExp(bdy.copy(args),cond.copy(args),reset?reset.copy(args):null);
 		r.noSplit=noSplit;
 		r.implicitReset=implicitReset;
+		static if(language==silq) r.exitOpened=exitOpened;
 		if(args.preserveSemantic) r.exitScope=args.mapScope?cast(BlockScope)args.mapScope(exitScope):exitScope;
 		return r;
 	}

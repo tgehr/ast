@@ -717,7 +717,10 @@ Expression getLowering(UNotExp une,ExpSemContext context){ return makeFunctionCa
 Expression getLowering(UBitNotExp ubne,ExpSemContext context){ return makeFunctionCall(OB.default_,"__bitnot",ubne,[ubne.e],ubne.loc,context); }
 
 Expression getLowering(AddExp ae,ExpSemContext context){ return makeFunctionCall(OB.default_,"__add",ae,[ae.e1,ae.e2],ae.loc,context); }
-Expression getLowering(SubExp se,ExpSemContext context){ return makeFunctionCall(OB.default_,"__sub",se,[se.e1,se.e2],se.loc,context); }
+Expression getLowering(SubExp se,ExpSemContext context){
+	static if(language==silq) if(se.type==ℕt(true)&&isSubtype(se.e1.type,ℕt(true))&&isSubtype(se.e2.type,ℕt(true))) return makeFunctionCall(OB.generic,"__nsub_Z_unchecked",se,[se.e1,se.e2],se.loc,context); // (a difference of natural numbers that is not negative, see `ast.semantic_.naturalDifference`)
+	return makeFunctionCall(OB.default_,"__sub",se,[se.e1,se.e2],se.loc,context);
+}
 Expression getLowering(NSubExp nse,ExpSemContext context){ return makeFunctionCall(OB.nsub,"__nsub",nse,[nse.e1,nse.e2],nse.loc,context); }
 
 Expression getLowering(MulExp me,ExpSemContext context){ return makeFunctionCall(OB.mul,"__mul",me,[me.e1,me.e2],me.loc,context); }

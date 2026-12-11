@@ -1987,6 +1987,10 @@ struct LastUses{
 			import ast.semantic_:typeForDecl;
 			auto type=typeForDecl(lastUse.decl);
 			if(type&&type.isClassical) lastUse.dep=Dependency(false);
+			else static if(language==silq){
+				import ast.semantic_:classicalUnderFacts;
+				if(lastUse.kind==LastUse.Kind.synthesizedForget&&classicalUnderFacts(type,lastUse.scope_)) lastUse.dep=Dependency(false); // (its value has no quantum components, e.g., `x:𝔹^n` in the branch of `if n=0`, see `Scope.canForget`)
+			}
 		}
 		assert(lastUse.kind!=LastUse.kind.synthesizedForget||!lastUse.dep.isTop||lastUse.decl.isSemError());
 		noteMentions(lastUse,lastUse.dep);

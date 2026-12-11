@@ -3077,6 +3077,12 @@ abstract class Scope{
 		}
 		return !forceHere&&lastUses.canForget(decl,true,false)||dsc.dependencies.canForget(decl);
 	}
+	final bool forgettableUnderFacts(Declaration decl){ // (a variable whose type the facts visible here make classical, e.g., `x:𝔹^n` in the branch of `if n=0`: it can be forgotten where it is not consumed, as can a `forget` that the program states, without an uncomputation, see `ast.semantic_.classicalUnderFacts`; its uses still consume it, rather than reading it with an implicit `dup`)
+		static if(language==silq){
+			import ast.semantic_:typeForDecl,classicalUnderFacts;
+			return !decl.isSemError()&&classicalUnderFacts(typeForDecl(decl),this);
+		}else return false;
+	}
 	final bool canRecompute(Declaration decl){
 		if(decl.isSemError()) return false;
 		return canForget(decl,true);
@@ -3110,7 +3116,7 @@ abstract class Scope{
 			return true;
 		}
 		if(!canSplit(decl)) return false;
-		if(canForget(decl)){
+		if(canForget(decl)||forgettableUnderFacts(decl)){
 			decl=split(decl,null);
 			assert(decl.scope_ is this);
 			static if(is(T==Scope)) if(cause.forgottenVars.canFind(decl)) return true; // (e.g., `const` locals are forgotten before merging; a `return` forgets each variable once)

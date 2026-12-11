@@ -1338,6 +1338,53 @@ Expression openedAsArray(Expression rhs,bool openedArray,ExpSemContext context){
 	return expressionSemantic(tae,context);
 }
 static if(language==silq)
+private void openingFact(DefineExp be,Scope sc){ // (the witness of the length of an array that a definition after a loop opens is its length, e.g., `n₍₁₎=x.length` for the version of `x` after `while x.length≠n { … }`, which relates it to the facts after the loop, see `openExitArrays`, also in a copy of the analyzed code, whose facts after the loop mention the version that it opens)
+	auto bs=cast(BlockScope)sc;
+	auto rhs=cast(Identifier)be.e2;
+	if(!bs||!rhs||!rhs.meaning||!be.witnesses.length||!cast(ArrayTy)be.opened[be.witnesses.length-1]) return;
+	Expression.CopyArgs cargs={preserveSemantic: true};
+	auto base=cast(Identifier)rhs.copy(cargs);
+	if(!base) return;
+	base.constLookup=true;
+	auto len=new FieldExp(base,new Identifier(Id.s!"length"));
+	len.loc=rhs.loc;
+	len.type=ℕt(true);
+	len.setSemCompleted();
+	auto a=factAtom(len);
+	if(!a) return;
+	bs.facts~=Fact([cast(Expression)witnessUse(be.witnesses[$-1],sc),a],true);
+}
+static if(language==silq)
+Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFacts,Scope sc,ref StmFlags flags,bool resetConst){ // (the variables that are arrays after the loop and whose lengths the facts after it mention are opened by definitions `x:=x`, see `opensArray`, so that the facts relate the witnesses of their lengths to other values, e.g., `n₍₁₎=n` for `x:𝔹^n₍₁₎` after `while x.length≠n { x~=[H(0)]; }`, see `openingFact`; not again for a copy of the analyzed code, which has those definitions, see `WhileExp.exitOpened`)
+	if(loop.exitOpened||!exitFacts.facts.length||result.isSemError()||definitelyReturns(result)) return result;
+	Declaration[] opened;
+	foreach(f;exitFacts.facts) foreach(side;f.sides) foreach(x;side.subexpressions){
+		auto fe=cast(FieldExp)x;
+		if(!fe||fe.f.meaning||fe.f.name!="length") continue;
+		auto id=cast(Identifier)fe.e;
+		if(!id||!id.meaning||id.meaning !in exitFacts.exitVersions||!id.meaning.name) continue;
+		auto cur=sc.rnsymtab.get(id.meaning.getId,null);
+		if(!cur||cast(DeadDecl)cur||cur.isSemError()||opened.canFind(cur)||!cast(VarDecl)cur||!cast(ArrayTy)typeForDecl(cur)) continue;
+		if(!cur.scope_||cur.scope_.getFunction() !is sc.getFunction()||sc.isConst(cur)||!sc.canSplit(cur)) continue;
+		opened~=cur;
+	}
+	if(!opened.length) return result;
+	loop.exitOpened=true;
+	auto r=new CompoundExp([result]);
+	r.loc=result.loc;
+	foreach(d;opened){
+		auto lhs=new Identifier(d.getName),rhs=new Identifier(d.getName);
+		lhs.loc=rhs.loc=d.loc; // (where the diagnostics about the variable after the loop point to, e.g., that it is not consumed)
+		auto de=mk!DefineExp(d.loc,lhs,rhs);
+		de.exitOpening=true;
+		r.s~=statementSemantic(de,sc,flags,resetConst);
+	}
+	foreach(x;r.s) propErr(x,r);
+	r.type=unit;
+	if(!r.isSemError()) r.setSemCompleted();
+	return r;
+}
+static if(language==silq)
 bool opensArray(Expression lhs,Scope sc){ // (a local variable that a definition or an assignment of an array gives the type of a vector whose length is a witness, as for a value of `⋃[n:!ℕ]. τ^n`, see `declareWitnesses`)
 	auto id=cast(Identifier)lhs;
 	return id&&!id.implicitDup&&sc.getFunction();
@@ -3428,6 +3475,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		result=lowerLoop(we,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is we,state.earlierScopes);
+	static if(language==silq) result=openExitArrays(we,result,exitFacts,sc,flags,resetConst);
 	static if(language==silq) exitFacts.add(we,result,sc);
 	return result;
 }
@@ -3676,6 +3724,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 		result=lowerLoop(dw,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is dw,state.earlierScopes);
+	static if(language==silq) result=openExitArrays(dw,result,exitFacts,sc,flags,resetConst);
 	static if(language==silq) exitFacts.add(dw,result,sc);
 	return result;
 }
@@ -4203,7 +4252,10 @@ Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the fac
 	auto c0=sides[0].asIntegerConstant(),c1=sides[1].asIntegerConstant();
 	if(c0&&c1) return null; // (no variable)
 	auto aliasOnly=!c0&&!c1&&equal&&factAtomType(sides[0])!=factAtomType(sides[1]); // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types: an equality only for the alias analysis, see `Fact.aliasOnly`, as an order or a difference of values, which hold whatever their types, e.g., `i<n` for `i:!ℤ` and `n:!ℕ`, or `i=l` for the variable `i` of a `for` loop that counts down, whose known value in the function of the loop of `--remove-loops` is a parameter of type `!ℤ`, see `ast.looplowering`)
-	return [Fact(sides,equal,order,aliasOnly)];
+	auto r=[Fact(sides,equal,order,aliasOnly)];
+	if(!equal&&!order) foreach(k;0..2) if(auto c=k?c1:c0) if(c.get()==0&&isSubtype(factAtomType(sides[1-k]),ℕt(true))) r~=Fact([sides[k],sides[1-k]],false,Fact.Order.less); // (a natural number other than `0` is positive, e.g., `0<n` for `n≠0` in the `else` branch of `if n=0`, which orders `1` and `n`, see `naturalDifference`)
+	if(order&&!c0&&c1&&isSubtype(factAtomType(sides[0]),ℕt(true))) if(c1.get()==(order==Fact.Order.less?1:0)) r~=Fact([sides[0],makeIntConstant(ℤ(0),sides[1].type)],true); // (a natural number that is not positive is `0`, e.g., `n=0` for `n<1` or in the `else` branch of `if n>0`, which makes `𝔹^n` a unit type, see `classicalUnderFacts`)
+	return r;
 }
 LoweredForRange forRangeShape(ForRange range){ // (how the function of a `for` loop over `range` of `--remove-loops` bounds its parameter for the loop variable, see `makeForCond` and `modMatchName` in `ast.looplowering`, without the names of its bounds)
 	LoweredForRange r;
@@ -4789,6 +4841,28 @@ Expression rescope(Expression t,Scope sc){ // (`t` with the uses of the variable
 		return kv&&kv.freeIdentifiers.any!(x=>x.meaning&&(classes.classOfDecl(x.meaning)>=0||classes.mentionedInClass(x.meaning)));
 	}
 	return withScope(t,sc,(Identifier id)=>id.scope_ !is sc&&related(id.meaning));
+}
+static if(language==silq)
+bool classicalUnderFacts(Expression type,Scope sc){ // (a type that the facts visible at `sc` make classical by the constants that they equate variables to, e.g., the unit type `𝔹^n` in the branch of `if n=0`: a value of it has no quantum components, so that a variable of it can be forgotten without an uncomputation, see `Scope.canForget`, and the code generator deallocates its empty register)
+	if(!type||!sc||!type.isSemCompleted()||type.isSemError()||type.isClassical()) return false;
+	foreach(x;type.subexpressions) if(cast(LambdaExp)x||cast(LetExp)x||cast(FunctionDef)x) return false; // (as for `withScope`)
+	auto facts=sc.visibleEqualities();
+	if(!facts.length) return false;
+	auto classes=factClasses(sc,facts);
+	MapSX!(Id,Expression) subst;
+	MapSX!(Id,Declaration) meanings;
+	SetX!Id other;
+	foreach(id;type.freeIdentifiers){
+		if(!id.meaning){ other.insert(id.id); continue; }
+		if(auto p=meanings.getPtr(id.id)){ if(*p !is id.meaning) other.insert(id.id); }
+		else meanings[id.id]=id.meaning;
+		if(id.id in subst) continue;
+		if(auto r=classes.representative(id.meaning,sc,id.loc)) if(r.asIntegerConstant()) subst[id.id]=r;
+	}
+	foreach(x;other) subst.remove(x);
+	if(!subst.length) return false;
+	auto t=type.substitute(subst).eval();
+	return t.isSemCompleted()&&t.isClassical();
 }
 private bool scopedFacts(Scope s,Scope target){ // (facts visible at `s` that are not visible at `target`, which encloses it, and equate values, see `factScope`)
 	for(;s&&s !is target;s=s.parentScope()){
@@ -7115,6 +7189,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 			static if(language==silq) if(!be.e2.isSemError()&&(cast(UnionTy)lhsType||cast(ArrayTy)lhsType)&&!(cast(Identifier)be.e1&&(cast(Identifier)be.e1).byRef)){ // (not a variable that stands for a component, which keeps its type, e.g., during the update of the component, see `buildIndexReplacements`)
 				if(be.exitWitnesses.length&&!be.witnessNames.length) bindExitWitnesses(be,lhsType);
 				lhsType=openUnions(be.e1,be.e2,be.witnesses,be.opened,be.witnessNames,lhsType,sc,be.carriedWitnesses);
+				if(be.exitOpening) openingFact(be,sc);
 				if(lhsType !is be.e2.type) initializer=null;
 			}
 			auto dcontext=defineLhsContext(context,be.e2.isSemError(),lhsType,initializer);
@@ -11137,7 +11212,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 				static if(language==silq) sc.pinTypeMentions(meaning); // (the variables that its type mentions are live up to here)
 				Dependency atSplit;
 				imported!"ast.lastuse".LastUse split;
-				bool forgettable=nmeaning&&sc.dependencyTracked(meaning)&&sc.canForget(meaning,true);
+				bool forgettable=nmeaning&&(sc.dependencyTracked(meaning)&&sc.canForget(meaning,true)||sc.forgettableUnderFacts(meaning));
 				bool uncomputedAtSplit=nmeaning&&!forgettable&&sc.dependencyTracked(meaning)&&sc.lastUses.dependencyAtSplit(meaning,sc,atSplit,split); // (not used since it was split from a version outside a conditional, before a branch consumed what it depends on)
 				if(uncomputedAtSplit&&split.scope_ !is sc){
 					auto nsc=cast(NestedScope)split.scope_;
@@ -13134,6 +13209,7 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 	}
 	static if(language==silq) e.type = determineType(unfoldTypeVariables(e1.type), unfoldTypeVariables(e2.type)); // (as for unary operators)
 	else e.type = determineType(e1.type, e2.type);
+	static if(language==silq) if(cast(SubExp)e&&naturalDifference(e1,e2,e.type,sc)) e.type=ℕt(true);
 	if(!e.type){
 		sc.error(format("incompatible types `%s` and `%s` for %s",e1.type,e2.type,name),e.loc);
 		explainIncompatibleOperands(sc,e1,e2,name);
@@ -13144,6 +13220,11 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 	return e;
 }
 
+static if(language==silq)
+private bool naturalDifference(Expression e1,Expression e2,Expression type,Scope sc){ // (the difference of classical natural numbers that are ordered, a natural number as well, e.g., `n-1` in the `else` branch of `if n=0`, by the facts there, see `BlockScope.facts`, or by the laws of arithmetic, e.g., `(n+1)-1`)
+	if(!type||type!=ℤt(true)||!isSubtype(e1.type,ℕt(true))||!isSubtype(e2.type,ℕt(true))) return false;
+	return factsOrdered(e2,e1,false,sc);
+}
 private template binaryOperator(T,string name_,alias type_){ // (a binary operator: the kind of expression, how diagnostics call it, and the type of its result for the types of its operands)
 	alias Exp=T;
 	enum name=name_;
