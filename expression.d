@@ -3952,7 +3952,7 @@ class VectorForExp: Expression{
 		if(!ret||!ret.e) return null;
 		return stmts;
 	}
-	private Expression analyzedElement(){ // (the element expression of the synthesized function)
+	Expression analyzedElement(){ // (the element expression of the synthesized function)
 		auto stmts=analyzedStatements();
 		if(!stmts.length) return null;
 		if(stmts.length==2){ // (element pattern)

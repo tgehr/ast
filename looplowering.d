@@ -4428,6 +4428,26 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 }
 
 static if(language==silq)
+private FunctionDef analyzedClosure(Expression e){ // (the analyzed function of a closure whose body the copy of a loop copies: a lambda, see `LambdaExp.copyImpl` with `analyzedLambdas`, a nested `def`, or the function of the elements of a vector comprehension, see `VectorForExp.copyImpl`)
+	FunctionDef fd=null;
+	if(auto le=cast(LambdaExp)e){ if(le.isSemCompleted()) fd=le.fd; }
+	else if(auto d=cast(FunctionDef)e) fd=d;
+	else if(auto vfe=cast(VectorForExp)e){ if(vfe.fd&&vfe.analyzedElement()) fd=vfe.fd; }
+	if(!fd||!fd.body_||!fd.isSemCompleted()) return null;
+	return fd;
+}
+static if(language==silq)
+private void visitWithClosures(Expression e,scope void delegate(Expression) dg,bool analyzed=true){ // (`visitStm`, also within the bodies of closures, see `analyzedClosure`; with `analyzed`, only analyzed ones, otherwise also those of a copy that is not analyzed yet)
+	visitStm(e,(Expression x){
+		dg(x);
+		if(auto vfe=cast(VectorForExp)x){
+			if(analyzedClosure(vfe)) visitWithClosures(vfe.analyzedElement(),dg,analyzed);
+		}else if(auto fd=analyzed?analyzedClosure(x):cast(LambdaExp)x?(cast(LambdaExp)x).fd:cast(FunctionDef)x){
+			if(fd.body_) visitWithClosures(fd.body_,dg,analyzed);
+		}
+	});
+}
+static if(language==silq)
 private bool replacedAggregate(Identifier id,Scope sc){ // (an aggregate of the function that contains the loop whose components are being replaced, but not one that it captures, e.g., `x` for `λ(){ for i in 1..4 { t⊕=x[i]; } }` in `with u:=H(x[0]){ … }`, which the function of the loop captures as well, see `ast.semantic_.captureComponentAggregate`)
 	return id.meaning&&id.meaning.name&&id.meaning.scope_&&id.meaning.scope_.getFunction() is sc.getFunction()&&sc.versionComponentReplacements(id.meaning).length;
 }
@@ -4474,7 +4494,13 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		if(auto id=cast(Identifier)x) if(!id.constLookup&&!id.implicitDup) changed.insert(varName(id));
 		if(auto fe=cast(ForExp)x) if(fe.var) changed.insert(fe.var.id);
 	});
-	bool fixedIndex(Expression index){ return index.type&&index.type.isClassical()&&index.isDeterministic()&&!index.freeIdentifiers.any!(id=>varName(id) in changed); }
+	FunctionDef[] closures; // (in the loop, whose accesses are borrowed as well, see `walk`: their own variables change with each call, e.g., `j` in `λ(j:!ℕ)qfree⇒dup(x[j])` or `[dup(x[j]) for j in 1..3]`)
+	visitWithClosures(loop,(Expression x){ if(auto fd=analyzedClosure(x)) closures~=fd; });
+	bool closureVariable(Declaration d){
+		auto f=d&&d.scope_?d.scope_.getFunction():null;
+		return f&&closures.any!(c=>c is f);
+	}
+	bool fixedIndex(Expression index){ return index.type&&index.type.isClassical()&&index.isDeterministic()&&!index.freeIdentifiers.any!(id=>varName(id) in changed||closureVariable(id.meaning)); }
 	bool fixedBound(Expression b){ // (also a bound through slices, e.g., `1+0` for `x[1..4][0..2]`, see `componentThroughSlices`)
 		if(!b.type) if(auto ae=cast(AddExp)b) return fixedBound(ae.e1)&&fixedBound(ae.e2);
 		return fixedIndex(b);
@@ -4484,14 +4510,16 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	Expression[][] accessElems; // (the components that those nodes access: the elements of `accesses`, except for a component through slices within a borrowed slice, e.g., `x[0+i]` within `x[0..2]` for `x[0..2][i]:=X(x[0..2][i])`, see `IndexExp.throughSlices`)
 	Expression[] checks; // (the bounds that the accesses through slices check and their borrowed components do not, e.g., `i<3-1` for `x[1..3][i]`, unless guaranteed)
 	WithExp[] isIndicesWiths;
-	ForExp[] forLoops; // (around the expression that `walk` visits, within the loop or the loop itself)
-	bool bad=false;
+	Q!(Declaration,ForExp)[] forLoops; // (around the expression that `walk` visits, within the loop or the loop itself, with their variables; also vector comprehensions, whose variables are the parameters of their functions)
+	bool bad=false,lambdas=false;
+	int closureDepth=0;
 	SliceExp loopRange(Expression node,Expression agg,Expression length){ // (for an index that is the variable of a `for` loop over a range whose bounds do not change within the loop: the slice of the values of the loop variable, if the bounds keep it within the aggregate, e.g., `x[0..2]` for `x[i]` in `for i in 0..2 { … }`, which the facts of the loop variable set apart from the borrowed components, see `ast.semantic_.forRangeFacts`)
 		auto ie=cast(IndexExp)node;
 		auto id=ie?cast(Identifier)unwrap(ie.a):null;
 		if(!id||!id.meaning||!length) return null;
-		foreach_reverse(fe;forLoops){
-			if(!fe.loopVar||id.meaning.canonicalSource !is fe.loopVar.canonicalSource) continue;
+		foreach_reverse(lv;forLoops){
+			auto fe=lv[1];
+			if(!lv[0]||id.meaning.canonicalSource !is lv[0].canonicalSource) continue;
 			auto r=fe.aggr.isRange;
 			if(!r||!r.left.type||!r.right.type||!isSubtype(r.left.type,ℕt(true))||!isSubtype(r.right.type,ℕt(true))||!fixedIndex(r.left)||!fixedIndex(r.right)) return null;
 			auto shape=forRangeShape(r);
@@ -4521,6 +4549,10 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	}
 	void walk(Expression e){
 		if(!e||bad) return;
+		if(closureDepth&&(isLoopStatement(e)||cast(CompoundExp)e&&(cast(CompoundExp)e).lowersLoop)){ // (a loop within a closure that accesses the aggregate is not supported, as with `--remove-loops`, the analysis of the closure lowers it, also within the body of the loop, see `insideLoopBody`)
+			visitWithClosures(e,(Expression y){ if(isAggregate(y)) bad=true; });
+			if(bad) return;
+		}
 		if(cast(IndexExp)e||cast(SliceExp)e){ // (an index, or a slice, borrowed as an index, e.g., `x[1..3]`, or the component that it slices if its bounds change, e.g., `x[1]` for `x[1][0..i]`; through slices as the component that it accesses, e.g., `x[1+0]` for `x[1..3][0]`)
 			Expression[] chain; // (the indices and slices from the aggregate outward)
 			Expression base=e;
@@ -4620,6 +4652,26 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 			isIndicesWiths~=we;
 			return;
 		}
+		if(auto vfe=cast(VectorForExp)e) if(vfe.fd&&analyzedClosure(vfe)){ // (the accesses of the element, which the copy of the comprehension copies, see `VectorForExp.copyImpl`, also within the range of its variable, e.g., `x[1..3]` for `x[j]` in `[dup(x[j]) for j in 1..3]`)
+			if(auto r=vfe.fe.aggr.isRange){
+				walk(r.left);
+				walk(r.step);
+				walk(r.right);
+			}else if(auto c=vfe.fe.aggr.isContainer) walk(c.e);
+			forLoops~=q(cast(Declaration)vfe.fd.params[0],vfe.fe);
+			closureDepth++;
+			walk(vfe.analyzedElement());
+			closureDepth--;
+			forLoops=forLoops[0..$-1];
+			return;
+		}
+		if(auto fd=analyzedClosure(e)) if(!cast(VectorForExp)e){ // (the accesses of a closure, which the copy of the loop copies from the analyzed definition, see `analyzedLambdas` below: also borrowed, e.g., `x[i]` in `λ()qfree⇒dup(x[i])`)
+			if(cast(LambdaExp)e) lambdas=true;
+			closureDepth++;
+			walk(fd.body_);
+			closureDepth--;
+			return;
+		}
 		if(auto fd=cast(FunctionDef)e){
 			foreach(decl;fd.capturedDecls) foreach(id;fd.captures[decl]) walk(id);
 			return;
@@ -4630,7 +4682,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 				walk(r.step);
 				walk(r.right);
 			}else if(auto c=fe.aggr.isContainer) walk(c.e);
-			forLoops~=fe;
+			forLoops~=q(cast(Declaration)fe.loopVar,fe);
 			walk(fe.bdy);
 			forLoops=forLoops[0..$-1];
 			return;
@@ -4755,6 +4807,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	auto loc=loop.loc;
 	T at(T)(T e){ e.loc=loc; return e; }
 	Expression.CopyArgs cargs;
+	cargs.analyzedLambdas=lambdas; // (the accesses of their analyzed definitions are replaced, see `walk`)
 	cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
 		if(cast(IndexExp)e||cast(SliceExp)e) if(auto i=cast(const(void)*)e in componentOf){
 			Expression id=mk!Identifier(e.loc,components[*i].name);
@@ -4781,7 +4834,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	};
 	auto nloop=loop.copy(cargs);
 	bool remains=false;
-	visitStm(nloop,(Expression x){ if(auto id=cast(Identifier)x) if(id.id in aggregates) remains=true; });
+	visitWithClosures(nloop,(Expression x){ if(auto id=cast(Identifier)x) if(id.id in aggregates) remains=true; },false);
 	if(remains) return fail();
 	if(unsupported) return null;
 	Expression[] borrows;

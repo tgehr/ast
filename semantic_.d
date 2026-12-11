@@ -4963,17 +4963,16 @@ Fact[] branchFacts(IteExp ite,bool polarity,Scope sc){ // (of a branch of `ite`,
 	}
 	return r;
 }
-Fact[] rebasedFacts(Fact[] facts,Scope sc,scope bool delegate(Declaration) which){ // (`facts` with uses of the current versions at `sc` of the same names instead of the uses of the versions that `which` selects, e.g., the versions after a loop that its lowering by `--remove-loops` defines anew, see `loopExitFacts`; not those that mention a variable that `sc` does not have)
+Fact[] rebasedFacts(Fact[] facts,Scope sc,scope bool delegate(Declaration) which){ // (`facts` with uses at `sc` of the current versions there of the same names instead of the uses of the versions that `which` selects, e.g., the versions after a loop that its lowering by `--remove-loops` defines anew, see `loopExitFacts`, also of versions that are current, whose uses in the condition of a `do`-`while` loop are in its body, where they stand for other variables, see `sameLoopContexts`; not those that mention a variable that `sc` does not have)
 	Fact[] r;
 	foreach(f;facts){
-		MapSX!(Id,Expression) subst;
+		MapX!(Declaration,Identifier) subst; // (by declaration: uses of other versions of the same names stay, e.g., of `n` before the loop in `n=n₀+5` after `while n≠m+5 { n+=1; }` where `m` has the known value `n₀`)
 		bool ok=true;
 		foreach(side;f.sides) foreach(id;side.freeIdentifiers){
 			auto d=id.meaning;
-			if(!d||d.isToplevelDeclaration()||!which(d)) continue;
+			if(!d||d.isToplevelDeclaration()||!which(d)||d in subst) continue;
 			auto c=d.name?sc.rnsymtab.get(d.getId,null):null;
 			if(!c||cast(DeadDecl)c){ ok=false; break; }
-			if(c is d) continue;
 			auto nid=new Identifier(c.getId);
 			nid.loc=id.loc;
 			nid.meaning=c;
@@ -4982,12 +4981,22 @@ Fact[] rebasedFacts(Fact[] facts,Scope sc,scope bool delegate(Declaration) which
 			nid.constLookup=true;
 			if(!nid.type){ ok=false; break; }
 			nid.setSemCompleted();
-			if(auto q=subst.getPtr(id.id)){ if((cast(Identifier)*q).meaning !is c){ ok=false; break; } }
-			else subst[id.id]=nid;
+			subst[d]=nid;
 		}
 		if(!ok) continue;
 		if(!subst.length){ r~=f; continue; }
-		Expression[2] sides=[f.sides[0].substitute(subst),f.sides[1].substitute(subst)];
+		Expression rebased(Expression side){
+			Expression.CopyArgs cargs={preserveSemantic: true};
+			cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
+				if(auto id=cast(Identifier)e) if(id.meaning) if(auto nid=subst.get(id.meaning,null)){
+					Expression.CopyArgs nargs={preserveSemantic: true};
+					return cast(Expression)nid.copy(nargs);
+				}
+				return null;
+			};
+			return side.copy(cargs).eval();
+		}
+		Expression[2] sides=[rebased(f.sides[0]),rebased(f.sides[1])];
 		r~=Fact(sides,f.equal,f.order,f.aliasOnly);
 	}
 	return r;
