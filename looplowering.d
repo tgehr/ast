@@ -4513,6 +4513,8 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	Q!(Declaration,ForExp)[] forLoops; // (around the expression that `walk` visits, within the loop or the loop itself, with their variables; also vector comprehensions, whose variables are the parameters of their functions)
 	bool bad=false,lambdas=false;
 	int closureDepth=0;
+	Expression closureLoop=null; // (the loop within a closure that `walk` visits, see there)
+	bool[const(void)*] loweredInClosures; // (the lowered loops within closures, which the copy replaces by copies of the loops that they lower, see `walk`)
 	SliceExp loopRange(Expression node,Expression agg,Expression length){ // (for an index that is the variable of a `for` loop over a range whose bounds do not change within the loop: the slice of the values of the loop variable, if the bounds keep it within the aggregate, e.g., `x[0..2]` for `x[i]` in `for i in 0..2 { … }`, which the facts of the loop variable set apart from the borrowed components, see `ast.semantic_.forRangeFacts`)
 		auto ie=cast(IndexExp)node;
 		auto id=ie?cast(Identifier)unwrap(ie.a):null;
@@ -4549,9 +4551,26 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	}
 	void walk(Expression e){
 		if(!e||bad) return;
-		if(closureDepth&&(isLoopStatement(e)||cast(CompoundExp)e&&(cast(CompoundExp)e).lowersLoop)){ // (a loop within a closure that accesses the aggregate is not supported, as with `--remove-loops`, the analysis of the closure lowers it, also within the body of the loop, see `insideLoopBody`)
-			visitWithClosures(e,(Expression y){ if(isAggregate(y)) bad=true; });
-			if(bad) return;
+		if(closureDepth&&e !is closureLoop){ // (a loop within a closure that accesses the aggregate: with `--remove-loops`, the analysis of the closure lowers it already, also within the body of the loop, see `insideLoopBody`, so its accesses are borrowed as those of the loop that the lowering lowers, which the copy copies instead, see `loweredInClosures`; only a `for` or a `repeat` loop without a `return`, which `lowerLoop` marks so: the lowering of a `while` or a `do`-`while` loop can take the code after it, which its copy would not have, see `lowerLoopImpl`)
+			Expression stm=null;
+			if(isLoopStatement(e)) stm=e;
+			else if(auto ce=cast(CompoundExp)e) if(ce.lowersLoop) stm=ce.loweredFrom?ce.loweredFrom:e;
+			if(stm){
+				bool mentions=false;
+				visitWithClosures(e,(Expression y){ if(isAggregate(y)) mentions=true; });
+				if(mentions){
+					if(!(cast(ForExp)stm||cast(RepeatExp)stm)||containsReturn(stm)){
+						bad=true;
+						return;
+					}
+					if(stm !is e) loweredInClosures[cast(const(void)*)e]=true;
+					auto prev=closureLoop;
+					closureLoop=stm;
+					walk(stm);
+					closureLoop=prev;
+					return;
+				}
+			}
 		}
 		if(cast(IndexExp)e||cast(SliceExp)e){ // (an index, or a slice, borrowed as an index, e.g., `x[1..3]`, or the component that it slices if its bounds change, e.g., `x[1]` for `x[1][0..i]`; through slices as the component that it accesses, e.g., `x[1+0]` for `x[1..3][0]`)
 			Expression[] chain; // (the indices and slices from the aggregate outward)
@@ -4809,6 +4828,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	Expression.CopyArgs cargs;
 	cargs.analyzedLambdas=lambdas; // (the accesses of their analyzed definitions are replaced, see `walk`)
 	cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
+		if(auto ce=cast(CompoundExp)e) if(cast(const(void)*)ce in loweredInClosures) return ce.loweredFrom.copy(args); // (lowered again in the copy, see `walk`)
 		if(cast(IndexExp)e||cast(SliceExp)e) if(auto i=cast(const(void)*)e in componentOf){
 			Expression id=mk!Identifier(e.loc,components[*i].name);
 			if(auto l=cast(const(void)*)e in offsetOf){ // (relative to the lower bound of the borrowed slice)
