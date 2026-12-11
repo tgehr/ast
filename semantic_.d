@@ -1555,30 +1555,39 @@ Expression expressionSemanticImpl(OpenExp oe,ExpSemContext context){
 	return oe;
 }
 static if(language==silq)
-Expression witnessParts(Expression e,ExpSemContext context,Id name){ // (the parts of a classical argument for a dependent parameter that are not `qfree` or consume variables: each is opened into a witness, a `const` local with its value, which the type of the call mentions instead, so that the value has an identity, e.g., `!ℕ^(1+n₍₁₎)` for `vector(1+measure(H(0)),2)`; the operations around them are `qfree`, so they are kept; not the parts that only some paths evaluate, e.g., the second operand of `&&`)
+Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression whole=null){ // (the parts of a classical argument for a dependent parameter that are not `qfree` or consume variables: each is opened into a witness, a `const` local with its value, which the type of the call mentions instead, so that the value has an identity, e.g., `!ℕ^(1+n₍₁₎)` for `vector(1+measure(H(0)),2)`; the operations around them are `qfree`, so they are kept; not the parts that only some paths evaluate, e.g., the second operand of `&&`; also the parts that read variables that the argument consumes, `whole`, e.g., `k` in `vector(k+(λ(){ return move(k); })(),0:𝔹)`, as the type cannot mention them after the call)
 	if(!e.isSemCompleted()||!e.type||!e.type.isClassical()) return e;
 	if(auto oe=cast(OpenExp)e) if(oe.scalar&&oe.witnesses.length) return e; // (a copy of an analyzed argument, whose witness the copy reuses, see `OpenExp.witnessNames`)
 	auto sc=context.sc;
-	bool consumes=false; // (as for the check of the argument, see `checkArg`)
-	foreach(id;e.freeVars) if(id.meaning&&!id.constLookup&&!id.implicitDup&&!(isUnionWitness(id.meaning)&&id.meaning.scope_&&id.meaning.scope_ !is sc&&id.meaning.scope_.isNestedIn(sc))) consumes=true;
-	if(e.isQfree()&&!consumes) return e;
+	bool consuming(Identifier id){ // (as for the check of the argument, see `checkArg`)
+		return id.meaning&&!id.constLookup&&!id.implicitDup&&!(isUnionWitness(id.meaning)&&id.meaning.scope_&&id.meaning.scope_ !is sc&&id.meaning.scope_.isNestedIn(sc));
+	}
+	bool consumes=false;
+	foreach(id;e.freeVars) if(consuming(id)) consumes=true;
+	bool readsConsumed(){
+		if(!whole) return false;
+		foreach(id;e.freeVars) if(id.meaning) foreach(c;whole.freeVars) if(consuming(c)&&c.meaning.canonicalSource is id.meaning.canonicalSource) return true;
+		return false;
+	}
+	if(e.isQfree()&&!consumes&&!readsConsumed()) return e;
+	if(!whole) whole=e;
 	if(!cast(ALogicExp)e){
 		if(e.isSemEvaluated()) e.setSemForceCompleted(); // (its evaluation mentions the witnesses of its parts, see `OpenExp.evalImpl`)
 		if(auto be=cast(ABinaryExp)e){
-			be.e1=witnessParts(be.e1,context,name);
-			be.e2=witnessParts(be.e2,context,name);
+			be.e1=witnessParts(be.e1,context,name,whole);
+			be.e2=witnessParts(be.e2,context,name,whole);
 			return be;
 		}
 		if(auto ue=cast(AUnaryExp)e){
-			ue.e=witnessParts(ue.e,context,name);
+			ue.e=witnessParts(ue.e,context,name,whole);
 			return ue;
 		}
 		if(auto tpl=cast(TupleExp)e){
-			foreach(ref x;tpl.e) x=witnessParts(x,context,name);
+			foreach(ref x;tpl.e) x=witnessParts(x,context,name,whole);
 			return tpl;
 		}
 		if(auto tae=cast(TypeAnnotationExp)e){
-			tae.e=witnessParts(tae.e,context,name);
+			tae.e=witnessParts(tae.e,context,name,whole);
 			return tae;
 		}
 	}

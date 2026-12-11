@@ -455,6 +455,7 @@ class FunctionDef: FixedPointDeclaration{
 		if(keepsMeanings){ // (identifiers with preserved meanings are not looked up again)
 			import ast.substitute: computeCapturesFromBody;
 			computeCapturesFromBody(r);
+			static if(language==silq) r.typeofMentions=typeofMentions.dup;
 		}
 		return r;
 	}
@@ -498,6 +499,7 @@ class FunctionDef: FixedPointDeclaration{
 		bool captureReanalysis=false;
 		Scope typeBoundary=null; // (of a closure within a type: the scope in which the analysis of the type started)
 		bool readsReplacedComponent=false; // (its source reads the component from the aggregate, see `LambdaExp.copyImpl`)
+		Declaration[] typeofMentions; // (the variables of enclosing scopes that `typeof` operands in the function mention without capturing them, e.g., `b` in `λ(x:typeof(X(b)))qfree⇒x`, see `ast.reverse.reverseFunction`)
 	}
 	void addCapture(Declaration meaning,Identifier id)in{
 		assert(!!meaning&&(!meaning.isLinear||context&&context.vtype==contextTy(false)));

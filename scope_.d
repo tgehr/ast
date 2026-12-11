@@ -401,6 +401,19 @@ abstract class Scope{
 		auto decl=symtabLookup(id,false,null);
 		return !decl||cast(DeadDecl)decl;
 	}
+	static if(language==silq){
+		final Declaration reveal(Declaration decl){ // (makes a variable of this scope that is not visible anymore visible to lookups by its name until `unreveal`, without renaming it, e.g., for the analysis of the copies of a function by its reversal at run time, see `ast.reverse.reverseFunction`; the entry that it replaced)
+			auto prev=symtab.get(decl.name.id,null);
+			if(prev&&!cast(DeadDecl)prev) return prev; // (another visible variable of the same name, which lookups find instead)
+			symtab[decl.name.id]=decl;
+			return prev;
+		}
+		final void unreveal(Declaration decl,Declaration prev){
+			if(symtab.get(decl.name.id,null) !is decl) return;
+			if(prev) symtab[decl.name.id]=prev;
+			else symtab.remove(decl.name.id);
+		}
+	}
 
 	static if(language==silq) final bool checkCaptureRedefinition(Declaration decl){
 		auto fd=getFunction();
@@ -5450,6 +5463,7 @@ class CapturingScope(T): NestedScope{
 		if(auto pdecl=parent.lookupImpl(ident,rnsym,lookupImports,kind,origin,failures)){
 			if(typeofOperand){
 				if(kind==Lookup.probing) return pdecl; // tentative lookup: no side effects
+				static if(language==silq&&is(T==FunctionDef)) if(!pdecl.isToplevelDeclaration()&&!decl.typeofMentions.canFind!((a,b)=>a is b)(pdecl)) decl.typeofMentions~=pdecl;
 				if(!ident.typeofSuppressedCapture){
 					ident.typeofSuppressedCapture=true;
 					static if(language==silq)

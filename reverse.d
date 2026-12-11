@@ -1248,6 +1248,11 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 	for(auto c=sc;c;c=c.parentScope())
 		if(auto fsc=cast(FunctionScope)c)
 			resurrect(fsc.fd);
+	static if(language==silq){ // (the variables that `typeof` operands in the function mention, e.g., `b` in `λ(x:typeof(X(b)))qfree⇒x` after the call consumed it: the analysis of the copies of the function looks them up again; unlike the captures, the code that runs afterwards may read them under their current names, so they are not renamed)
+		Q!(Declaration,Declaration)[] revealed;
+		foreach(meaning;fd.typeofMentions) if(meaning.scope_&&meaning.name) revealed~=q(meaning,meaning.scope_.reveal(meaning));
+		scope(exit) foreach_reverse(r;revealed) if(r[0].scope_) r[0].scope_.unreveal(r[0],r[1]);
+	}
 	auto r=reverseCallRewriter(fd.ftype,fd.loc);
 	auto bfd=fd;
 	if(astopt.removeLoops&&fd.body_&&fd.origBody_&&hasLoop(fd.origBody_)){
