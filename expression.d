@@ -2343,9 +2343,10 @@ class CallExp: Expression{
 		auto body_=valueAliasBody(fd,calls.length,chain);
 		if(!body_) return null;
 		MapSX!(Id,Expression) subst;
+		bool partial=false;
 		foreach(k,g;chain){
 			auto call=calls[k];
-			if(g.isSquare!=call.isSquare||!call.arg.isTotal()) return null; // (the value can mention a parameter more than once, or not at all)
+			if(g.isSquare!=call.isSquare) return null;
 			Expression[] args=[call.arg];
 			if(g.isTuple){
 				auto targ=cast(TupleExp)call.arg;
@@ -2354,8 +2355,18 @@ class CallExp: Expression{
 			}
 			foreach(i,p;g.params){
 				if(p.getId in subst) return null; // (a parameter that shadows another one)
+				if(!args[i].isTotal()){ // (the value can mention a parameter more than once, or not at all: with an argument that may abort, only if it evaluates the parameter, so that it aborts where the call does, e.g., `2·(n sub k)` for `twice(n sub k)` after `def twice(x:!ℕ)⇒2*x;`)
+					if(!strictValue(body_)||!mentions(body_,p)) return null;
+					partial=true;
+				}
 				subst[p.getId]=args[i];
 			}
+		}
+		if(partial){ // (it aborts at the call, as the evaluation of the value combines its parts at the location of their root, e.g., `n sub k` in `2·(n sub k)`)
+			Expression.CopyArgs cargs={preserveSemantic: true};
+			auto value=body_.copy(cargs);
+			foreach(x;value.subexpressions) x.loc=loc;
+			return value.substitute(subst);
 		}
 		return body_.substitute(subst);
 	}
@@ -2412,6 +2423,16 @@ Expression valueAliasBody(FunctionDef fd,size_t calls,out FunctionDef[] chain){ 
 	}
 	if(reaches(body_)) return null;
 	return body_;
+}
+static if(language==silq)
+private bool strictValue(Expression e){ // (evaluating `e` evaluates all of its subexpressions: not, e.g., `x≠0&&y`, `if c then x else y` or `[f(i) for i in 0..n]`, see `unfoldValueAlias`)
+	foreach(x;e.subexpressions) if(cast(IteExp)x||cast(OrElseExp)x||cast(AndThenExp)x||cast(VectorForExp)x) return false;
+	return true;
+}
+static if(language==silq)
+private bool mentions(Expression e,Parameter p){
+	foreach(x;e.freeVars) if(x.meaning&&x.meaning.canonicalSource is p) return true;
+	return false;
 }
 static if(language==silq)
 private bool aliasValueType(Expression type){ // (a classical integer, or a tuple of such values, e.g., `!ℕ×!ℕ×!ℕ^2` for `(1,2,(3,4))`, see `valueAliasCandidate`; not an array, whose value could be a large table that the types would repeat)
