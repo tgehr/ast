@@ -1309,11 +1309,12 @@ Expression openPatternComponents(Expression lhs,Expression rhs,ExpSemContext con
 	if(changed&&rtpl.e.all!(e=>!!e.type)) rtpl.type=tupleTy(rtpl.e.map!(e=>e.type).array);
 	return rhs;
 }
-bool mayOverlap(Expression t1,Expression t2){ // (the types have common values, where vectors whose lengths mention witnesses may have any length, as arrays, e.g., `𝔹^n₍₁₎` for `x:=e` with `e:𝔹[]` and `𝔹^3`, see `openUnions`)
+bool mayOverlap(Expression t1,Expression t2){ // (the types have common values, where vectors whose lengths mention witnesses or the lengths of arrays may have any length, as arrays, e.g., `𝔹^n₍₁₎` for `x:=e` with `e:𝔹[]` and `𝔹^3`, see `openUnions`, or `!𝔹^x.length` for `x:!𝔹[]`, see `viewsArrayLength`)
 	static Expression unknownLengths(Expression t){
 		if(auto vt=cast(VectorTy)t){
 			auto next=unknownLengths(vt.next);
 			static if(language==silq) if(vt.num.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))) return arrayTy(next);
+			static if(language==silq) if(vt.num.subexpressions.any!((x){ auto fe=cast(FieldExp)x; return fe&&!fe.f.meaning&&fe.f.name=="length"&&fe.e.type&&cast(ArrayTy)fe.e.type; })) return arrayTy(next);
 			return next is vt.next?t:vectorTy(next,vt.num);
 		}
 		if(auto at=cast(ArrayTy)t){
