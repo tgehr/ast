@@ -3747,6 +3747,7 @@ class LetExp: Expression{
 		auto r=cast(LetExp)rhs;
 		if(!r) return false;
 		if(!ctx.stmtsEquals(s.s,r.s.s)) return false;
+		static if(language==silq) if(auto a=cast(Identifier)e) if(auto b=cast(Identifier)r.e) if(a.meaning&&b.meaning&&!ctx.isBound(a.meaning)&&!ctx.isBound(b.meaning)) if(s.blscope_&&r.s.blscope_&&a.meaning.scope_ is s.blscope_&&b.meaning.scope_ is r.s.blscope_&&a.meaning.getId==b.meaning.getId) ctx.bind(a.meaning,b.meaning); // (a version of the block that no statement declares, which each analysis declares anew, e.g., after a conditional whose branches both abort, `if false { x:=n; } else { x:=(n,)[1]; }`)
 		return isEqual(e,r.e,&ctx);
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){

@@ -7441,7 +7441,10 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 	}
 	if(sc.allowsLinear)
 		finishIndexReplacement(be,sc);
-	if(badUnpackLhs) assert(!be||be.isSemError());
+	if(badUnpackLhs&&be&&!be.isSemError()){ // (error recovery: a definition of a variable that the scope did not take after an error, e.g., the write-back of a component by the inverse of a `with` transformation in a closure that captures the aggregate, which redefines the captured variable, see `Scope.checkCaptureRedefinition`)
+		assert(sc.handler.nerrors||sc.handler.suppress);
+		be.setSemForceError();
+	}
 	assert(success || be.isSemError());
 	auto tt=be.e2.type?be.e2.type.isTupleTy:null;
 	auto isBottom=be.e2.type&&isEmpty(be.e2.type);
