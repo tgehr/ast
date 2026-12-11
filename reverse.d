@@ -2029,6 +2029,7 @@ private Id[][3] changes(Expression e,Id[]* consumedOut=null,Id[] consumedBefore=
 			if(auto id=cast(Identifier)e) if(id.moved&&outer(id)) consumed~=nameOf(id);
 		}
 		if(auto ae=isOpAssignExp(e)) if(auto b=classicalBase(ae.e1)) change(b);
+		if(auto ae=cast(AssignExp)e) if(auto b=classicalBase(ae.e1)) change(b); // (as an update: a recomputation repeats it, e.g., of a local of a branch, and the reversal of one of a variable of an enclosing block is not supported, see `reverseStatement`, not dropped as a statement without effect, see `dead` in `reverseStatements`)
 		if(auto de=cast(DefineExp)e){
 			rec(de.e2); // (first, for the variables that it consumes, e.g., `v:=f(move(v))`)
 			Id[] redefined; // (a new version of a variable that a `let` expression on the right-hand side consumes, e.g., `(y,k):=let { k+=1; … } in (z,k)`, which the reversals of later statements would not see if it is not recomputed; the reversal of a call checks the version that it receives)

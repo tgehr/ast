@@ -2464,11 +2464,18 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 	}else if(with_.trans.isSemCompleted()){
 		enum unchecked=false,noImplicitDup=true;
 		static if(language==silq) resolveForgets(with_.trans); // (the inverse recomputes the quantum variables that the transformation forgets)
+		auto nerrorsReversal=sc.handler.nerrors;
 		with_.itrans=new CompoundExp(reverseStatements(with_.trans.s,[],sc,unchecked,noImplicitDup)); // TODO: fix (this is incomplete)
 		with_.itrans.loc=with_.trans.loc;
 		static if(language==silq){ sc.withTransInverse=true; scope(exit) sc.withTransInverse=false; }
 		auto nerrors=sc.handler.nerrors;
-		with_.itrans=compoundExpSemantic(with_.itrans, sc, flags, Annotation.mfree, blscope: !with_.isIndices, resetConst: !with_.isIndices, restrictionCause: RestrictionCause(with_));
+		bool reversalFailed=nerrors!=nerrorsReversal; // (the statements that it cannot reverse are erroneous copies, whose analysis would report follow-up errors, e.g., for the temporaries of a component replacement in a branch: it is analyzed without reporting them)
+		{
+			if(reversalFailed) sc.handler.suppress++;
+			scope(exit) if(reversalFailed) sc.handler.suppress--;
+			with_.itrans=compoundExpSemantic(with_.itrans, sc, flags, Annotation.mfree, blscope: !with_.isIndices, resetConst: !with_.isIndices, restrictionCause: RestrictionCause(with_));
+		}
+		if(reversalFailed) with_.itrans.setSemForceError();
 		if(auto isc=with_.itrans.blscope_){
 			forgetTransLocals(with_.itrans,flags);
 			sc.merge(false,isc);

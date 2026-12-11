@@ -7026,6 +7026,7 @@ struct ERPReturn{
 	Id[] moved; // variables that the returned expression moves explicitly, e.g., `y` in `return (move(y),k);`
 	Q!(Id,Expression)[] types; // (of the variables before the return, see `erpLoopExplicit`)
 	SetX!Id unforgettable; // (quantum variables that the returned expression does not consume and that cannot be forgotten after it, see `erpBeforeClose`)
+	SetX!Id captured; // (quantum variables among `consumed` that closures in the returned expression consume, e.g., `a` in `return (λ()⇒measure(a))();`, which the analysis does not `dup`: they get placeholders, see `erpLoopExplicit`)
 	bool recorded=false; // (the information above, see `erpBeforeReturn`)
 }
 ERPReturn[size_t] erpReturns;
@@ -7132,6 +7133,16 @@ void erpRecordReturn(ReturnExp ret,Scope sc){
 			if(cast(VarDecl)id.meaning&&id.type&&!id.type.isClassical()&&!id.constLookup&&!id.implicitDup&&!r.consumed.any!(c=>c[0]==id.id)) // (once, e.g., for `if c then x else x`)
 				r.consumed~=q(id.id,id.type);
 			if(cast(VarDecl)id.meaning&&id.moved) r.moved~=id.id;
+		}
+		FunctionDef cfd=null;
+		if(auto le=cast(LambdaExp)x) cfd=le.fd;
+		else cfd=cast(FunctionDef)x;
+		if(cfd) foreach(decl;cfd.capturedDecls){
+			if(!decl.name||!cfd.isConsumedCapture(decl)) continue;
+			auto type=typeForDecl(decl);
+			if(!type||type.isClassical()) continue;
+			r.captured.insert(decl.name.id);
+			if(!r.consumed.any!(c=>c[0]==decl.name.id)) r.consumed~=q(decl.name.id,type);
 		}
 	});
 	if(auto p=erpKey(ret) in erpReturns){ // (see `erpBeforeReturn` and `erpBeforeClose`)
@@ -7267,8 +7278,15 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 		});
 		return r;
 	}
+	bool capturedAtReturns(Id n){ // (by a closure, see `ERPReturn.captured`)
+		bool r=false;
+		visitStm(loop,(Expression x){
+			if(auto ret=cast(ReturnExp)x) if(n in erpReturns[erpKey(ret)].captured) r=true;
+		});
+		return r;
+	}
 	bool needsPlaceholder(Id n){
-		foreach(v;*after) if(v.name==n) return !v.lifted||!forgettableAtReturns(n);
+		foreach(v;*after) if(v.name==n) return !v.lifted||!forgettableAtReturns(n)||capturedAtReturns(n);
 		ok=false;
 		return false;
 	}
