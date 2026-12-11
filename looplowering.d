@@ -4515,39 +4515,186 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	int closureDepth=0;
 	Expression closureLoop=null; // (the loop within a closure that `walk` visits, see there)
 	bool[const(void)*] loweredInClosures; // (the lowered loops within closures, which the copy replaces by copies of the loops that they lower, see `walk`)
-	SliceExp loopRange(Expression node,Expression agg,Expression length){ // (for an index that is the variable of a `for` loop over a range whose bounds do not change within the loop: the slice of the values of the loop variable, if the bounds keep it within the aggregate, e.g., `x[0..2]` for `x[i]` in `for i in 0..2 { … }`, which the facts of the loop variable set apart from the borrowed components, see `ast.semantic_.forRangeFacts`)
-		auto ie=cast(IndexExp)node;
-		auto id=ie?cast(Identifier)unwrap(ie.a):null;
-		if(!id||!id.meaning||!length) return null;
-		foreach_reverse(lv;forLoops){
-			auto fe=lv[1];
-			if(!lv[0]||id.meaning.canonicalSource !is lv[0].canonicalSource) continue;
-			auto r=fe.aggr.isRange;
-			if(!r||!r.left.type||!r.right.type||!isSubtype(r.left.type,ℕt(true))||!isSubtype(r.right.type,ℕt(true))||!fixedIndex(r.left)||!fixedIndex(r.right)) return null;
-			auto shape=forRangeShape(r);
-			if(!shape.sign) return null;
-			Expression next(Expression b){ // (`b+1`, analyzed)
-				Expression.CopyArgs pargs={ preserveSemantic: true };
-				auto one=LiteralExp.makeInteger(1);
-				one.loc=b.loc;
-				auto handler=sc.handler;
-				handler.suppress++;
-				scope(exit) handler.suppress--;
-				auto e=expressionSemantic(mk!AddExp(b.loc,b.copy(pargs),one),expSemContext(sc,ConstResult.yes,InType.no));
-				return e.isSemError()?null:e;
-			}
-			Expression lo,hi;
-			if(shape.sign>0){ // (from the left bound to the right one)
-				lo=r.leftExclusive?next(r.left):r.left;
-				hi=r.rightExclusive?r.right:next(r.right);
-			}else{
-				lo=r.rightExclusive?next(r.right):r.right;
-				hi=r.leftExclusive?r.left:next(r.left);
-			}
-			if(!lo||!hi||!guaranteedOrderedValues(lo,hi,false,loop.loc,sc,InType.no)||!guaranteedOrderedValues(hi,length,false,loop.loc,sc,InType.no)) return null; // (the slice is valid before the loop, also where the loop does not run)
-			return mk!SliceExp(ie.loc,agg,lo,hi);
+	SetX!Id assigned; // (the variables that the loop assigns or consumes, also in closures: unlike `changed`, not the variables of its `for` loops and comprehensions, whose ranges bound their values in each iteration, see `valueBounds`, and which are forgotten at the ends of their bodies; an assignment makes another version, which the uses after it refer to, see `Declaration.canonicalSource`)
+	{
+		void visitOriginal(Expression e,scope void delegate(Expression) dg){ // (as `visitWithClosures`, but the loops that the analysis of a closure lowers as the loops that they lower, as `walk` does)
+			visitStmSkip(e,(Expression x){
+				if(auto ce=cast(CompoundExp)x) if(ce.lowersLoop&&ce.loweredFrom){
+					visitOriginal(ce.loweredFrom,dg);
+					return false;
+				}
+				dg(x);
+				if(auto vfe=cast(VectorForExp)x){
+					if(analyzedClosure(vfe)) visitOriginal(vfe.analyzedElement(),dg);
+				}else if(auto fd=analyzedClosure(x)) visitOriginal(fd.body_,dg);
+				return true;
+			});
 		}
-		return null;
+		Declaration[] loopVars;
+		visitOriginal(loop,(Expression x){
+			if(auto fe=cast(ForExp)x) if(fe.loopVar) loopVars~=fe.loopVar;
+			if(auto vfe=cast(VectorForExp)x) if(vfe.fd&&vfe.fd.params.length) loopVars~=vfe.fd.params[0];
+		});
+		visitOriginal(loop,(Expression x){
+			if(auto id=cast(Identifier)x) if(!id.constLookup&&!id.implicitDup&&!(id.meaning&&loopVars.any!(d=>d.canonicalSource is id.meaning.canonicalSource))) assigned.insert(varName(id));
+		});
+	}
+	auto ctx=expSemContext(sc,ConstResult.yes,InType.no);
+	Expression next(Expression b){ // (`b+1`, analyzed)
+		Expression.CopyArgs pargs={ preserveSemantic: true };
+		auto one=LiteralExp.makeInteger(1);
+		one.loc=b.loc;
+		auto handler=sc.handler;
+		handler.suppress++;
+		scope(exit) handler.suppress--;
+		auto e=expressionSemantic(mk!AddExp(b.loc,b.copy(pargs),one),ctx);
+		return e.isSemError()?null:e;
+	}
+	Expression[2] none=[null,null];
+	Identifier loopVariable(size_t k){ // (a use of the variable of `forLoops[k]`, for its facts, see `forRangeFacts`)
+		auto d=forLoops[k][0];
+		auto ty=d?typeForDecl(d):null;
+		if(!ty) return null;
+		auto v=new Identifier(d.getId);
+		v.loc=forLoops[k][1].loc;
+		v.meaning=d;
+		v.type=ty;
+		v.scope_=sc;
+		v.constLookup=true;
+		v.setSemCompleted();
+		return v;
+	}
+	void delegate(Expression,Expression,Expression,size_t,size_t,Expression,out Expression[],out Expression[]) spanOfDg; // (see `spanOf`, which `valueBounds` uses in turn)
+	Expression[2] valueBounds(size_t k){ // (`[lo..hi)`, which contains the values of the variable of the loop `forLoops[k]` in all of its iterations, for a range of integers: its values, if its bounds do not change within the loop, see `spanOf`)
+		auto r=forLoops[k][1].aggr.isRange;
+		if(!r||!r.left.type||!r.right.type||!isSubtype(r.left.type,ℤt(true))||!isSubtype(r.right.type,ℤt(true))) return none;
+		auto shape=forRangeShape(r);
+		if(!shape.sign) return none;
+		Expression lo,hi;
+		if(shape.sign>0){ // (from the left bound to the right one)
+			lo=r.leftExclusive?next(r.left):r.left;
+			hi=r.rightExclusive?r.right:next(r.right);
+		}else{
+			lo=r.rightExclusive?next(r.right):r.right;
+			hi=r.leftExclusive?r.left:next(r.left);
+		}
+		if(!lo||!hi) return none;
+		if(fixedIndex(lo)&&fixedIndex(hi)) return [lo,hi];
+		Expression[] lows,highs;
+		spanOfDg(loopVariable(k),lo,hi,k,k+1,null,lows,highs);
+		if(!lows.length||!highs.length) return none;
+		return [lows[0],highs[0]];
+	}
+	void spanOf(Expression e,Expression lo,Expression hi,size_t limit,size_t around,Expression length,out Expression[] lows,out Expression[] highs){ // (bounds `l` in `lows` and `h` in `highs` such that `l≤e<h` in all iterations, the tightest ones first, if `lo≤e<hi` and `lo` and `hi` only change with the variables of the loops `forLoops[0..limit]` around `e`, which the loop does not assign otherwise: bounds that do not change within the loop and that the facts of the ranges of the loops `forLoops[0..around]` around `e` imply, among `lo` and `hi` with those variables at the bounds of their values, also at their last values, if they are constant, and the other way around, as for a value that decreases with them, those bounds, `0`, and `length`, e.g., `[1..10)` for `j` in `for i in 1..10 { for j in i..10 { … } }` (`lo=i`, `hi=10`), or `[2..10)` for `i+1` in `for i in 1..9 { … }` (`lo=hi=i+1`), see `ast.semantic_.forRangeFacts`)
+		if(!e) return;
+		size_t[] vars; // (the loops whose variables `lo` and `hi` mention)
+		foreach(b;only(lo,hi)){
+			if(!b.type||!b.type.isClassical()||!b.isDeterministic()) return;
+			foreach(id;b.freeIdentifiers){
+				if(varName(id) !in changed&&!closureVariable(id.meaning)) continue;
+				ptrdiff_t m=-1;
+				if(id.meaning) foreach_reverse(j,lv;forLoops[0..limit]) if(lv[0]&&id.meaning.canonicalSource is lv[0].canonicalSource){ m=j; break; }
+				if(m<0||varName(id) in assigned) return;
+				if(!vars.canFind(m)) vars~=m;
+			}
+		}
+		Expression[2][] varBounds;
+		foreach(m;vars){
+			auto vb=valueBounds(m);
+			if(!vb[0]) return;
+			varBounds~=vb;
+		}
+		Expression literal(ℤ v){
+			if(v<0) return null;
+			auto r=expressionSemantic(LiteralExp.makeInteger(v),ctx);
+			return r.isSemCompleted()?r:null;
+		}
+		Expression candidate(Expression c){ // (as a bound, if it does not change within the loop and is an integer, also one whose type does not show that it is a natural number, e.g., `i-1` within the body of `for i in 1..n { … }`, see `loopRange`)
+			if(!c||!c.type||!fixedIndex(c)) return null;
+			if(auto v=c.eval().asIntegerConstant()) return literal(v.get());
+			return isSubtype(c.type,ℤt(true))?c:null;
+		}
+		Expression at(Expression b,size_t i){ // (`b` with the variables at the lower bounds of their values, at the upper ones, or at their last values, if those are constant: then only a constant)
+			Expression[] values;
+			foreach(vb;varBounds){
+				if(i<2) values~=vb[i];
+				else if(auto v=vb[1].eval().asIntegerConstant()) values~=expressionSemantic(LiteralExp.makeInteger(v.get()-1),ctx);
+				else return null;
+			}
+			Expression.CopyArgs cargs={ preserveSemantic: true };
+			cargs.mapExp=(Expression x,ref Expression.CopyArgs args){
+				auto id=cast(Identifier)x;
+				if(id&&id.meaning) foreach(j,m;vars) if(id.meaning.canonicalSource is forLoops[m][0].canonicalSource) return values[j].copy(args);
+				return null;
+			};
+			auto c=b.copy(cargs);
+			if(i<2) return candidate(c);
+			if(auto v=c.eval().asIntegerConstant()) return literal(v.get());
+			return null;
+		}
+		Expression[] los=[at(lo,0),at(lo,2),at(lo,1)],his=[at(hi,1)];
+		foreach(i;only(2,0)) if(auto h=at(hi,i)){ // (at the last values for a value that increases with the variables, or at the lower bounds for one that decreases: the bound, as for the bound of a range, e.g., `5` for `j` in `for i in 0..4 { for j in 0..i+2 { … } }`, or its next value, as for a value, e.g., `9` for `2*i` in `for i in 0..5 { … }`, or `10` for `9-i`)
+			his~=h;
+			if(auto n=next(h)) his~=candidate(n);
+		}
+		foreach(vb;varBounds){
+			los~=vb[0];
+			his~=vb[1];
+		}
+		los~=literal(ℤ(0));
+		if(length) his~=candidate(length);
+		Scope s=sc; // (the facts of the ranges of the loops, in their bodies)
+		while(s&&cast(RawProductScope)s) s=s.parentScope();
+		auto bs=cast(BlockScope)s;
+		if(!bs) return;
+		Fact[] facts;
+		foreach(m;0..around) if(auto rm=forLoops[m][1].aggr.isRange) if(auto v=loopVariable(m)) foreach(f;forRangeFacts(rm,v)) if(!factMentions(f,assigned)) facts~=f;
+		auto prev=bs.facts;
+		bs.facts=prev~facts;
+		scope(exit) bs.facts=prev;
+		auto handler=sc.handler;
+		handler.suppress++;
+		scope(exit) handler.suppress--;
+		foreach(c;los) if(c&&guaranteedOrderedValues(c,e,false,loop.loc,sc,InType.no)){
+			if(lows.length&&guaranteedOrderedValues(lows[0],c,false,loop.loc,sc,InType.no)) lows=c~lows; // (the greatest one that is known to be first)
+			else lows~=c;
+		}
+		foreach(c;his) if(c&&guaranteedOrderedValues(e,c,true,loop.loc,sc,InType.no)){
+			if(highs.length&&guaranteedOrderedValues(c,highs[0],false,loop.loc,sc,InType.no)) highs=c~highs; // (the least one)
+			else highs~=c;
+		}
+	}
+	spanOfDg=&spanOf;
+	SliceExp loopRange(Expression node,Expression agg,Expression length){ // (for an index that changes within the loop only with the variables of `for` loops around it over ranges, see `spanOf`: a slice that contains its values and is within the aggregate before the loop, also where the loop does not run, the tightest one, e.g., `x[0..2]` for `x[i]` in `for i in 0..2 { … }`, or `x[1..3]` for `x[i+1]`, which the facts of the loop variables set apart from the borrowed components, see `ast.semantic_.forRangeFacts`; e.g., `x[0..n]` for `x[j]` in `for i in 0..n { for j in i+1..n { … } }`, as `x[1..n]` is not a slice for `n=0`)
+		auto ie=cast(IndexExp)node;
+		if(!ie||!length) return null;
+		Expression[] lows,highs;
+		auto id=cast(Identifier)unwrap(ie.a);
+		ptrdiff_t k=-1;
+		if(id&&id.meaning) foreach_reverse(j,lv;forLoops) if(lv[0]&&id.meaning.canonicalSource is lv[0].canonicalSource){ k=j; break; }
+		if(k>=0){
+			auto vb=valueBounds(k);
+			if(!vb[0]) return null;
+			lows=[vb[0]];
+			highs=[vb[1]];
+			if(!guaranteedOrderedValues(vb[0],vb[1],false,loop.loc,sc,InType.no)||!guaranteedOrderedValues(vb[1],length,false,loop.loc,sc,InType.no)) // (as below, also with the other bounds of its values)
+				spanOf(loopVariable(k),vb[0],vb[1],k,k+1,length,lows,highs);
+		}else spanOf(ie.a,ie.a,ie.a,forLoops.length,forLoops.length,length,lows,highs);
+		SliceExp first=null;
+		bool natural(Expression l){ // (also where its type does not show it, see `candidate` in `spanOf`)
+			if(auto v=l.asIntegerConstant()) return v.get()>=0;
+			auto zero=LiteralExp.makeInteger(0);
+			zero.loc=ie.loc;
+			return guaranteedOrderedValues(zero,l,false,loop.loc,sc,InType.no);
+		}
+		foreach(l;lows) foreach(h;highs) if(natural(l)&&guaranteedOrderedValues(l,h,false,loop.loc,sc,InType.no)&&guaranteedOrderedValues(h,length,false,loop.loc,sc,InType.no)){ // (the slice is valid before the loop, also where the loop does not run)
+			auto sl=mk!SliceExp(ie.loc,agg,l,h);
+			if(!first) first=sl;
+			auto aid=cast(Identifier)agg;
+			if(aid&&aid.meaning&&sc.versionComponentReplacements(aid.meaning).all!(vc=>vc[1].location&&!vc[1].blocksAggregate&&guaranteedDisjointAccesses(vc[1].location,sl,loop.loc,sc,InType.no))) // (one that the components that the code around the loop replaces are known to be apart from, if any, e.g., `x[0..n]` while it replaces `x[n]`, see below)
+				return sl;
+		}
+		return first;
 	}
 	void walk(Expression e){
 		if(!e||bad) return;
@@ -4729,17 +4876,31 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		if(ie) return guaranteedInsideSlice(ie.a,sl,loop.loc,sc,InType.no);
 		return guaranteedOrderedValues(sl.l,se.l,false,loop.loc,sc,InType.no)&&guaranteedOrderedValues(se.r,sl.r,false,loop.loc,sc,InType.no);
 	}
-	int compare(Expression[] p,Expression[] q){ // (1: overlapping, 0: disjoint, 2: `q` within the slice that `p` ends with, 3: `p` within the slice that `q` ends with, -1: unknown)
+	Expression[2] slicesUnion(Expression a,Expression b){ // (the bounds of the union of slices of the same aggregate whose bounds are ordered, e.g., `[1..10)` for `x[1..9]` and `x[2..10]`)
+		auto sa=cast(SliceExp)a,sb=cast(SliceExp)b;
+		if(!sa||!sb||!guaranteedSameLocations(sa.e,sb.e,loop.loc,sc,InType.no)) return none;
+		auto lo=guaranteedOrderedValues(sa.l,sb.l,false,loop.loc,sc,InType.no)?sa.l:guaranteedOrderedValues(sb.l,sa.l,false,loop.loc,sc,InType.no)?sb.l:null;
+		auto hi=guaranteedOrderedValues(sb.r,sa.r,false,loop.loc,sc,InType.no)?sa.r:guaranteedOrderedValues(sa.r,sb.r,false,loop.loc,sc,InType.no)?sb.r:null;
+		if(!lo||!hi) return none;
+		return [lo,hi];
+	}
+	int compare(Expression[] p,Expression[] q){ // (1: overlapping, 0: disjoint, 2: `q` within the slice that `p` ends with, 3: `p` within the slice that `q` ends with, 4: both end with slices whose union is a slice, -1: unknown)
 		auto d=min(p.length,q.length);
 		if(guaranteedSameLocations(p[d-1],q[d-1],loop.loc,sc,InType.no)) return 1;
 		if(guaranteedDifferentLocations(p[d-1],q[d-1],loop.loc,sc,InType.no)) return 0;
 		if(p.length==d&&within(q[d-1],p[d-1])) return 2;
 		if(q.length==d&&within(p[d-1],q[d-1])) return 3;
+		if(p.length==d&&q.length==d&&slicesUnion(p[d-1],q[d-1])[0]) return 4; // (e.g., `x[1..9]` and `x[2..10]` for `x[i]` and `x[i+1]`, see `loopRange`)
 		return -1;
 	}
 	void merge(ref Expression[] p,Expression[] q,int r){
 		if(r==1) p=p[0..min($,q.length)];
 		else if(r==3) p=q;
+		else if(r==4){
+			auto u=slicesUnion(p[$-1],q[$-1]);
+			auto sl=cast(SliceExp)p[$-1];
+			p=p[0..$-1]~cast(Expression)mk!SliceExp(sl.loc,sl.e,u[0],u[1]);
+		}
 	}
 	foreach(i,path;accesses){
 		componentIndex[i]=components.length;
