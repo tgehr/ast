@@ -14184,7 +14184,22 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		else if(fd.elementOf) fd.body_.blscope_.facts=comprehensionFacts(fd);
 		else if(Id.s!"silq-join" !in fd.attributes&&fd.scope_&&fd.scope_.getFunction()) fd.body_.blscope_.facts=closureFacts(fd);
 	}
-	auto bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
+	static if(language==silq){
+		fd.errorsBeforeBody=sc.handler.nerrors; // (see `ast.looplowering.restartForContinuation`)
+		CompoundExp bdy=null;
+		try bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
+		catch(ContinuationRestart restart){ // (a loop needs the code after it as its continuation, which the early-return elimination provides: the function is analyzed again with it, see `ast.looplowering.continuationLoops`)
+			if(restart.fd !is fd) throw restart;
+			fd.errorsBeforeBody=-1;
+			if(fd.erpStage==2){ // (the early-return elimination starts again with the original body, also for the conditionals around the loop)
+				fd.origBody_=fd.erpOrigBody_;
+				fd.erpStage=0;
+			}
+			resetFunction(fd,fd);
+			return functionDefSemantic(fd,sc);
+		}
+		fd.errorsBeforeBody=-1;
+	}else auto bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
 	fd.body_=bdy;
 	fd.type=unit;
 	if(bdy){

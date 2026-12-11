@@ -567,6 +567,8 @@ class FunctionDef: FixedPointDeclaration{
 	SetX!Id loweredConstIds; // for nested loop lowering
 	bool keepLoops=false;
 	int erpStage=0; // early-return elimination: 1: analyzing with loops kept, 2: rewritten
+	int errorsBeforeBody=-1; // (the number of errors reported before the analysis of the body, see `ast.looplowering.ContinuationRestart`)
+	CompoundExp erpOrigBody_=null; // (the body before the early-return elimination rewrote it, see `ast.looplowering.restartForContinuation`)
 	bool deferredSpecificityCheck=false;
 	void unseal()in{
 		assert(sealed);

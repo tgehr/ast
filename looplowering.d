@@ -5501,14 +5501,17 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			returnTpl.e~=r;
 		}
 	}
-	static if(language==silq) static if(is(T==WhileExp)||isDoWhile) if(!continuation&&state.liftedUnsliced.length&&!isEmpty(loop)&&!singleIteration&&sc.loopContinuation.offersEnding(loop)&&callsNonQfree(loop)){ // (the function would return lifted values without their dependencies, as loop slicing does not lower the loop and the function is not `qfree`, see `FixedPointIterState.liftedUnsliced`, nor computes them again after the loop, e.g., `a` and `g` after `do{ (a[1],g):=(0:𝔹,()⇒a[1]); s+=measure(g()) as !ℕ; }while s<2;`: the code after the loop becomes part of the function, as for a loop with early returns, so that it has them, e.g., to forget them implicitly; not for a `for` or a `repeat` loop, which is reversed as the loop, see `lowerLoop`)
+	static if(language==silq) static if(is(T==WhileExp)||isDoWhile) if(!continuation&&state.liftedUnsliced.length&&!isEmpty(loop)&&!singleIteration&&callsNonQfree(loop)){ // (the function would return lifted values without their dependencies, as loop slicing does not lower the loop and the function is not `qfree`, see `FixedPointIterState.liftedUnsliced`, nor computes them again after the loop, e.g., `a` and `g` after `do{ (a[1],g):=(0:𝔹,()⇒a[1]); s+=measure(g()) as !ℕ; }while s<2;`: the code after the loop becomes part of the function, as for a loop with early returns, so that it has them, e.g., to forget them implicitly; not for a `for` or a `repeat` loop, which is reversed as the loop, see `lowerLoop`)
 		static Identifier returned(Expression e){
 			if(auto tae=cast(TypeAnnotationExp)e) e=tae.e;
 			return cast(Identifier)e;
 		}
 		bool lost=returnTpl.e.any!(e=>returned(e)&&returned(e).id in state.liftedUnsliced);
 		static if(isDoWhile) lost|=exitLocals.any!(e=>e[0].id in state.liftedUnsliced);
-		if(lost) return lowerLoopImpl(loop,state,sc,flags,true);
+		if(lost){
+			if(sc.loopContinuation.offersEnding(loop)) return lowerLoopImpl(loop,state,sc,flags,true);
+			restartForContinuation(loop,sc); // (where the rest of the block does not end in a `return`, e.g., in a branch of a conditional whose rest does not, see `continuationLoops`)
+		}
 	}
 	auto cee=mk!Identifier(loop.loc,fi);
 	Identifier[] constTmpNames;
@@ -6257,12 +6260,59 @@ bool containsDoWhile(Expression e){ // (not supported by `splitLoop`)
 	visitStm(e,(Expression x){ if(cast(DoWhileExp)x) r=true; });
 	return r;
 }
-bool hasLoopWithReturn(Expression e,bool exiting=false){ // (`exiting`: one that may also exit normally, whose lowering absorbs the code after it, see `LoopContinuation`, not one after which that code is not reached, e.g., `while true { if k { return x; } }`)
+bool hasLoopWithReturn(Expression e,bool exiting=false){ // (`exiting`: one that may also exit normally, whose lowering absorbs the code after it, see `LoopContinuation`, not one after which that code is not reached, e.g., `while true { if k { return x; } }`; also a loop that needs the code after it, see `continuationLoops`)
 	bool r=false;
 	visitStm(e,(Expression x){
-		if(isLoopStatement(x)) if(containsReturn(x)&&!(exiting&&endsWithReturn(x))) r=true;
+		if(isLoopStatement(x)) if(containsReturn(x)&&!(exiting&&endsWithReturn(x))||x.loc.rep.ptr&&x.loc.rep.ptr in continuationLoops) r=true;
 	});
 	return r;
+}
+// loops whose lowering needs the code after them, as for loops with early returns, where it is not the rest of their block,
+// e.g., a loop in a branch of a conditional whose rest does not end in a `return`, see `lowerLoopImpl`: the early-return
+// elimination moves the code after the conditional into a join point, which the branches call at their ends (by location)
+bool[const(char)*] continuationLoops;
+// thrown by the lowering of a loop that needs the code after it (see `continuationLoops`) to analyze its function again with
+// the early-return elimination, see `ast.semantic_.functionDefSemantic`
+final class ContinuationRestart: Exception{
+	FunctionDef fd;
+	this(FunctionDef fd){ this.fd=fd; super("continuation restart"); }
+}
+// (for a loop that needs the code after it, which the rest of its block does not end in a `return`: if the blocks around it
+// up to the body of its function are branches of conditionals under classical control, whose code after them the
+// early-return elimination can move into join points, see `erpTransform`, also within the join points that it made already
+// (e.g., for an earlier such loop: their function is analyzed again), and the analysis of the function has not reported
+// errors so far, which it would report again, the function is analyzed again with the early-return elimination, once for
+// each such loop (`continuationLoops`); otherwise, the lowering returns the values after the loop as for other loops, after
+// which they may not be forgotten, e.g., within a `with` body or within the body of another loop, whose function the
+// lowering generates)
+static if(language==silq)
+void restartForContinuation(Expression loop,Scope sc){
+	auto key=loop.loc.rep.ptr;
+	if(!key||key in continuationLoops) return;
+	FunctionDef fd=null;
+	for(Scope s=sc;s;){
+		if(cast(RawProductScope)s){
+			s=s.parentScope();
+			continue;
+		}
+		auto bs=cast(BlockScope)s;
+		if(!bs||bs.quantumControlled) return;
+		if(auto fsc=cast(FunctionScope)bs.parentScope()){ // (the body of a function)
+			if(Id.s!"silq-join" !in fsc.fd.attributes){
+				fd=fsc.fd;
+				break;
+			}
+			s=fsc.fd.scope_; // (a join point, which is in the block of its conditional, see `erpTransformImpl`)
+			continue;
+		}
+		auto ite=bs.isBranch?cast(IteExp)bs.conditional:null;
+		if(!ite||!ite.cond.type||!ite.cond.type.isClassical()) return;
+		s=bs.parentScope();
+	}
+	if(!fd||fd.erpStage==1||fd.erpStage==2&&!fd.erpOrigBody_||Id.s!"silq-loop" in fd.attributes) return;
+	if(fd.errorsBeforeBody<0||sc.handler.nerrors!=fd.errorsBeforeBody) return;
+	continuationLoops[key]=true;
+	throw new ContinuationRestart(fd);
 }
 // (renames the variables `names` in the copy `c` of analyzed code, also in its nested functions, the inverses of its `with` statements, its types and the witnesses that it declares)
 private Expression renameVariables(Expression c,Id[Id] names){
@@ -6961,6 +7011,7 @@ SetX!Id[size_t] erpConsumedBeforeReturn; // variables consumed before a `return`
 // previous checks. `erpNextId` keeps counting, so ids stay unique among nodes that survive a check.
 void clearLoopLoweringState(){
 	erpJoins=null;
+	continuationLoops=null;
 	erpStage1Functions=null;
 	erpDivergingLoops=null;
 	erpConsumingGuards=null;
@@ -7090,6 +7141,7 @@ bool erpRewrite(FunctionDef fd){
 	}
 	nb.s=erpExplicitExits(nb.s,fd);
 	if(auto ns=erpTransform(nb.s)) nb.s=ns;
+	fd.erpOrigBody_=fd.origBody_;
 	fd.origBody_=nb;
 	return true;
 }
