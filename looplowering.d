@@ -4422,13 +4422,17 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 }
 
 static if(language==silq)
+private bool replacedAggregate(Identifier id,Scope sc){ // (an aggregate of the function that contains the loop whose components are being replaced, but not one that it captures, e.g., `x` for `λ(){ for i in 1..4 { t⊕=x[i]; } }` in `with u:=H(x[0]){ … }`, which the function of the loop captures as well, see `ast.semantic_.captureComponentAggregate`)
+	return id.meaning&&id.meaning.name&&id.meaning.scope_&&id.meaning.scope_.getFunction() is sc.getFunction()&&sc.versionComponentReplacements(id.meaning).length;
+}
+static if(language==silq)
 bool checkBorrowedComponents(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags){ // (the function of the loop of `--remove-loops`, which the code generator compiles, cannot take an aggregate whose components the code around the loop replaces, but the components that the loop accesses, see `borrowAccessedComponents`: where they cannot be borrowed, the loop is not supported, also without `--remove-loops`, e.g., for `x[i]` in `with { t:=x[2]; } do { for i in 0..4 { if i≠2 { x[i]:=X(x[i]); } } }`)
 	bool unsupported=false;
 	borrowAccessedComponents(loop,state,sc,flags,&unsupported);
 	if(!unsupported) return true;
 	Declaration aggregate=null;
 	visitStm(loop,(Expression x){
-		if(!aggregate) if(auto id=cast(Identifier)x) if(id.meaning&&id.meaning.name&&sc.versionComponentReplacements(id.meaning).length)
+		if(!aggregate) if(auto id=cast(Identifier)x) if(replacedAggregate(id,sc))
 			aggregate=id.meaning;
 	});
 	assert(!!aggregate);
@@ -4446,7 +4450,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	if(!sc.mayHaveComponentReplacements()) return null;
 	SetX!Id aggregates;
 	visitStm(loop,(Expression x){
-		if(auto id=cast(Identifier)x) if(id.meaning&&id.meaning.name&&sc.versionComponentReplacements(id.meaning).length)
+		if(auto id=cast(Identifier)x) if(replacedAggregate(id,sc))
 			aggregates.insert(id.meaning.name.id);
 	});
 	if(!aggregates.length) return null;

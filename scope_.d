@@ -5320,7 +5320,7 @@ class CapturingScope(T): NestedScope{
 		}
 		static if(language==silq)
 		if(type.hasQuantumComponent()){
-			if(origin.versionComponentReplacements(meaning).length){
+			if(origin.versionComponentReplacements(meaning).length&&!id.componentCapture){ // (but the aggregate of a component that the closure accesses, disjoint from them, see `ast.semantic_.captureComponentAggregate`)
 				origin.lastUses.definition(meaning,null);
 				return null; // not captured, will be replaced (TODO: ok?)
 			}

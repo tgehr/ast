@@ -4928,6 +4928,22 @@ Fact[] loopFunctionFacts(FunctionDef fd){ // (the facts at the loop that `fd` lo
 	}
 	return r;
 }
+Fact[] comprehensionFacts(FunctionDef fd){ // (the facts at the vector comprehension whose elements `fd` computes, which evaluates `fd` there, and for its parameter, the element of a range, those of its bounds, as for the variable of a `for` loop, see `forRangeFacts`, e.g., `1≤i` and `i<10` for `[dup(x[i]) for i in 1..10]`)
+	auto vfe=fd.elementOf;
+	auto sc=fd.scope_;
+	if(!vfe||!sc||!fd.body_||!fd.body_.blscope_||!fd.params.length) return null;
+	Fact[] r=sc.visibleFacts();
+	if(vfe.fe.var&&!vfe.fe.pattern) if(auto range=vfe.fe.aggr.isRange()) if(auto var=factUse(fd.params[0],fd.loc,fd.body_.blscope_))
+		r~=forRangeFacts(range,var);
+	return r;
+}
+Fact[] closureFacts(FunctionDef fd){ // (the facts at the definition of a nested function, which hold for the values that it captures there, e.g., `k<2` for `x[k]` in `λ()qfree⇒dup(x[k])` after `assert(k<2)`, for its alias analysis: the equalities only for that, see `Fact.aliasOnly`, as the function has a type of its own, unlike the elements of a vector comprehension, see `comprehensionFacts`)
+	auto sc=fd.scope_;
+	if(!sc||!fd.body_||!fd.body_.blscope_) return null;
+	auto r=sc.visibleFacts();
+	foreach(ref f;r) if(f.equal) f.aliasOnly=true;
+	return r;
+}
 Fact[] branchFacts(IteExp ite,bool polarity,Scope sc){ // (of a branch of `ite`, see `conditionFacts`; in the function of a `for` loop of `--remove-loops`, the branch of its condition also has the fact of the condition with the value of the bound instead of the parameter for it, as the loop variable in the body of the loop, see `forRangeFacts`)
 	auto r=conditionFacts(ite.cond,polarity);
 	if(!polarity||r.length!=1) return r;
@@ -11565,10 +11581,7 @@ Expression wrapAliasedConstReadDefs(Expression r,Expression stmt,Scope sc){
 }
 
 static if(language==silq)
-bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expression idx,Scope sc,InType inType,ConstResult constResult,Expression access=null,bool imprecise=false,Expression[] ranges=[])in{ // (`access`, `imprecise`, `ranges`: the component that `idx` accesses through slices, see `componentThroughSlices`)
-	assert(!!crepl.write);
-	assert(cast(IndexExp)idx||cast(SliceExp)idx);
-}do{
+bool disjointFromReplaced(Scope.DeclProp.ComponentReplacement* crepl,Expression idx,Scope sc,InType inType,ConstResult constResult,Expression access=null,Expression[] ranges=[]){ // (the component that `idx` accesses, `access` through slices, is guaranteed to be disjoint from the one that `crepl` replaces, see `indexReplacementAliasError`)
 	auto comp=access?access:idx;
 	bool indexed=constResult==ConstResult.indexed; // (e.g., `x[1]` in `x[1][1]` while `x[1][0]` is being replaced: the enclosing lookup is checked)
 	bool disjoint(){
@@ -11578,7 +11591,31 @@ bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expre
 			if(guaranteedDisjointComponents(r,comp,idx.loc,sc,inType)||ranges.any!(s=>guaranteedDisjointComponents(r,s,idx.loc,sc,inType))) return true;
 		return false;
 	}
-	if(disjoint()||underAccessFacts(crepl.write,comp,sc,&disjoint)) return false; // (also with the facts of the bounds that accesses through slices check, e.g., `k+4≤4` for `x[k..k+4][2]` with `x:τ^4`, which is then `x[2]`, see `guaranteedDisjointAccesses`)
+	return disjoint()||underAccessFacts(crepl.write,comp,sc,&disjoint); // (also with the facts of the bounds that accesses through slices check, e.g., `k+4≤4` for `x[k..k+4][2]` with `x:τ^4`, which is then `x[2]`, see `guaranteedDisjointAccesses`)
+}
+void closureReplacedComponentError(Scope.DeclProp.ComponentReplacement* crepl,Declaration version_,Expression idx,Identifier cid,Scope sc,InType inType,Expression access=null,bool imprecise=false){ // (a closure accesses a component of an aggregate that may be the one that `crepl` replaces, see `captureComponentAggregate`)
+	if(idx.isSemError()||crepl.write.isSemError()) return;
+	auto comp=access?access:idx;
+	auto surely=!imprecise&&guaranteedOverlappingComponents(crepl.write,comp,idx.loc,sc,inType);
+	if(surely) sc.error(format("closure accesses component of aggregate `%s` that is being replaced",version_.getName),cid.loc);
+	else sc.error(format("closure may access component of aggregate `%s` that is being replaced",version_.getName),cid.loc);
+	sc.note("replaced component is here",crepl.write.loc);
+}
+void captureComponentAggregate(Identifier cid,Scope sc){ // (the aggregate of components that a closure accesses while other components of it are being replaced, from which they are disjoint, e.g., `x` for `[dup(x[i]) for i in 1..10]` in `with t:=H(x[0]) { … }`: the closure captures it as `const`, as other variables, with the values of the replaced components that it does not access, see `Scope.addCapture`)
+	if(cid.isSemError()||!cid.meaning) return;
+	cid.componentCapture=true;
+	scope(exit) cid.componentCapture=false;
+	DeadDecl[] failures;
+	auto meaning=lookupMeaning(cid,Lookup.constant,sc,true,&failures);
+	if(!meaning) cid.setSemError();
+}
+bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expression idx,Scope sc,InType inType,ConstResult constResult,Expression access=null,bool imprecise=false,Expression[] ranges=[])in{ // (`access`, `imprecise`, `ranges`: the component that `idx` accesses through slices, see `componentThroughSlices`)
+	assert(!!crepl.write);
+	assert(cast(IndexExp)idx||cast(SliceExp)idx);
+}do{
+	auto comp=access?access:idx;
+	bool indexed=constResult==ConstResult.indexed; // (e.g., `x[1]` in `x[1][1]` while `x[1][0]` is being replaced: the enclosing lookup is checked)
+	if(disjointFromReplaced(crepl,idx,sc,inType,constResult,access,ranges)) return false;
 	static if(language==silq)
 	if(constResult==ConstResult.yes||constResult==ConstResult.indexed)
 		if(!sc.getWithTransBody())
@@ -11853,6 +11890,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 			}
 		}
 		if(!replaceIndex){
+			bool captureAggregate=false;
 			foreach(vcrepl;sc.versionComponentReplacements(cid.meaning)){ // (e.g., also the components of `x` that an enclosing `with` statement borrows after a write of another component in its body)
 				auto version_=vcrepl[0],crepl=vcrepl[1];
 				if(crepl.write){
@@ -11862,13 +11900,15 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 					if(!sameScope&&rid.scope_&&cid.scope_)
 						if(rid.scope_.getFunction()&&rid.scope_.getFunction() is cid.scope_.getFunction())
 							sameScope=true;
-					if(rid.meaning is version_&&cid.scope_&&!sameScope&&cid.meaning.scope_&&cid.scope_.getFunction() !is cid.meaning.scope_.getFunction()){ // (a closure does not capture the aggregate, only replaced components)
-						if(!idx.isSemError()&&!crepl.write.isSemError()){
-							sc.error(format("cannot capture aggregate `%s` while its components are being replaced",version_.getName),cid.loc);
-							sc.note("replaced component is here",crepl.write.loc);
+					if(rid.meaning is version_&&cid.scope_&&!sameScope&&cid.meaning.scope_&&cid.scope_.getFunction() !is cid.meaning.scope_.getFunction()){ // (a closure, which captures the aggregate with the replaced components, which it does not access, see `captureComponentAggregate`)
+						if(idx.isSemError()||crepl.write.isSemError()||!disjointFromReplaced(crepl,idx,sc,inType,context.constResult,access is idx?null:access,ranges)){
+							closureReplacedComponentError(crepl,version_,idx,cid,sc,inType,access is idx?null:access,imprecise);
+							idx.setSemError();
+							break;
 						}
-						idx.setSemError();
-						break;
+						cid.constLookup=true;
+						captureAggregate=true;
+						continue;
 					}
 					if(rid.meaning is version_ && cid.scope_ && sameScope){
 						cid.constLookup=true;
@@ -11889,6 +11929,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 					}
 				}
 			}
+			if(captureAggregate&&!idx.isSemError()&&context.constResult!=ConstResult.indexed) captureComponentAggregate(cid,sc); // (not of an index or a slice that a lookup accesses, e.g., `x[1]` in `x[1][0]`, which the enclosing lookup captures)
 		}
 	}
 	static if(language==silq)
@@ -12040,6 +12081,7 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression ac
 		}
 		return r;
 	}
+	bool captureAggregate=false; // (as for an index)
 	foreach(vcrepl;sc.versionComponentReplacements(cid.meaning)){
 		auto version_=vcrepl[0],crepl=vcrepl[1];
 		if(!crepl.write) continue;
@@ -12049,13 +12091,16 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression ac
 		if(!sameScope&&rid.scope_&&cid.scope_)
 			if(rid.scope_.getFunction()&&rid.scope_.getFunction() is cid.scope_.getFunction())
 				sameScope=true;
-		if(rid.meaning is version_&&cid.scope_&&!sameScope&&cid.meaning.scope_&&cid.scope_.getFunction() !is cid.meaning.scope_.getFunction()){ // (a closure does not capture the aggregate, only replaced components)
-			if(!crepl.write.isSemError()){
-				sc.error(format("cannot capture aggregate `%s` while its components are being replaced",version_.getName),cid.loc);
-				sc.note("replaced component is here",crepl.write.loc);
+		if(rid.meaning is version_&&cid.scope_&&!sameScope&&cid.meaning.scope_&&cid.scope_.getFunction() !is cid.meaning.scope_.getFunction()){ // (a closure, as for an index, see `expressionSemanticImpl(IndexExp)`)
+			if(context.constResult==ConstResult.indexed) continue; // (the aggregate of an index or of a slice, which is checked as the component that it accesses through this slice instead, as below)
+			if(sl.isSemError()||crepl.write.isSemError()||!disjointFromReplaced(crepl,sl,sc,inType,context.constResult,access,ranges)){
+				closureReplacedComponentError(crepl,version_,sl,cid,sc,inType,access,imprecise);
+				sl.setSemError();
+				return sl;
 			}
-			sl.setSemError();
-			return sl;
+			cid.constLookup=true;
+			captureAggregate=true;
+			continue;
 		}
 		if(rid.meaning is version_&&cid.scope_&&sameScope){
 			cid.constLookup=true;
@@ -12070,6 +12115,7 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression ac
 			if(auto r=hoisted()) return r;
 		}
 	}
+	if(captureAggregate) captureComponentAggregate(cid,sc);
 	return null;
 }
 Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
@@ -12497,10 +12543,14 @@ FunctionDef vectorForFunction(VectorForExp vfe,Expression elemTy,ExpSemContext c
 	fd.annotation=pure_;
 	fd.inferAnnotation=true;
 	fd.loc=vfe.loc;
+	fd.elementOf=vfe;
 	auto le=mk!LambdaExp(vfe.loc,fd);
-	auto fle=expressionSemantic(le,context.nestConsumed);
+	auto lcontext=context.nestConsumed;
+	lcontext.inConst=InConst.yes; // (the uses of the variables that the function captures end at the vector comprehension, which evaluates it, rather than at the function, whose value it does not keep: e.g., a `let` for the forgets after their last uses goes around the comprehension, see `LastUses.constUse`, as the function itself is not part of the program)
+	auto fle=expressionSemantic(le,lcontext);
 	propErr(fle,vfe);
 	auto nle=cast(LambdaExp)fle;
+	assert(nle||fle.isSemError(),text(fle));
 	if(!nle) return null;
 	return nle.fd;
 }
@@ -14119,7 +14169,11 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		erpBeforeBody(fd); // early-return elimination, stage 1
 		openParameters(fd,fsc);
 	}
-	static if(language==silq) if(fd.lowersLoop&&fd.body_&&fd.body_.blscope_) fd.body_.blscope_.facts=loopFunctionFacts(fd);
+	static if(language==silq) if(fd.body_&&fd.body_.blscope_){
+		if(fd.lowersLoop) fd.body_.blscope_.facts=loopFunctionFacts(fd);
+		else if(fd.elementOf) fd.body_.blscope_.facts=comprehensionFacts(fd);
+		else if(Id.s!"silq-join" !in fd.attributes&&fd.scope_&&fd.scope_.getFunction()) fd.body_.blscope_.facts=closureFacts(fd);
+	}
 	auto bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
 	fd.body_=bdy;
 	fd.type=unit;

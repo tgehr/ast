@@ -1423,6 +1423,7 @@ class Identifier: Expression{
 	}
 	bool isTemporary=false; // introduced by the compiler for an intermediate value
 	static if(language==silq) bool loopArgument=false; // (moved to the function of a loop of `--remove-loops`: the analysis of the loop checked its accesses of the components that the conditions around it read, see `Scope.consume`)
+	static if(language==silq) bool componentCapture=false; // (the aggregate of a component that a closure accesses while other components of it are being replaced: the closure captures it, see `ast.semantic_.captureComponentAggregate`)
 	override string toString(){
 		if(auto initializer=temporaryInitializer()) return _brk(initializer);
 		static if(language==silq) return _brk((moved?"move(":"")~(classical?"!":"")~name~(moved?")":""));

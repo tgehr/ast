@@ -377,6 +377,7 @@ class FunctionDef: FixedPointDeclaration{
 	bool inferAnnotation=false;
 	static if(language==silq) bool lowersLoop=false; // (the function of a loop that `ast.looplowering` defines, whose non-`const` parameters the call moves)
 	static if(language==silq) LoweredForRange loweredFor; // (the function of a `for` loop over a range: how its first parameter, for the loop variable, relates to the bounds, see `ast.semantic_.loopFunctionFacts`)
+	static if(language==silq) VectorForExp elementOf; // (the function of the elements of a vector comprehension, whose body has the facts at the comprehension and the bounds of its parameter, see `ast.semantic_.comprehensionFacts`)
 	Location annotationLoc; // (explicit annotation)
 	Expression[Annotation.max+1] weakenedBy; // weakenedBy[a]: why inferred annotation is below `a`
 	void weakenAnnotation(Annotation annotation,Expression cause){
@@ -397,6 +398,7 @@ class FunctionDef: FixedPointDeclaration{
 		inferAnnotation=fd.inferAnnotation;
 		static if(language==silq) lowersLoop=fd.lowersLoop;
 		static if(language==silq) loweredFor=fd.loweredFor;
+		static if(language==silq) elementOf=fd.elementOf;
 		annotationLoc=fd.annotationLoc;
 		weakenedBy=fd.weakenedBy;
 		attributes=fd.attributes.dup;
