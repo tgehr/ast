@@ -4665,6 +4665,46 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		}
 	}
 	spanOfDg=&spanOf;
+	Expression runs=null; // (where the loop runs an iteration, if it is a `for` loop over a range whose bounds do not change within it, e.g., `k+1<8` for `for i in k+1..8 { … }`, or a `repeat` loop, analyzed: the borrows happen only then if a slice is only within the aggregate then, see `loopRange`)
+	Fact[] runsFacts;
+	bool conditional=false; // (some borrow needs `runs`, see `loopRange`)
+	{
+		auto handler=sc.handler;
+		handler.suppress++;
+		scope(exit) handler.suppress--;
+		Expression cond=null;
+		static if(is(T==ForExp)) if(forLoops.length==0&&loop.aggr.isRange){
+			forLoops~=q(cast(Declaration)loop.loopVar,loop);
+			auto vb=valueBounds(0);
+			forLoops=forLoops[0..$-1];
+			Expression.CopyArgs pargs={ preserveSemantic: true };
+			if(vb[0]&&fixedIndex(vb[0])&&fixedIndex(vb[1])) cond=mk!LtExp(loop.loc,vb[0].copy(pargs),vb[1].copy(pargs));
+		}
+		static if(is(T==RepeatExp)) if(loop.num.type&&fixedIndex(loop.num)){
+			Expression.CopyArgs pargs={ preserveSemantic: true };
+			auto zero=LiteralExp.makeInteger(0);
+			zero.loc=loop.loc;
+			cond=mk!LtExp(loop.loc,zero,loop.num.copy(pargs));
+		}
+		if(cond){
+			auto r=expressionSemantic(cond,ctx);
+			if(r.isSemCompleted()&&r.type==Bool(true)){
+				runs=r;
+				runsFacts=conditionFacts(r,true);
+			}
+		}
+	}
+	bool withRunsFacts(scope bool delegate() dg){ // (`dg` with the facts of `runs`, see `conditional`)
+		if(!runsFacts.length) return false;
+		Scope s=sc;
+		while(s&&cast(RawProductScope)s) s=s.parentScope();
+		auto bs=cast(BlockScope)s;
+		if(!bs) return false;
+		auto prev=bs.facts;
+		bs.facts=prev~runsFacts;
+		scope(exit) bs.facts=prev;
+		return dg();
+	}
 	SliceExp loopRange(Expression node,Expression agg,Expression length){ // (for an index that changes within the loop only with the variables of `for` loops around it over ranges, see `spanOf`: a slice that contains its values and is within the aggregate before the loop, also where the loop does not run, the tightest one, e.g., `x[0..2]` for `x[i]` in `for i in 0..2 { … }`, or `x[1..3]` for `x[i+1]`, which the facts of the loop variables set apart from the borrowed components, see `ast.semantic_.forRangeFacts`; e.g., `x[0..n]` for `x[j]` in `for i in 0..n { for j in i+1..n { … } }`, as `x[1..n]` is not a slice for `n=0`)
 		auto ie=cast(IndexExp)node;
 		if(!ie||!length) return null;
@@ -4687,12 +4727,29 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 			zero.loc=ie.loc;
 			return guaranteedOrderedValues(zero,l,false,loop.loc,sc,InType.no);
 		}
-		foreach(l;lows) foreach(h;highs) if(natural(l)&&guaranteedOrderedValues(l,h,false,loop.loc,sc,InType.no)&&guaranteedOrderedValues(h,length,false,loop.loc,sc,InType.no)){ // (the slice is valid before the loop, also where the loop does not run)
+		bool valid(Expression l,Expression h){ return natural(l)&&guaranteedOrderedValues(l,h,false,loop.loc,sc,InType.no)&&guaranteedOrderedValues(h,length,false,loop.loc,sc,InType.no); }
+		bool apart(SliceExp sl){ // (from the components that the code around the loop replaces)
+			auto aid=cast(Identifier)agg;
+			return aid&&aid.meaning&&sc.versionComponentReplacements(aid.meaning).all!(vc=>vc[1].location&&!vc[1].blocksAggregate&&guaranteedDisjointAccesses(vc[1].location,sl,loop.loc,sc,InType.no));
+		}
+		foreach(l;lows) foreach(h;highs) if(valid(l,h)){ // (the slice is valid before the loop, also where the loop does not run)
 			auto sl=mk!SliceExp(ie.loc,agg,l,h);
 			if(!first) first=sl;
-			auto aid=cast(Identifier)agg;
-			if(aid&&aid.meaning&&sc.versionComponentReplacements(aid.meaning).all!(vc=>vc[1].location&&!vc[1].blocksAggregate&&guaranteedDisjointAccesses(vc[1].location,sl,loop.loc,sc,InType.no))) // (one that the components that the code around the loop replaces are known to be apart from, if any, e.g., `x[0..n]` while it replaces `x[n]`, see below)
-				return sl;
+			if(apart(sl)) return sl; // (one that the components that the code around the loop replaces are known to be apart from, if any, e.g., `x[0..n]` while it replaces `x[n]`, see below)
+		}
+		if(!first||!apart(first)){ // (otherwise, one that is valid where the loop runs, borrowed only then, see `conditional`, e.g., `x[k+1..8]` for `x[i]` in `for i in k+1..8 { … }` while it replaces `x[0]`)
+			SliceExp r=null;
+			withRunsFacts((){
+				foreach(l;lows) foreach(h;highs) if(valid(l,h)){
+					auto sl=mk!SliceExp(ie.loc,agg,l,h);
+					if(apart(sl)){ r=sl; return true; }
+				}
+				return false;
+			});
+			if(r){
+				conditional=true;
+				return r;
+			}
 		}
 		return first;
 	}
@@ -4943,6 +5000,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 				if(!ac.isSemError()) checkFacts~=conditionFacts(ac,true);
 			}
 		}
+		if(bs&&conditional) checkFacts~=runsFacts; // (the borrows only happen where the loop runs, see `conditional`)
 		if(checkFacts.length){
 			prev=bs.facts;
 			bs.facts=prev~checkFacts;
@@ -5031,6 +5089,10 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	}
 	auto with_=at(new WithExp(at(new CompoundExp(borrows)),at(new CompoundExp([cast(Expression)nloop]))));
 	auto lowered=at(new CompoundExp(checks.map!(c=>cast(Expression)at(new AssertExp(c))).array~cast(Expression)with_)); // (the checks of the accesses through slices, which the borrows do as well, before the loop)
+	if(conditional){ // (only where the loop runs: otherwise, the borrowed slices may not be within the aggregates, and the loop does nothing)
+		Expression.CopyArgs dargs;
+		lowered=at(new CompoundExp([cast(Expression)at(new IteExp(runs.copy(dargs),lowered,null))]));
+	}
 	auto before=sc.rnsymtab.dup;
 	scope(success) linkLoweredVariables(sc,before);
 	restoreBeforeLoop(loop,state,sc);
