@@ -1916,6 +1916,13 @@ bool availableAfter(Expression e,Id n,bool avail=true){ // (whether a classical 
 	return avail;
 }
 Id[] classicalEscapingNames(Expression e){ return escapingIdentifiers(e).filter!(id=>id.type&&id.type.isClassical()).map!nameOf.array; }
+static if(language==silq) bool singleValued(Expression t){ // (a type with a single value, e.g., `𝔹^0`, the type of an empty slice of a quantum aggregate, or `𝟙`: a variable of such a type carries no information)
+	while(auto ct=cast(ClassicalTy)t) t=ct.inner;
+	if(!t) return false;
+	if(auto vt=cast(VectorTy)t) if(auto n=vt.num.asIntegerConstant(true)) return n.get()==0;
+	if(auto tt=t.isTupleTy()) return iota(tt.length).all!(i=>singleValued(tt[i]));
+	return false;
+}
 }
 
 Expression[] transStatements(WithExp we){ // (also those of nested blocks, e.g., `a:=t` for the component `t` that an enclosing `with` statement borrows in `with { a:=v[0]; } do { … }`)
@@ -3475,7 +3482,8 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				if(auto we=cast(WithExp)s) if(classifyStatement(s)!=ComputationClass.classical){ // (the reversal of the body recomputes the definitions, see `projection`: the recomputation of the block would not see the versions after it, also of a variable that an earlier statement forgets or moves, or that it reads before it forgets or moves it itself)
 					auto again=changes(we.bdy)[1];
 					readAgain[j]=again.filter!(n=>!availableAfter(s,n)&&readsBefore(s,n)).array;
-					foreach(n;chain(again,classicalDefined[j])) if(availableAfter(s,n)&&!lossy[j].canFind(n)&&!unsupported[j].canFind(n)&&!movedIntoItself(s,n)){
+					auto singles=escapingIdentifiers(s).filter!(id=>id.type&&singleValued(id.type)).map!nameOf.array; // (variables that carry no information, which the reversal defines anew, e.g., the temporary of the replacement of an empty slice of a quantum aggregate, `__tmp` for `x[m..m]:=flip(x[m..m])`, whose body defines it again, with type `𝔹^0`)
+					foreach(n;chain(again,classicalDefined[j])) if(!singles.canFind(n)&&availableAfter(s,n)&&!lossy[j].canFind(n)&&!unsupported[j].canFind(n)&&!movedIntoItself(s,n)){
 						bool survives;
 						auto self=consumesBeforeDefining(we.bdy,n,&survives),consumed=again.canFind(n)||self,local=ofBlock(j,n);
 						if(self&&!survives&&local&&!readsBefore(s,n)&&definedInBlocks(we.bdy,n)) lossy[j]~=n; // (it only forgets the version before it of a variable of the block, on each path, which is lost, as for other statements, e.g., `v` for `v:=j+1; with { … } do { with { … } do { forget(v); } v:=2; … }`: the reversal of the body receives the new version, see `reversal`)

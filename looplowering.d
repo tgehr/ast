@@ -2610,6 +2610,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		auto range=loop.aggr.isRange;
 		if(!range||!loop.loopVar) return null;
 	}
+	static if(language==silq) state.liftedUnsliced=SetX!Id.init;
 	if(loop.noSplit||containsReturn(loop.bdy)) return null;
 	static if(isDoWhile){
 		if(!loop.exitScope||isTrue(loop.cond)||containsReturn(loop.reset)) return null;
@@ -2709,9 +2710,14 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(v;exitLifted) if(v !in replayed) allReplayed=false;
 			if(allReplayed) return null;
 		}
+		foreach(v;liftedNames) state.liftedUnsliced.insert(v); // (in case the loop is not sliced, see `FixedPointIterState.liftedUnsliced`)
+		foreach(v;exitLifted) state.liftedUnsliced.insert(v);
 		foreach(v;exitLifted) if(!coercible(exitTypes[v])) return null;
 		foreach(v;liftedNames) foreach(d;loop.exitScope.mergedVars) if(d.mergedInto&&d.mergedInto.name&&d.mergedInto.name.id==v) if(!coercible(typeForDecl(d.mergedInto))) return null;
-	}else if(!liftedNames.length) return null;
+	}else{
+		if(!liftedNames.length) return null;
+		static if(language==silq) foreach(v;liftedNames) state.liftedUnsliced.insert(v); // (as above)
+	}
 	static Id[] sorted(ref SetX!Id s){
 		Id[] r;
 		foreach(x;s) r~=x;
@@ -4818,7 +4824,7 @@ Expression lowerLoop(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags f
 	static if(language==silq){
 		if(auto ce=cast(CompoundExp)r){
 			ce.lowersLoop=true;
-			if(!loopContainsReturn(loop)) ce.loweredFrom=loop; // (e.g., reversed as the loop)
+			if(!loopContainsReturn(loop)&&!sc.loopContinuation.used) ce.loweredFrom=loop; // (e.g., reversed as the loop; not with the code after it, see `lowerLoopImpl`)
 		}
 		if(auto u=state.unreachable){
 			assert(u.analyzed);
@@ -4881,15 +4887,28 @@ private void restoreBeforeLoop(Expression loop,ref FixedPointIterState state,Sco
 	static if(language==silq) if(isEmpty(loop)) if(auto bs=cast(BlockScope)sc) if(bs.isBranch&&!bs.loweredLoopEnd) bs.loweredLoopEnd=new AbortingBranchEnd(bs); // (the lowering passes the variables that the loop carries to a function that does not return and drops the code after it, see `abortingBranchEnd`)
 	sc.restoreStateSnapshot(state.origStateSnapshot);
 }
-private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags){
+private bool callsNonQfree(T)(T loop){ // (whether the function of the lowering of `loop` is not `qfree`, see `lowerLoopImpl`)
+	bool r=false;
+	void check(Expression e){ visitStm(e,(Expression x){ if(auto ce=cast(CallExp)x) if(auto ft=cast(FunTy)ce.e.type) if(!ft.isSquare&&ft.annotation<Annotation.qfree) r=true; }); }
+	check(loop.bdy);
+	static if(is(T==WhileExp)) check(loop.cond);
+	static if(language==silq) static if(is(T==DoWhileExp)){
+		check(loop.cond);
+		check(loop.reset);
+	}
+	return r;
+}
+private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags,bool keepLifted=false){ // (`keepLifted`: with the code after the loop, see below)
 	static if(language==silq) enum isDoWhile=is(T==DoWhileExp);
 	else enum isDoWhile=false;
 	static if(language==silq) bool singleIteration=definitelyReturns(loop.bdy); // (the body does not complete an iteration, also where it returns: the variables keep their known values, as for the analysis of the loop, e.g., `x` in `x:=vector(m,0:𝔹); while k<1 { …; m+=2; x:=vector(m,0:𝔹); …; return x; }`, which is forgotten before `m+=2`, but not as a parameter of a recursive function)
 	else enum singleIteration=false;
-	static if(language==silq) if(auto r=borrowAccessedComponents(loop,state,sc,flags)) return r;
-	if(!singleIteration){
-		if(auto r=sliceLoop(loop,state,sc,flags)) return r;
-		static if(!isDoWhile) if(auto r=splitLoop(loop,state,sc,flags)) return r;
+	if(!keepLifted){
+		static if(language==silq) if(auto r=borrowAccessedComponents(loop,state,sc,flags)) return r;
+		if(!singleIteration){
+			if(auto r=sliceLoop(loop,state,sc,flags)) return r;
+			static if(!isDoWhile) if(auto r=splitLoop(loop,state,sc,flags)) return r;
+		}
 	}
 	enum returnOnlyMoved=false; // (experimental)
 	enum separateConstParams=true; // (necessary inside a `with` transformation)
@@ -4917,6 +4936,10 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	// the statements after the loop (which end in a `return`) become the base case of the recursion
 	Expression[] continuation=null;
 	static if(language==silq) if(!isEmpty(loop)&&loopContainsReturn(loop)&&!singleIteration) continuation=sc.loopContinuation.take(loop,true); // (not after a loop that does not exit normally, e.g., `repeat 2 { return 1; }`, see `lowerLoop`, or one whose body does not complete an iteration, which is lowered as an `if` statement)
+	static if(language==silq) if(keepLifted){
+		continuation=sc.loopContinuation.takeEnding(loop); // (see below)
+		assert(continuation.length);
+	}
 	// with a continuation, lifted loop-carried variables are threaded through the recursion as `const`
 	// parameters, so that they are still lifted in the code after the loop and in join points in the body
 	foreach(st;continuation){ // (the continuation becomes part of the recursive function)
@@ -5181,6 +5204,15 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			r.loc=e[0].loc;
 			returnTpl.e~=r;
 		}
+	}
+	static if(language==silq) static if(is(T==WhileExp)||isDoWhile) if(!continuation&&state.liftedUnsliced.length&&!isEmpty(loop)&&!singleIteration&&sc.loopContinuation.offersEnding(loop)&&callsNonQfree(loop)){ // (the function would return lifted values without their dependencies, as loop slicing does not lower the loop and the function is not `qfree`, see `FixedPointIterState.liftedUnsliced`, nor computes them again after the loop, e.g., `a` and `g` after `do{ (a[1],g):=(0:𝔹,()⇒a[1]); s+=measure(g()) as !ℕ; }while s<2;`: the code after the loop becomes part of the function, as for a loop with early returns, so that it has them, e.g., to forget them implicitly; not for a `for` or a `repeat` loop, which is reversed as the loop, see `lowerLoop`)
+		static Identifier returned(Expression e){
+			if(auto tae=cast(TypeAnnotationExp)e) e=tae.e;
+			return cast(Identifier)e;
+		}
+		bool lost=returnTpl.e.any!(e=>returned(e)&&returned(e).id in state.liftedUnsliced);
+		static if(isDoWhile) lost|=exitLocals.any!(e=>e[0].id in state.liftedUnsliced);
+		if(lost) return lowerLoopImpl(loop,state,sc,flags,true);
 	}
 	auto cee=mk!Identifier(loop.loc,fi);
 	Identifier[] constTmpNames;
@@ -6514,6 +6546,14 @@ struct LoopContinuation{
 		stms=null;
 		target=null;
 		return r;
+	}
+	// whether a continuation that ends in a `return` is offered to `loop`, also where the loop does not contain one
+	bool offersEnding(Expression loop){
+		return stms.length&&target is loop&&stms.any!endsWithReturn;
+	}
+	Expression[] takeEnding(Expression loop){
+		if(!offersEnding(loop)) return null;
+		return take(loop);
 	}
 	// after analyzing the loop statement `original`: whether the continuation was absorbed
 	bool finish(Expression original){

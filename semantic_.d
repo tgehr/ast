@@ -2659,6 +2659,7 @@ struct FixedPointIterState{
 	bool dummyAnalysisRan=false;
 	static if(language==silq) UnreachableCode unreachable=null; // (see `lowerLoop`)
 	static if(language==silq) SetX!Id loopChanged; // (see `BlockScope.loopChanged`)
+	static if(language==silq) SetX!Id liftedUnsliced; // (the lifted values that the loop carries or defines, where loop slicing does not lower it: the recursive function of the lowering returns them without their dependencies unless it is `qfree`, see `ast.looplowering.sliceLoop` and `ast.looplowering.lowerLoopImpl`)
 	void beginIteration(){
 		prevStateSnapshot=nextStateSnapshot;
 		prevFlags=nextFlags;
@@ -6774,7 +6775,7 @@ Expression lowerIndexReplacement(CompoundExp[] prologues,CompoundExp[] epilogues
 		if(!prev){
 			prev=new CompoundExp([current]);
 			prev.loc=current.loc;
-			prev.type=unit;
+			prev.type=definitelyReturns(current)?bottom:unit; // (as for an analyzed block, e.g., `⊥` for a `with` statement whose transformation aborts, `with { t:=(x[k] coerce ⊥); } do { … }`, which then replaces `x[k]`: so does the replacement, see `withType`)
 			propErr(current,prev);
 			prev.setSemCompleted();
 		}
