@@ -3985,6 +3985,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					static if(language==silq){ // (which the copied code mentions, see `ast.scope_.Scope.mergeWitnesses`)
 						nite.mergeWitnessNames=ite.mergeWitnessNames;
 						nite.mergeWitnessVars=ite.mergeWitnessVars.map!(v=>copyOf.get(v,v)).array;
+						nite.erpId=ite.erpId; // (for its join point in the function of the loop, see `returnShape` in `lowerLoopImpl`)
 					}
 					r~=nite;
 					break;
@@ -4257,6 +4258,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						static if(language==silq){ // (which the copied code mentions, see `ast.scope_.Scope.mergeWitnesses`)
 							nite.mergeWitnessNames=ite.mergeWitnessNames;
 							nite.mergeWitnessVars=ite.mergeWitnessVars.map!(v=>inner.get(v,v)).array;
+							nite.erpId=ite.erpId; // (as above)
 						}
 						r~=nite;
 						break;
@@ -5541,6 +5543,8 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		constParamDef.loc=loop.loc;
 	}
 	bool isInfinite=isEmpty(loop);
+	static if(language==silq) bool returnShape=!isDoWhile&&!continuation&&!isInfinite&&!loopContainsReturn(loop)&&containsContinuationLoop(loop.bdy); // (each iteration returns the result of the next one, also from the join points of the conditionals around such a loop, which can then take the rest of the iteration, see `restartForContinuation`)
+	else enum returnShape=false;
 	bool isCertainReturn=definitelyReturns(loop.bdy);
 	static if(is(T==WhileExp)||isDoWhile){
 		auto ncond=loop.cond.copy(cargsDefault);
@@ -5739,7 +5743,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		nrst.s=flattenStatementBlocks(nrst.s);
 		nrst.s=reachableStatements(nrst.s);
 	}else if(!isCertainReturn){
-		if(continuation){
+		if(continuation||returnShape){
 			auto thene=mk!ReturnExp(ce.loc,ce);
 			nbdy.s~=thene;
 			static if(language==silq) if(auto ns=erpTransform(nbdy.s,loopCaptures())) nbdy.s=ns;
@@ -5879,7 +5883,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				auto ite=at(new IteExp(ncond,at(new CompoundExp([])),at(new CompoundExp(exit))));
 				nbdy.s~=[cast(Expression)ite]~nrst.s~next;
 			}
-			if(continuation) if(auto ns=erpTransform(nbdy.s,loopCaptures())) nbdy.s=ns;
+			if(continuation||!loopContainsReturn(loop)&&containsContinuationLoop(loop.bdy)) if(auto ns=erpTransform(nbdy.s,loopCaptures())) nbdy.s=ns; // (see `returnShape`)
 		}
 		bdy=nbdy;
 	}}else if(continuation){
@@ -5887,11 +5891,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		auto ite=mk!IteExp(loop.loc,ncond,nbdy,othw);
 		bdy=ite;
 	}else if(!isInfinite){
-		adjustEarlyReturns(nbdy);
+		if(!returnShape) adjustEarlyReturns(nbdy); // (with `returnShape`, the loop does not return, but `nbdy` returns the next iteration)
 		//auto othwe=new ReturnExp(returnTpl) // avoid non-toplevel return
 		Expression retexp=returnTpl;
 		if(hasEarlyReturns) retexp=inj(retexp,false);
-		auto othwe=mk!DefineExp(loop.loc,retName.copy(cargsDefault),retexp);
+		Expression othwe=returnShape?mk!ReturnExp(loop.loc,retexp):mk!DefineExp(loop.loc,retName.copy(cargsDefault),retexp);
 		auto othw=new CompoundExp([othwe]);
 		othw.loc=othwe.loc;
 		if(unreached){ // (the condition is evaluated, e.g., it may consume variables)
@@ -5906,7 +5910,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	}else bdy=nbdy;
 	auto fdn=mk!Identifier(loop.loc,fi);
 	Expression ret=null;
-	if(!isDoWhile&&!continuation&&(!isInfinite||!isCertainReturn)){
+	if(!isDoWhile&&!continuation&&!returnShape&&(!isInfinite||!isCertainReturn)){
 		ret=new ReturnExp(retName.copy(cargsDefault)); // avoid non-toplevel return
 		ret.loc=loop.loc;
 	}
@@ -6260,10 +6264,26 @@ bool containsDoWhile(Expression e){ // (not supported by `splitLoop`)
 	visitStm(e,(Expression x){ if(cast(DoWhileExp)x) r=true; });
 	return r;
 }
-bool hasLoopWithReturn(Expression e,bool exiting=false){ // (`exiting`: one that may also exit normally, whose lowering absorbs the code after it, see `LoopContinuation`, not one after which that code is not reached, e.g., `while true { if k { return x; } }`; also a loop that needs the code after it, see `continuationLoops`)
+bool hasLoopWithReturn(Expression e,bool exiting=false,bool nestedNeeds=true){ // (`exiting`: one that may also exit normally, whose lowering absorbs the code after it, see `LoopContinuation`, not one after which that code is not reached, e.g., `while true { if k { return x; } }`; also a loop that needs the code after it, see `continuationLoops`, unless `!nestedNeeds` and it is within another loop, whose function provides that code, see `returnShape` in `lowerLoopImpl`)
+	bool r=false;
+	void visit(Expression root,bool inLoop){
+		visitStmSkip(root,(Expression x){
+			if(!isLoopStatement(x)) return true;
+			if(containsReturn(x)&&!(exiting&&endsWithReturn(x))||(nestedNeeds||!inLoop)&&x.loc.rep.ptr&&x.loc.rep.ptr in continuationLoops) r=true;
+			if(inLoop||nestedNeeds) return true;
+			visit(x,true);
+			return false;
+		});
+	}
+	visit(e,false);
+	return r;
+}
+// whether `e` contains a loop that needs the code after it (see `continuationLoops`)
+bool containsContinuationLoop(Expression e){
+	if(!continuationLoops.length) return false;
 	bool r=false;
 	visitStm(e,(Expression x){
-		if(isLoopStatement(x)) if(containsReturn(x)&&!(exiting&&endsWithReturn(x))||x.loc.rep.ptr&&x.loc.rep.ptr in continuationLoops) r=true;
+		if(isLoopStatement(x)&&x.loc.rep.ptr&&x.loc.rep.ptr in continuationLoops) r=true;
 	});
 	return r;
 }
@@ -6280,11 +6300,11 @@ final class ContinuationRestart: Exception{
 // (for a loop that needs the code after it, which the rest of its block does not end in a `return`: if the blocks around it
 // up to the body of its function are branches of conditionals under classical control, whose code after them the
 // early-return elimination can move into join points, see `erpTransform`, also within the join points that it made already
-// (e.g., for an earlier such loop: their function is analyzed again), and the analysis of the function has not reported
-// errors so far, which it would report again, the function is analyzed again with the early-return elimination, once for
-// each such loop (`continuationLoops`); otherwise, the lowering returns the values after the loop as for other loops, after
-// which they may not be forgotten, e.g., within a `with` body or within the body of another loop, whose function the
-// lowering generates)
+// (e.g., for an earlier such loop: their function is analyzed again) and within the function of an enclosing loop (whose
+// iterations then end in `return`s, see `returnShape` in `lowerLoopImpl`: the function that it lowers is analyzed again),
+// and the analysis of the function has not reported errors so far, which it would report again, the function is analyzed
+// again with the early-return elimination, once for each such loop (`continuationLoops`); otherwise, the lowering returns
+// the values after the loop as for other loops, after which they may not be forgotten, e.g., within a `with` body)
 static if(language==silq)
 void restartForContinuation(Expression loop,Scope sc){
 	auto key=loop.loc.rep.ptr;
@@ -6298,18 +6318,22 @@ void restartForContinuation(Expression loop,Scope sc){
 		auto bs=cast(BlockScope)s;
 		if(!bs||bs.quantumControlled) return;
 		if(auto fsc=cast(FunctionScope)bs.parentScope()){ // (the body of a function)
-			if(Id.s!"silq-join" !in fsc.fd.attributes){
-				fd=fsc.fd;
-				break;
+			if(Id.s!"silq-join" in fsc.fd.attributes){
+				s=fsc.fd.scope_; // (a join point, which is in the block of its conditional, see `erpTransformImpl`)
+				continue;
 			}
-			s=fsc.fd.scope_; // (a join point, which is in the block of its conditional, see `erpTransformImpl`)
-			continue;
+			fd=fsc.fd;
+			if(Id.s!"silq-loop" in fd.attributes){ // (the function of an enclosing loop, whose iterations then return the next ones, wherever the loop is, see `returnShape` in `lowerLoopImpl`: the function that it lowers is analyzed again)
+				do fd=fd.scope_?fd.scope_.getFunction():null;
+				while(fd&&(Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes));
+			}
+			break;
 		}
 		auto ite=bs.isBranch?cast(IteExp)bs.conditional:null;
 		if(!ite||!ite.cond.type||!ite.cond.type.isClassical()) return;
 		s=bs.parentScope();
 	}
-	if(!fd||fd.erpStage==1||fd.erpStage==2&&!fd.erpOrigBody_||Id.s!"silq-loop" in fd.attributes) return;
+	if(!fd||fd.erpStage==1||fd.erpStage==2&&!fd.erpOrigBody_) return;
 	if(fd.errorsBeforeBody<0||sc.handler.nerrors!=fd.errorsBeforeBody) return;
 	continuationLoops[key]=true;
 	throw new ContinuationRestart(fd);
@@ -7470,9 +7494,14 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 			r~=explicitStm(s);
 			if(returns) break; // (the rest is not reached)
 			auto rest=guard(stms[i+1..$]);
-			if(rest.length) r~=at(new IteExp(notDone(),at(new CompoundExp(rest)),null));
+			if(rest.length) r~=guarded(at(new CompoundExp(rest)));
 			break;
 		}
+		return r;
+	}
+	IteExp guarded(CompoundExp b){
+		auto r=at(new IteExp(notDone(),b,null));
+		r.erpId=erpNextId++; // (for a join point within the function of the loop, which the stage 2 records, see `returnShape` in `lowerLoopImpl`)
 		return r;
 	}
 	CompoundExp guardBlock()(CompoundExp b){
@@ -7490,7 +7519,7 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 		if(auto ce=cast(CompoundExp)s) return [guardBlock(ce)];
 		// loops: skip iterations once done
 		CompoundExp loopBody(CompoundExp b){
-			auto nb=at(new CompoundExp([at(new IteExp(notDone(),guardBlock(b),null))]));
+			auto nb=at(new CompoundExp([cast(Expression)guarded(guardBlock(b))]));
 			nb.loc=b.loc;
 			return nb;
 		}
@@ -7539,7 +7568,7 @@ Expression[] erpTransformImpl(Expression[] stms,Expression[] tail,out bool ok,Se
 		if(auto cmp=cast(CompoundExp)s)
 			if(cmp.s.length==1&&isLoopStatement(cmp.s[0]))
 				s=cmp.s[0];
-		bool nested=(cast(IteExp)s||cast(CompoundExp)s)&&hasLoopWithReturn(s,true);
+		bool nested=(cast(IteExp)s||cast(CompoundExp)s)&&hasLoopWithReturn(s,true,false);
 		if(!nested){
 			r~=s;
 			if(tail.length&&endsWithReturn(s)&&i+1<stms.length){
