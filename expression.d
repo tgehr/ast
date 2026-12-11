@@ -1947,6 +1947,7 @@ class IndexExp: Expression{ //e[a]
 	override Expression evalImpl(){
 		auto ne=e.eval();
 		auto na=a.eval();
+		static if(language==silq) if(auto vfe=cast(VectorForExp)ne) if(auto r=vfe.elementAt(na)) return r.eval(); // (e.g., `τs[i]→σ` for `[τ→σ for τ in τs][i]`)
 		Expression[] exprs;
 		if(auto tpl=cast(TupleExp)ne) exprs=tpl.e;
 		if(auto vec=cast(VectorExp)ne) exprs=vec.e;
@@ -2308,6 +2309,7 @@ class CallExp: Expression{
 		if(ne is e && narg is arg) r=this;
 		else r=new CallExp(ne,narg,isSquare,isClassical_);
 		static if(language==silq) if(auto u=r.unfoldTypeAlias()) return u;
+		static if(language==silq) if(auto u=r.unfoldValueAlias()) if(u.type&&isSubtype(u.type,type)) return u;
 		// TODO: partially evaluate arbitrary functions
 		if(type.isClassical() || constLookup) {
 			if(auto sub=r.isDup()) if(isSubtype(sub.type,type)) return sub.eval(); // TODO: ok?
@@ -2329,6 +2331,33 @@ class CallExp: Expression{
 		auto r=body_.substitute(subst);
 		return isClassical_?r.getClassical():r;
 	}
+	static if(language==silq) private Expression unfoldValueAlias(){ // (the value that the call stands for if it applies a simple value alias to all of its arguments, e.g., `i₍₀₎` for `tag[τs][i₍₀₎](x)` after `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`, see `valueAliasBody`)
+		CallExp[] calls; // (innermost first)
+		Expression f=this;
+		for(auto ce=cast(CallExp)f;ce;ce=cast(CallExp)f){ calls=ce~calls; f=ce.e; }
+		auto id=cast(Identifier)f;
+		auto fd=id?cast(FunctionDef)id.meaning:null;
+		if(!fd) return null;
+		FunctionDef[] chain;
+		auto body_=valueAliasBody(fd,calls.length,chain);
+		if(!body_) return null;
+		MapSX!(Id,Expression) subst;
+		foreach(k,g;chain){
+			auto call=calls[k];
+			if(g.isSquare!=call.isSquare||!call.arg.isTotal()) return null; // (the value can mention a parameter more than once, or not at all)
+			Expression[] args=[call.arg];
+			if(g.isTuple){
+				auto targ=cast(TupleExp)call.arg;
+				if(!targ||targ.length!=g.params.length) return null;
+				args=targ.e;
+			}
+			foreach(i,p;g.params){
+				if(p.getId in subst) return null; // (a parameter that shadows another one)
+				subst[p.getId]=args[i];
+			}
+		}
+		return body_.substitute(subst);
+	}
 	// semantic information
 	bool checkReverse=true; // (calls to reverse in the frontend implementation of reverse are more liberal)
 	Declaration newFunctionVar=null; // `once` → `spent` replacement
@@ -2337,24 +2366,73 @@ class CallExp: Expression{
 
 static if(language==silq)
 Expression typeAliasBody(FunctionDef fd){ // (the type that a call of `fd` stands for, with its parameters, if `fd` is a simple parameterized type alias: its classical parameters determine the type that its body returns, it captures nothing, and the unfolding of the aliases that the type mentions terminates; otherwise `null`)
-	static Expression candidate(FunctionDef fd){
-		if(!fd.body_||fd.body_.s.length!=1||fd.capturedDecls.length||fd.isSemError()||!fd.body_.isSemCompleted()) return null;
-		if(!fd.params.all!(p=>p.vtype&&p.vtype.isClassical())) return null;
-		auto ret=cast(ReturnExp)fd.body_.s[0];
-		if(!ret||!ret.e||!ret.e.isSemCompleted()||ret.e.isSemError()||!isType(ret.e)||!ret.e.isDeterministic()) return null; // (e.g., not `uint[1+measure(q) as !ℕ]`)
-		return ret.e;
-	}
 	static bool recursive(FunctionDef fd,FunctionDef[] path){
 		if(path.canFind!((a,b)=>a is b)(fd)) return true;
-		auto body_=candidate(fd);
+		auto body_=typeAliasCandidate(fd);
 		if(!body_) return false;
 		foreach(x;body_.freeVars) if(auto g=cast(FunctionDef)x.meaning) if(recursive(g,path~fd)) return true;
 		return false;
 	}
-	auto body_=candidate(fd);
+	auto body_=typeAliasCandidate(fd);
 	if(!body_) return null;
 	foreach(x;body_.freeVars) if(auto g=cast(FunctionDef)x.meaning) if(recursive(g,[fd])) return null;
 	return body_;
+}
+static if(language==silq)
+private Expression typeAliasCandidate(FunctionDef fd){ // (the type that the body of `fd` returns, if its classical parameters determine it and it captures nothing, see `typeAliasBody`)
+	if(!fd.body_||fd.body_.s.length!=1||fd.capturedDecls.length||fd.isSemError()||!fd.body_.isSemCompleted()) return null;
+	if(!fd.params.all!(p=>p.vtype&&p.vtype.isClassical())) return null;
+	auto ret=cast(ReturnExp)fd.body_.s[0];
+	if(!ret||!ret.e||!ret.e.isSemCompleted()||ret.e.isSemError()||!isType(ret.e)||!ret.e.isDeterministic()) return null; // (e.g., not `uint[1+measure(q) as !ℕ]`)
+	return ret.e;
+}
+
+static if(language==silq)
+Expression valueAliasBody(FunctionDef fd,size_t calls,out FunctionDef[] chain){ // (the value that `calls` nested calls of `fd` and of the functions that their results are, `chain`, stand for, with the parameters of those functions, if `fd` is a simple value alias: the parameters determine the deterministic classical integer that the last body returns, the others return the next function, and the unfolding of the aliases that the value mentions terminates, as `fd` is not on a cycle of them; otherwise `null`, e.g., for a partial application)
+	auto body_=valueAliasCandidate(fd,chain);
+	if(!body_||chain.length!=calls) return null;
+	Declaration[] seen;
+	bool reaches(Expression e){ // (an alias that `e` mentions, or the value of a top-level variable that it mentions, e.g., `__alog₂` after `__alog₂:=log₂;`, evaluates to a value that mentions `fd`, see `typeAliasCandidate`)
+		foreach(x;e.freeVars){
+			auto d=x.meaning;
+			if(!d) continue;
+			if(d is fd) return true;
+			if(seen.canFind!((a,b)=>a is b)(d)) continue;
+			seen~=d;
+			if(auto g=cast(FunctionDef)d){
+				FunctionDef[] gchain;
+				if(auto gb=typeAliasCandidate(g)) if(reaches(gb)) return true;
+				if(auto gb=valueAliasCandidate(g,gchain)) if(reaches(gb)) return true;
+			}else if(auto vd=cast(VarDecl)d){
+				if(vd.isToplevelDeclaration()&&vd.initializer&&vd.initializer.isSemCompleted()&&reaches(vd.initializer)) return true;
+			}
+		}
+		return false;
+	}
+	if(reaches(body_)) return null;
+	return body_;
+}
+static if(language==silq)
+private Expression valueAliasCandidate(FunctionDef fd,ref FunctionDef[] chain){ // (the value that the body of `fd` returns through the bodies of the functions that it and they return, `chain`, if it is a deterministic classical integer that only their parameters determine, e.g., through the lengths of arrays, see `valueAliasBody`)
+	for(;;){
+		if(!fd.body_||fd.body_.s.length!=1||fd.isSemError()||!fd.body_.isSemCompleted()) return null;
+		auto ret=cast(ReturnExp)fd.body_.s[0];
+		if(!ret||!ret.e||!ret.e.isSemCompleted()||ret.e.isSemError()) return null;
+		chain~=fd;
+		if(auto le=cast(LambdaExp)ret.e){
+			if(!le.fd) return null;
+			fd=le.fd; // (a curried function, e.g., `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`)
+			continue;
+		}
+		auto body_=ret.e;
+		if(!hasKnownValueType(body_)||!body_.isDeterministic()||hasBinders(body_)) return null;
+		foreach(x;body_.freeVars){
+			if(!x.meaning) return null;
+			if(auto p=cast(Parameter)x.meaning.canonicalSource) if(chain.any!(g=>g.params.any!(q=>q is p))) continue; // (also a version of a parameter, e.g., of one that is not `const`)
+			if(!x.meaning.isToplevelDeclaration()) return null; // (not a captured variable)
+		}
+		return body_;
+	}
 }
 
 abstract class ABinaryExp: Expression{
@@ -2694,6 +2772,9 @@ class FieldExp: Expression{
 
 	override Annotation getAnnotation(){
 		return e.getAnnotation();
+	}
+	override bool isTotal(){
+		return !f.meaning&&f.name=="length"&&e.isTotal();
 	}
 
 	override Expression evalImpl(){
@@ -3925,6 +4006,13 @@ class VectorForExp: Expression{
 		this.fe=fe;
 	}
 	override VectorForExp copyImpl(CopyArgs args){
+		if(args.preserveSemantic&&fd&&isSemCompleted()){ // (an analyzed comprehension that is not analyzed again, e.g., the components of a variadic type whose element `checkIndex` evaluates: as for a lambda, the copy refers to the synthesized function, see `LambdaExp.copyImpl`)
+			auto r=new VectorForExp(fe);
+			r.fd=fd;
+			r.len=len?len.copy(args):null;
+			r.lowered=lowered?lowered.copy(args):null;
+			return r;
+		}
 		if(args.preserveSemantic) enforce(!fd&&!len,"TODO");
 		if(fd) if(auto e=analyzedElement()){ // (the body is not substituted after semantic analysis, the synthesized function is)
 			auto bargs=args;
@@ -3968,6 +4056,29 @@ class VectorForExp: Expression{
 			if(!id||id.id!=fd.params[0].name.id) return null;
 		}else if(stmts.length!=1||fe.pattern) return null;
 		return (cast(ReturnExp)stmts[$-1]).e;
+	}
+	static if(language==silq)
+	Expression elementAt(Expression index){ // (the element at `index` of the analyzed comprehension over a container: its element expression for the element of the container, e.g., `τs[i]→σ` for `[τ→σ for τ in τs][i]`, see `IndexExp.evalImpl`; `null` otherwise, e.g., over a range or with an element pattern)
+		if(!fd||fe.pattern||!isSemCompleted()||!index.isSemCompleted()) return null;
+		auto cnt=fe.aggr.isContainer();
+		if(!cnt||!cnt.e.isSemCompleted()||!cnt.e.type) return null;
+		auto elt=analyzedElement();
+		if(!elt||!fd.params[0].name) return null;
+		Expression next=null;
+		if(auto at=cast(ArrayTy)cnt.e.type) next=at.next;
+		else if(auto vt=cast(VectorTy)cnt.e.type) next=vt.next;
+		if(!next) return null;
+		CopyArgs cargs={preserveSemantic: true};
+		auto c=cnt.e.copy(cargs);
+		c.implicitDup=false;
+		c.constLookup=true;
+		auto r=new IndexExp(c,index.copy(cargs));
+		r.loc=index.loc;
+		r.type=next;
+		r.setSemCompleted();
+		MapSX!(Id,Expression) subst;
+		subst[fd.params[0].name.id]=r;
+		return elt.substitute(subst);
 	}
 	private string analyzedToString(){
 		auto stmts=analyzedStatements();
@@ -4071,7 +4182,31 @@ class VectorForExp: Expression{
 		if(auto r=dg(fe.bdy.s[0])) return r;
 		return fe.aggr.componentsImpl(dg);
 	}
+	static if(language==silq)
+	private Expression evalElements(){ // (the vector of the elements of the analyzed comprehension over a vector literal, e.g., `[!ℕ→σ,!𝔹→σ]` for `[τ→σ for τ in [!ℕ,!𝔹]]`, see `elementAt`; `null` otherwise)
+		if(fe.pattern||!isSemCompleted()) return null;
+		auto cnt=fe.aggr.isContainer();
+		if(!cnt||!cnt.e.isSemCompleted()||cnt.e.isSemError()) return null;
+		auto c=cnt.e.eval();
+		Expression[] es;
+		if(auto vec=cast(VectorExp)c) es=vec.e;
+		else if(auto tpl=cast(TupleExp)c) es=tpl.e;
+		else return null;
+		if(!es.all!(x=>x.isSemCompleted()&&x.isTotal())) return null; // (the element expression can mention the element more than once, or not at all)
+		auto elt=analyzedElement();
+		if(!elt||!fd.params[0].name) return null;
+		Expression[] r;
+		foreach(x;es){
+			MapSX!(Id,Expression) subst;
+			subst[fd.params[0].name.id]=x;
+			r~=elt.substitute(subst);
+		}
+		auto v=new VectorExp(r);
+		v.loc=loc;
+		return v;
+	}
 	override Expression evalImpl(){
+		static if(language==silq) if(fd) if(auto r=evalElements()) return r;
 		if(fd) return this;
 		auto naggr=fe.aggr.eval();
 		auto ns=fe.bdy.s[0].eval();

@@ -4211,6 +4211,7 @@ private Expression factAtom(Expression e,bool raw=false){ // (the side of a fact
 	if(!e||!e.isSemCompleted()||e.isSemError()||!hasKnownValueType(e)||!e.isDeterministic()||hasBinders(e)) return null;
 	auto k=unwrap(raw?e:knownForm(e,null));
 	if(k.isSemError()) return null;
+	if(k.isSemCompleted()&&!k.isSemEvaluated()) foreach(x;k.subexpressions) if(cast(CallExp)x){ k=unwrap(k.eval()); break; } // (with the values of the calls of simple value aliases, e.g., `i₍₀₎` for `tag[τs][i₍₀₎](x)` after `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`, see `ast.expression.valueAliasBody`)
 	if(auto c=k.asIntegerConstant(true)) return makeIntConstant(c.get,k.type);
 	if(auto id=cast(Identifier)k){
 		auto vd=cast(VarDecl)id.meaning;
@@ -4227,6 +4228,10 @@ private Expression factAtomType(Expression a){ // (of the values of a side of a 
 Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the facts that hold where the classical condition `cond` has the value `polarity`, e.g., `n=m` in the `then` branch of `if n=m`: of the operands of a conjunction where it holds, of those of a disjunction where it does not; `raw`: see `factAtom`)
 	cond=unwrap(cond);
 	if(!cond.type||!cond.type.isClassical()||cond.isSemError()) return null;
+	if(cast(CallExp)cond&&cond.isSemCompleted()){ // (a call of a simple value alias, e.g., `n=0` for `isZero(n)` after `def isZero(n:!ℕ)⇒n=0;`, see `ast.expression.valueAliasBody`)
+		auto v=unwrap(cond.eval());
+		if(!cast(CallExp)v) return conditionFacts(v,polarity,raw);
+	}
 	if(auto ne=cast(UNotExp)cond) return conditionFacts(ne.e,!polarity,raw);
 	if(polarity){
 		if(auto ae=cast(AndExp)cond) return conditionFacts(ae.e1,true,raw)~conditionFacts(ae.e2,true,raw);

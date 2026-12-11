@@ -916,7 +916,7 @@ class Checker {
 		} else {
 			auto cnt = e.fe.aggr.isContainer();
 			assert(!!cnt);
-			assert(!cnt.e.constLookup, "vector comprehension aggregate must be moved");
+			assert(!cnt.e.constLookup || !ast_ty.hasQuantumComponent(cnt.e.type), "vector comprehension aggregate must be moved"); // (as for indexing, e.g., an argument that is substituted into the type of a parameter, `∏[τ→σ for τ in τs]`)
 			visExpr(cnt.e);
 		}
 	}
