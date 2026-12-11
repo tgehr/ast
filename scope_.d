@@ -3497,8 +3497,13 @@ abstract class Scope{
 				foreach(id;type.freeIdentifiers) if(id.meaning&&id.meaning in goneConstLocals) return id.meaning;
 			return null;
 		}
+		static if(language==silq) auto unfolded=scopes.map!((NestedScope sc){ // (the scopes nested in this one that contain those of the merge: the exit of a `do`-`while` loop is nested in the scope of the body, whose locals are not visible after the loop either, e.g., `w` for `with { const w:=uint[n]; } do { t:=w; } x:=6:t;` in the body, see `mergeLoopExit`)
+			Scope s=sc;
+			while(s.parentScope()&&s.parentScope() !is this) s=s.parentScope();
+			return s.parentScope() is this?s:cast(Scope)sc;
+		}).array;
 		Expression unfoldBranchTypeVariables(Expression type){ // (the type variables of the branches stand for their values, which their merged versions do not keep, see `typeVariableValue`)
-			static if(language==silq) if(type) return unfoldTypeVariables(type,(Declaration d)=>d.scope_&&scopes.any!(sc=>d.scope_.isNestedIn(sc)));
+			static if(language==silq) if(type) return unfoldTypeVariables(type,(Declaration d)=>d.scope_&&unfolded.any!(sc=>d.scope_.isNestedIn(sc)));
 			return type;
 		}
 		foreach(sc;scopes) if(auto bs=cast(BlockScope)sc){ bs.eagerMerges=null; bs.keptValues=SetX!Id.init; bs.keptAfterAbort=false; static if(language==silq) bs.mergeWitnesses=null; } // (of an earlier analysis)

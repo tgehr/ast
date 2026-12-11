@@ -434,6 +434,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 	static if(reverseMode){
 		if(!noImplicitDup&&cast(Identifier)olhs&&olhs.type&&olhs.type.isClassical()){
 			lhs.implicitDup=true;
+			lhs.byRef=false; // (a read, also of a copy of a use of a temporary by reference, which would consume it, e.g., `__tmp3` in `(c,d):=__tmp3` for `(xs,(c,d)):=f(xs,j)`)
 			(cast(Identifier)lhs).moved=false; // (the classical value is checked, it remains available)
 		}
 	}
@@ -2359,6 +2360,20 @@ private bool withoutEffect(Expression e){ // (a part that neither defines nor ch
 	return false;
 }
 static if(language==silq)
+private bool takesValue(Expression s,Id n){ // (a definition or an assignment whose right-hand side consumes a classical variable at its last use, e.g., `__tmp5` in `(c,d):=__tmp5` from the lowering of `(xs,(c,d)):=f(xs,j)`, which reads it by reference, or `e` in `(c,d):=e`; `availableAfter` keeps a classical variable that is only read: the classical part reads it with a `dup`, and forgets it there, as otherwise it would outlive the block, e.g., if the other branch of a conditional aborts, after which the reversal of the block defines it again)
+	Expression rhs=null;
+	if(auto de=cast(DefineExp)s){
+		if(definedNames(de).canFind(n)) return false; // (e.g., `v` for `v:=v`, which moves it into its own new version)
+		rhs=de.e2;
+	}else if(auto ae=cast(AAssignExp)s){
+		if(changedNames(ae).canFind(n)) return false;
+		rhs=ae.e2;
+	}
+	if(!rhs) return false;
+	foreach(x;rhs.subexpressions) if(auto id=cast(Identifier)x) if(!id.implicitDup&&!id.constLookup&&nameOf(id)==n) return true;
+	return false;
+}
+static if(language==silq)
 private CompoundExp classicalPart(CompoundExp b,Scope sc,Id[] drop,Id[] vars,Expression result=null,Id[] skip=null,Id[] after=null){ // (the classical part of a block, which the reversal recomputes, see `projection`; `result`: an expression after the block that reads its variables; `after`: the variables that statements after the block define again, see `later`)
 	bool readsDropped(Expression e){ return drop.length&&e.subexpressions.any!(x=>cast(Identifier)x&&drop.canFind(nameOf(cast(Identifier)x))); }
 	auto ss=mergeCompound(b.s);
@@ -2402,7 +2417,7 @@ private CompoundExp classicalPart(CompoundExp b,Scope sc,Id[] drop,Id[] vars,Exp
 			defined=defined.filter!(n=>!names.canFind(n)).array;
 			continue;
 		}
-		auto consumed=defined.filter!(n=>!availableAfter(s,n)&&(!parts[j]||availableAfter(parts[j],n))).array; // (e.g., `v` for `if c { … } else { w:=move(v); }`, also if the classical part leaves the statement out or skips it, e.g., `v` for `w:=move(v)` if the reversal receives `w`)
+		auto consumed=defined.filter!(n=>(!availableAfter(s,n)||takesValue(s,n))&&(!parts[j]||availableAfter(parts[j],n))).array; // (e.g., `v` for `if c { … } else { w:=move(v); }`, also if the classical part leaves the statement out or skips it, e.g., `v` for `w:=move(v)` if the reversal receives `w`)
 		if(parts[j]){
 			defined=defined.filter!(n=>availableAfter(parts[j],n)).array;
 			foreach(n;definedNames(parts[j])) if(!defined.canFind(n)&&!readsBeforeDefining(b,n)) defined~=n; // (not a variable of an enclosing block that the block defines again, e.g., `j` for `(xs,j):=let{ j-=1; … } in (xs,j);`, whose version after the classical part the reversal of the block reads)
@@ -3642,7 +3657,10 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 			auto names=recomputed[i]?chain(definedNames(s),changed[i]).array:projections[i]?chain(definedNames(projections[i]),projectionChanges[i]).array:[];
 			checked~=names.filter!(n=>givenAfter(i).canFind(n)).array;
 		}
-		foreach(e;middle) foreach(id;definedIdentifiers(e)) if(checked.canFind(nameOf(id))) id.implicitDup=true;
+		foreach(e;middle) foreach(id;definedIdentifiers(e)) if(checked.canFind(nameOf(id))){
+			id.implicitDup=true;
+			id.byRef=false; // (a read, as in `lowerDefine`)
+		}
 		auto undone=new bool[](statements.length); // (the reversal of an earlier statement reads the version before the change, also that of an update that is reversed itself)
 		for(bool more=true;more;){
 			more=false;

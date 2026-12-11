@@ -5693,6 +5693,16 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	//auto thene=new ReturnExp(ce); // avoid non-toplevel return
 	auto retName=mk!Identifier(loop.loc,freshName());
 	auto bargs=cargsDefault;
+	static if(language==silq) bargs.mapExp=(Expression e,ref Expression.CopyArgs args){ // (a lambda whose analyzed definition does not mention a variable that its source mentions is copied from the analyzed definition, as nested functions are: the analysis of the loop placed the forgets for that, e.g., in a branch for `x` with `x:!𝔹^m` before `g:=λ(y:!ℕ). x.length+y;`, whose analyzed definition reads `m` instead; the others are analyzed again from their sources, as their analyzed definitions have the types of the analysis of the loop, e.g., `dup[a](x)`, see `Expression.CopyArgs.analyzedLambdas`)
+		auto le=cast(LambdaExp)e;
+		if(!le||!le.isSemCompleted()||!dropsMention(le)) return null;
+		Expression r=new LambdaExp(le.fd.copy(args));
+		r.loc=le.loc;
+		r.brackets=le.brackets;
+		r.erpId=le.erpId;
+		if(args.postCopy) args.postCopy(le,r);
+		return r;
+	};
 	static if(isDoWhile&&language==silq){
 		auto snapshotCopies=new Expression[](snapshots.length),callCopies=new Expression[](snapshots.length);
 		if(snapshots.length) bargs.postCopy=(Expression src,Expression cpy){
@@ -6489,6 +6499,10 @@ private final class ExitDefinitions{
 	}
 	static void writes(Expression e,ref SetX!Id changes){ // (names that `e` changes)
 		void lhs(Expression l){
+			if(auto ce=cast(CallExp)l){ // (a reversed call changes its arguments, except those that it only reads, e.g., `n` in `dup[qtype](uint[n]):=w`, the inverse of `with { const w:=uint[n]; } do { … }`)
+				visitStm(ce.arg,(Expression y){ if(auto id=cast(Identifier)y) if(!id.constLookup&&!id.implicitDup) changes.insert(varName(id)); });
+				return;
+			}
 			visitStm(l,(Expression y){ if(auto id=cast(Identifier)y) changes.insert(varName(id)); });
 		}
 		visitStm(e,(Expression x){
@@ -6805,6 +6819,20 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 		}else if(auto fd=cast(FunctionDef)st){
 			if(!fd.name||fd.isSemError()) continue;
 			consider(i,fd.name.id,fd,null,Entry(top,i));
+		}else if(auto we=cast(WithExp)st){ // (the type variables that its body defines from those of the transformation, which are not available after the loop: by their values, e.g., `t:=uint[n]` for `with { const w:=uint[n]; } do { t:=w; }` before `x:=6:t`, which is computed again as well, see `typeVariableValue`)
+			static if(language==silq){
+				import ast.reverse:definedNames;
+				auto transNames=definedNames(we.trans);
+				bool transLocal(Declaration d){ return d.name&&transNames.canFind(d.name.id)&&d.scope_&&d.scope_.isNestedIn(loop.bdy.blscope_); }
+				foreach_reverse(bst;flattenStatementBlocks(we.bdy.s.dup)){
+					auto de=cast(DefineExp)bst;
+					auto id=de?cast(Identifier)de.e1:null;
+					if(!id||!id.meaning||!id.type||!isTypeTy(id.type)) continue;
+					auto value=unfoldTypeVariables(de.e2,&transLocal);
+					if(value is de.e2||value.freeIdentifiers.any!(x=>x.meaning&&transLocal(x.meaning))) continue;
+					consider(i,varName(id),value,de,Entry(top,i));
+				}
+			}
 		}else if(auto ictx=top.inner(i)){ // (the definitions of its last iteration, in their order)
 			Q!(Id,Entry)[] defs;
 			foreach(name,_;ictx.exitDecls){
@@ -6838,6 +6866,23 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 		*snapshots=top.snapshots.filter!(x=>x.name in used).array;
 	}
 	return r;
+}
+static if(language==silq)
+private bool dropsMention(LambdaExp le){ // (the analyzed definition of `le` does not mention a name that its source mentions, e.g., `x` for `λ(y:!ℕ). x.length+y` with `x:!𝔹^m`, see `lowerLoopImpl`)
+	import ast.substitute:functionDefFreeVarsImpl;
+	SetX!Id mentioned;
+	functionDefFreeVarsImpl(le.fd,(Identifier id){
+		mentioned.insert(id.id);
+		if(id.meaning&&id.meaning.name) mentioned.insert(id.meaning.name.id);
+		return 0;
+	});
+	bool dropped=false;
+	functionDefFreeVarsImpl(le.orig,(Identifier id){
+		if(id.id in mentioned) return 0;
+		dropped=true;
+		return 1;
+	});
+	return dropped;
 }
 // the type in the result of a lowered `do`-`while` loop of a definition of the body of type `t` (`null` if not possible)
 static if(language==silq)

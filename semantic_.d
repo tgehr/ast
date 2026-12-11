@@ -6511,7 +6511,7 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 	foreach(s;chain) states~=s.getStateSnapshot(true);
 	foreach(s;chain) s.isolateComponentReplacements();
 	Q!(Declaration,SemState)[] localDecls; // (errors are suppressed in the trial analysis: it must not leave declarations erroneous)
-	foreach(s;chain) foreach(_,decl;s.rnsymtab) if(!cast(TopScope)s||decl.isSemCompleted()) localDecls~=q(decl,decl.sstate); // (a top-level declaration analyzed during the trial reports its errors)
+	foreach(s;chain) foreach(_,decl;s.rnsymtab) if(!cast(TopScope)s||decl.sstate!=SemState.initial) localDecls~=q(decl,decl.sstate); // (a top-level declaration that the trial analyzes reports its errors itself; one analyzed before, also a function whose type is not final yet or that is being analyzed, e.g., `g` for `g+=1:uint[4]` after `def g()⇒0;`, must not stay erroneous either: the analysis that is kept would not report the error)
 	sc.withTransConsumption=sc;
 	auto handler=sc.handler;
 	handler.suppress++;
