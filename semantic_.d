@@ -1607,10 +1607,17 @@ private bool openWithKnownWitnesses(OpenExp oe,Scope sc){ // (the witnesses of a
 	auto ut=cast(UnionTy)oe.e.type;
 	if(!ut){
 		auto at=cast(ArrayTy)oe.e.type;
-		if(!at||oe.witnessNames.length!=1) return false;
-		auto vd=cast(VarDecl)sc.lookup(new Identifier(oe.witnessNames[0]),false,true,Lookup.probing,null);
-		oe.witnessNames=[];
+		if(!at) return false;
+		VarDecl vd=null;
+		if(oe.witnessNames.length==1){
+			vd=cast(VarDecl)sc.lookup(new Identifier(oe.witnessNames[0]),false,true,Lookup.probing,null);
+			oe.witnessNames=[];
+			if(vd&&(!vd.scope_||vd.scope_.getFunction() !is sc.getFunction())) vd=null; // (e.g., the witness of the parameter of the enclosing function of the function of a loop of `--remove-loops`, whose copy of the loop has the parameter of its own, see below)
+		}
+		if(!vd) if(auto id=cast(Identifier)oe.e) if(auto p=cast(Parameter)id.meaning) if(p.isConst&&p.witnesses.length==1&&p.opened.length&&cast(ArrayTy)p.opened[0]) vd=p.witnesses[0]; // (of a `const` quantum array parameter, see `openParameters`)
 		if(!vd||!vd.vtype||!vd.scope_||vd.scope_.getFunction() !is sc.getFunction()||!isSubtype(vd.vtype,ℕt(true))) return false;
+		auto read=cast(Identifier)expressionSemantic(mk!Identifier(oe.loc,vd.getId),expSemContext(sc,ConstResult.yes,InType.no)); // (a use of the witness, which keeps it until the last opening that reads it, also after the code that the analysis of a copy inserts, e.g., the lowering of a loop)
+		if(!read||read.isSemError()||read.meaning !is vd) return false;
 		oe.witnesses=[vd];
 		oe.type=vectorTy(at.next,witnessUse(vd,sc).eval());
 		oe.opened=[at,oe.type];
@@ -1713,25 +1720,28 @@ bool dependsOnValue(Expression cod,Id name,Expression type){ // (whether `cod` d
 }
 static if(language==silq)
 void openParameters(FunctionDef fd,FunctionScope fsc){ // (the parameters of union types are opened at the start of the body: a `moved` one by the definition `p:=p`, a `const` one by the witnesses that its uses read, see `OpenExp`; a `moved` array by the definition `p:=p` as well, see `opensArray`, if it is quantum or the body changes it: a classical one that the body does not change is `const` in the body, as if the type of the function mentioned it, see `viewsArrayLength`)
-	if(!fd.body_||Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes) return; // (functions that the loop lowering generates, whose parameters keep their types, as in the loops)
+	if(!fd.body_) return;
+	auto lowered=Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes; // (functions that the loop lowering generates, whose parameters keep their types, as in the loops: only their `const` quantum arrays, as below)
 	Expression[] definitions;
 	foreach(p;fd.params){
 		if(!p.name||p.name.id==Id.s!"_") continue;
-		auto ut=cast(UnionTy)p.vtype;
-		bool array=!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&(!p.vtype.isClassical()||writesVariable(fd.body_,p.name.id)); // (not one that the type of the function mentions, which is `const`)
-		if(!ut&&!array){
+		auto ut=lowered?null:cast(UnionTy)p.vtype;
+		bool array=!lowered&&!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&(!p.vtype.isClassical()||writesVariable(fd.body_,p.name.id)); // (not one that the type of the function mentions, which is `const`)
+		bool constArray=!ut&&p.isConst&&cast(ArrayTy)p.vtype&&!p.vtype.isClassical(); // (a `const` quantum array, whose uses read the witness of its length, as for a `const` parameter of a union type, see `openWithKnownWitnesses`, and which is that length, see `parameterLengthFacts`; a classical one views its length instead, see `viewsArrayLength`; also in the functions of the loops of `--remove-loops`, as in the loops)
+		if(!ut&&!array&&!constArray){
+			if(lowered) continue;
 			if(!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&p.vtype.isClassical()) typeConstBlockDecl(p,fd,fd.scope_); // (its last use does not move it, as its uses view its length)
 			continue;
 		}
 		if(!p.witnessNames.length){
-			if(array) p.witnessNames=[witnessName(Id.s!"n")];
+			if(array||constArray) p.witnessNames=[witnessName(Id.s!"n")];
 			else for(Expression t=ut;cast(UnionTy)t;t=(cast(UnionTy)t).cod) p.witnessNames~=witnessName((cast(UnionTy)t).name);
 		}
 		p.witnesses=[];
 		p.opened=[];
 		if(p.isConst){
 			if(!fd.body_.blscope_) fd.body_.blscope_=new BlockScope(fsc);
-			declareWitnesses(ut,p.loc,p.witnesses,p.opened,p.witnessNames,fd.body_.blscope_);
+			declareWitnesses(constArray?p.vtype:ut,p.loc,p.witnesses,p.opened,p.witnessNames,fd.body_.blscope_,constArray);
 		}else if(!fd.body_.subexpressions.any!(s=>cast(DefineExp)s&&(cast(DefineExp)s).witnessNames==p.witnessNames)){ // (not again in a copy of an analyzed function, whose body has it, also in a nested statement, e.g., a function within the body of a loop that `--remove-loops` copies: its copy would open the array again with the same witness)
 			auto lhs=new Identifier(p.name.id), rhs=new Identifier(p.name.id); // (as written, e.g., not `b'` where a nested function renames `b`)
 			lhs.loc=rhs.loc=p.loc;
@@ -1741,6 +1751,21 @@ void openParameters(FunctionDef fd,FunctionScope fsc){ // (the parameters of uni
 		}
 	}
 	if(definitions.length) fd.body_.s=definitions~fd.body_.s;
+}
+static if(language==silq)
+private Fact[] parameterLengthFacts(FunctionDef fd){ // (the witness of the length of a `const` quantum array parameter is that length, see `openParameters`, e.g., for `count[n](q)` after `n:=q.length`, where `count[n:!ℕ](const x:𝔹^n)`)
+	Fact[] r;
+	auto bs=fd.body_.blscope_;
+	foreach(p;fd.params){
+		if(!p.isConst||!p.name||p.witnesses.length!=1||!p.opened.length||!cast(ArrayTy)p.opened[0]) continue;
+		auto pid=mk!Identifier(p.loc,p.name.id);
+		pid.meaning=p;
+		auto len=arrayLength(pid,bs,p.loc);
+		if(len.isSemError()) continue;
+		auto a=factAtom(witnessUse(p.witnesses[0],bs)),b=factAtom(len);
+		if(a&&b) r~=Fact([a,b],true);
+	}
+	return r;
 }
 static if(language==silq)
 CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (a variable of a union type whose component a statement updates is opened first, by `x=x`, e.g., after a conditional whose branches give it different witnesses, see `openUnions`)
@@ -14275,6 +14300,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		if(fd.lowersLoop) fd.body_.blscope_.facts=loopFunctionFacts(fd);
 		else if(fd.elementOf) fd.body_.blscope_.facts=comprehensionFacts(fd);
 		else if(Id.s!"silq-join" !in fd.attributes&&fd.scope_&&fd.scope_.getFunction()) fd.body_.blscope_.facts=closureFacts(fd);
+		fd.body_.blscope_.facts~=parameterLengthFacts(fd);
 	}
 	static if(language==silq){
 		fd.errorsBeforeBody=sc.handler.nerrors; // (see `ast.looplowering.restartForContinuation`)
