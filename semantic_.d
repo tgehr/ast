@@ -4256,8 +4256,7 @@ Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the fac
 	}
 	auto c0=sides[0].asIntegerConstant(),c1=sides[1].asIntegerConstant();
 	if(c0&&c1) return null; // (no variable)
-	auto aliasOnly=!c0&&!c1&&equal&&factAtomType(sides[0])!=factAtomType(sides[1]); // (values of different types, e.g., `!ℕ` and `!ℤ`, which are not interchangeable in types: an equality only for the alias analysis, see `Fact.aliasOnly`, as an order or a difference of values, which hold whatever their types, e.g., `i<n` for `i:!ℤ` and `n:!ℕ`, or `i=l` for the variable `i` of a `for` loop that counts down, whose known value in the function of the loop of `--remove-loops` is a parameter of type `!ℤ`, see `ast.looplowering`)
-	auto r=[Fact(sides,equal,order,aliasOnly)];
+	auto r=[Fact(sides,equal,order)]; // (also of values of different types, e.g., `i:!𝔹` and `n:!ℕ` in the first iteration of the analysis of the body of `while i<n` after `i:=0`: comparisons substitute the variables of a class only by representatives of their own types, see `FactClasses.representative`)
 	if(!equal&&!order) foreach(k;0..2) if(auto c=k?c1:c0) if(c.get()==0&&isSubtype(factAtomType(sides[1-k]),ℕt(true))) r~=Fact([sides[k],sides[1-k]],false,Fact.Order.less); // (a natural number other than `0` is positive, e.g., `0<n` for `n≠0` in the `else` branch of `if n=0`, which orders `1` and `n`, see `naturalDifference`)
 	if(order&&!c0&&c1&&isSubtype(factAtomType(sides[0]),ℕt(true))) if(c1.get()==(order==Fact.Order.less?1:0)) r~=Fact([sides[0],makeIntConstant(ℤ(0),sides[1].type)],true); // (a natural number that is not positive is `0`, e.g., `n=0` for `n<1` or in the `else` branch of `if n>0`, which makes `𝔹^n` a unit type, see `classicalUnderFacts`)
 	return r;
@@ -12083,7 +12082,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 				else return false;
 			}
 		}
-		if(auto wsc=sc.getWithTransConsumption()){
+		if(auto wsc=sc.typeofOperand?null:sc.getWithTransConsumption()){ // (not in the operand of `typeof`, whose consumptions the analysis only simulates: the borrow would outlive it)
 			Expression[] checks;
 			auto bid=access is idx?getIdFromIndex(idx):!imprecise&&cid&&!pathConverts(idx)&&throughSliceChecks(idx,checks,sc)?cid:null; // (through slices, the component that it accesses, see `componentThroughSlices`, after checking the bounds of the slices, see `buildIndexReplacements`)
 			if(auto id=bid)
@@ -12404,7 +12403,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 				else return false;
 			}
 		}
-		if(auto wsc=sc.getWithTransConsumption()){ // (the transformation of a `with` statement borrows a slice that it consumes, as an index, see `expressionSemanticImpl(IndexExp)` and `prepareWithTransReplacements`)
+		if(auto wsc=sc.typeofOperand?null:sc.getWithTransConsumption()){ // (the transformation of a `with` statement borrows a slice that it consumes, as an index, see `expressionSemanticImpl(IndexExp)` and `prepareWithTransReplacements`)
 			Expression[] checks;
 			auto bid=access is sl?getIdFromComponent(sl):!imprecise&&!pathConverts(sl)&&throughSliceChecks(sl,checks,sc)?getIdFromComponent(access):null; // (through slices, the slice that it accesses, as for an index)
 			if(auto id=bid)
