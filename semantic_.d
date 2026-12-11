@@ -4336,13 +4336,34 @@ private final class FactClasses{ // (the classes of the variables, constants and
 	size_t[] parent;
 	Expression[] normalized; // (the atoms with the representatives of the variables that they mention, see `normalize`)
 	Fact[] facts;
+	private Expression[] factAtoms; // (`atoms` and `parent` after the facts, before `normalize`, for `extend`)
+	private size_t[] factParent;
+	private static struct Pair{ void* a,b; }
+	private static final class SameMemo{ bool[Pair] table; } // (of `sameByArithmetic`, which only depends on the expressions that it compares, the same ones for the atoms whose normalized forms do not change, see `normalize`: shared with the extensions)
+	private SameMemo sameMemo;
 	this(Fact[] facts){
 		this.facts=facts;
+		sameMemo=new SameMemo;
+		add(facts);
+	}
+	private this(FactClasses prefix,Fact[] facts){ // (as `this(facts)`, where `prefix` has the classes of the first facts)
+		this.facts=facts;
+		atoms=prefix.factAtoms.dup;
+		parent=prefix.factParent.dup;
+		sameMemo=prefix.sameMemo;
+		add(facts[prefix.facts.length..$]);
+	}
+	private void add(Fact[] facts){
 		foreach(f;facts){
 			auto i=index(f.sides[0]),j=index(f.sides[1]);
 			if(f.equal) unite(i,j);
 		}
+		factAtoms=atoms.dup;
+		factParent=parent.dup;
 		normalize();
+	}
+	FactClasses extend(Fact[] facts){ // (the classes of `facts`, whose first ones are the facts of `this`: the same as `new FactClasses(facts)`, as it compares the atoms of the other facts with the same ones in the same order, e.g., after each statement `if x[i]≠y[i] { return false; }` of the lowering of a comparison of tuples, where building them anew from all facts made the analysis cubic in their number)
+		return new FactClasses(this,facts);
 	}
 	private static bool syntacticallyEqual(Expression a,Expression b){
 		EqualityContext ctx;
@@ -4370,12 +4391,17 @@ private final class FactClasses{ // (the classes of the variables, constants and
 					}
 					continue;
 				}
-				foreach(j;0..i) if(isExpression(atoms[j])&&find(i)!=find(j)&&sameByArithmetic(normalized[i],normalized[j])){
+				foreach(j;0..i) if(isExpression(atoms[j])&&find(i)!=find(j)&&sameNormalized(normalized[i],normalized[j])){
 					unite(i,j);
 					changed=true;
 				}
 			}
 		}
+	}
+	private bool sameNormalized(Expression a,Expression b){
+		auto key=Pair(cast(void*)a,cast(void*)b);
+		if(auto r=key in sameMemo.table) return *r;
+		return sameMemo.table[key]=sameByArithmetic(a,b);
 	}
 	private ptrdiff_t nontrivial(size_t c){ // (`c`, or `-1` if no other atom is in the class)
 		foreach(j;0..atoms.length) if(j!=c&&find(j)==c) return c;
@@ -4837,10 +4863,14 @@ bool arithmeticallyEqual(Expression a,Expression b,ref EqualityContext ctx,Expre
 	Arithmetic.Polynomial d;
 	return arithmeticDifference(a,b,ctx,equations,d)&&!d.length;
 }
-private FactClasses factClasses(Scope sc,Fact[] facts){ // (of the facts visible at `sc`, which it keeps for the next comparisons there with the same facts, as the classes compare the expressions of the facts with each other, see `FactClasses.normalize`)
+private FactClasses factClasses(Scope sc,Fact[] facts){ // (of the facts visible at `sc`, which it keeps for the next comparisons there with the same facts, or with more facts, as the classes compare the expressions of the facts with each other, see `FactClasses.normalize`)
 	auto bs=cast(BlockScope)sc;
-	if(bs) if(auto c=cast(FactClasses)bs.factClasses) if(c.facts.length==facts.length&&zip(c.facts,facts).all!(p=>p[0].sides[0] is p[1].sides[0]&&p[0].sides[1] is p[1].sides[1]&&p[0].equal==p[1].equal&&p[0].order==p[1].order&&p[0].aliasOnly==p[1].aliasOnly)) return c;
-	auto r=new FactClasses(facts);
+	FactClasses prefix=null;
+	if(bs) if(auto c=cast(FactClasses)bs.factClasses) if(c.facts.length<=facts.length&&zip(c.facts,facts).all!(p=>p[0].sides[0] is p[1].sides[0]&&p[0].sides[1] is p[1].sides[1]&&p[0].equal==p[1].equal&&p[0].order==p[1].order&&p[0].aliasOnly==p[1].aliasOnly)){
+		if(c.facts.length==facts.length) return c;
+		prefix=c;
+	}
+	auto r=prefix?prefix.extend(facts):new FactClasses(facts);
 	if(bs) bs.factClasses=r;
 	return r;
 }
