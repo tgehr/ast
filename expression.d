@@ -1982,7 +1982,7 @@ class IndexExp: Expression{ //e[a]
 		if(auto tt=cast(TupleTy)e.type) return 0<=idx.get()&&idx.get()<tt.length;
 		return false;
 	}
-	override bool isConstant(){ return e.isConstant()&&a.isConstant()&&isTotal(); }
+	override bool isConstant(){ return e.isConstant()&&a.isConstant()&&(isTotal()||language==silq&&isSemCompleted()&&!cast(IndexExp)eval()&&eval().isConstant()); } // (also a component of the value of a call of a simple value alias, e.g., `a()[1]` for `def a()⇒(1,2);`, see `CallExp.isConstant`)
 
 	AAssignExp.Replacement[] replacements;
 }
@@ -2294,6 +2294,7 @@ class CallExp: Expression{
 		}
 		import ast.consteval:exactBuiltinCall;
 		if(exactBuiltinCall(this)) return true; // (e.g., `ceil(log₂(5))`, see `evalImpl`)
+		static if(language==silq) if(isSemCompleted()) if(auto u=unfoldValueAlias()) if(u.isSemCompleted()&&u.eval().isConstant()) return true; // (a call of a simple value alias with a constant value, e.g., `f(1)` for `def f(x:!ℕ)⇒x+1;`, see `evalImpl`)
 		return super.isConstant();
 	}
 
@@ -2413,7 +2414,15 @@ Expression valueAliasBody(FunctionDef fd,size_t calls,out FunctionDef[] chain){ 
 	return body_;
 }
 static if(language==silq)
-private Expression valueAliasCandidate(FunctionDef fd,ref FunctionDef[] chain){ // (the value that the body of `fd` returns through the bodies of the functions that it and they return, `chain`, if it is a deterministic classical integer that only their parameters determine, e.g., through the lengths of arrays, see `valueAliasBody`)
+private bool aliasValueType(Expression type){ // (a classical integer, or a tuple of such values, e.g., `!ℕ×!ℕ×!ℕ^2` for `(1,2,(3,4))`, see `valueAliasCandidate`; not an array, whose value could be a large table that the types would repeat)
+	if(!type||!type.isClassical()) return false;
+	if(auto tt=cast(TupleTy)type) return tt.types.all!aliasValueType;
+	if(auto vt=cast(VectorTy)type) return aliasValueType(vt.next);
+	auto nt=isNumericTy(type);
+	return nt!=NumericType.none&&nt<=NumericType.ℤt;
+}
+static if(language==silq)
+private Expression valueAliasCandidate(FunctionDef fd,ref FunctionDef[] chain){ // (the value that the body of `fd` returns through the bodies of the functions that it and they return, `chain`, if it is a deterministic classical integer, or a tuple of such values, that only their parameters determine, e.g., through the lengths of arrays, see `valueAliasBody`)
 	for(;;){
 		if(!fd.body_||fd.body_.s.length!=1||fd.isSemError()||!fd.body_.isSemCompleted()) return null;
 		auto ret=cast(ReturnExp)fd.body_.s[0];
@@ -2425,7 +2434,7 @@ private Expression valueAliasCandidate(FunctionDef fd,ref FunctionDef[] chain){ 
 			continue;
 		}
 		auto body_=ret.e;
-		if(!hasKnownValueType(body_)||!body_.isDeterministic()||hasBinders(body_)) return null;
+		if(!aliasValueType(body_.type)||!body_.isDeterministic()||hasBinders(body_)) return null;
 		foreach(x;body_.freeVars){
 			if(!x.meaning) return null;
 			if(auto p=cast(Parameter)x.meaning.canonicalSource) if(chain.any!(g=>g.params.any!(q=>q is p))) continue; // (also a version of a parameter, e.g., of one that is not `const`)
@@ -2775,6 +2784,9 @@ class FieldExp: Expression{
 	}
 	override bool isTotal(){
 		return !f.meaning&&f.name=="length"&&e.isTotal();
+	}
+	static if(language==silq) override bool isConstant(){ // (the length of a constant aggregate, e.g., `a().length` for a simple value alias `a` of a tuple, see `CallExp.isConstant`)
+		return !f.meaning&&f.name=="length"&&isSemCompleted()&&e.isConstant()&&eval().isConstant();
 	}
 
 	override Expression evalImpl(){
