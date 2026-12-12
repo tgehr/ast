@@ -11757,6 +11757,17 @@ bool disjointFromReplaced(Scope.DeclProp.ComponentReplacement* crepl,Expression 
 	}
 	return disjoint()||underAccessFacts(crepl.write,comp,sc,&disjoint); // (also with the facts of the bounds that accesses through slices check, e.g., `k+4≤4` for `x[k..k+4][2]` with `x:τ^4`, which is then `x[2]`, see `guaranteedDisjointAccesses`)
 }
+static if(language==silq)
+Scope.DeclProp.ComponentReplacement* borrowedForTransformation(Declaration aggregate,Expression access,Scope sc){ // (the component that the enclosing `with` statement borrows for `access`, a consumption of a component of `aggregate` in its transformation, see `prepareWithTransReplacements`)
+	auto wsc=sc.getWithTransTransformation();
+	if(!wsc) return null;
+	auto borrowed=wsc.localComponentReplacements().map!(crepl=>crepl.name).array;
+	foreach(vcrepl;sc.versionComponentReplacements(aggregate)){
+		auto crepl=vcrepl[1];
+		if(crepl.write&&!crepl.read&&borrowed.canFind(crepl.name)&&crepl.write.loc.rep is access.loc.rep) return crepl;
+	}
+	return null;
+}
 void closureReplacedComponentError(Scope.DeclProp.ComponentReplacement* crepl,Declaration version_,Expression idx,Identifier cid,Scope sc,InType inType,Expression access=null,bool imprecise=false){ // (a closure accesses a component of an aggregate that may be the one that `crepl` replaces, see `captureComponentAggregate`)
 	if(idx.isSemError()||crepl.write.isSemError()) return;
 	auto comp=access?access:idx;
@@ -12053,6 +12064,11 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 				break;
 			}
 		}
+		if(!replaceIndex&&!context.constResult) if(auto crepl=borrowedForTransformation(cid.meaning,idx,sc)){ // (registered for an earlier version of the aggregate, e.g., `x[1]` in `(x[0],y):=(x[0],x[1])`, whose write of `x[0]` derives another version)
+			crepls~=crepl;
+			replaceIndex=true;
+			replaceIndexLoc=crepls.length-1;
+		}
 		if(!replaceIndex){
 			bool captureAggregate=false;
 			foreach(vcrepl;sc.versionComponentReplacements(cid.meaning)){ // (e.g., also the components of `x` that an enclosing `with` statement borrows after a write of another component in its body)
@@ -12219,9 +12235,7 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression ac
 		}
 		return !!checked;
 	}
-	foreach(i,crepl;crepls){
-		if(!crepl.write||crepl.read) continue;
-		if(!access?!guaranteedSameLocations(crepl.write,sl,sl.loc,sc,inType):!(crepl.original&&guaranteedSameLocations(crepl.original,sl,sl.loc,sc,inType)||guaranteedSameLocations(crepl.write,access,sl.loc,sc,inType)&&readChecked())) continue; // (through slices, as for an index)
+	Expression matched(Scope.DeclProp.ComponentReplacement* crepl){
 		if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents) trial.rereadComponents.insert(crepl.name); // (as for an index)
 		propErr(crepl.write,sl);
 		if(context.constResult&&!sc.canForget(cid.meaning)){
@@ -12245,6 +12259,12 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression ac
 		}
 		return r;
 	}
+	foreach(i,crepl;crepls){
+		if(!crepl.write||crepl.read) continue;
+		if(!access?!guaranteedSameLocations(crepl.write,sl,sl.loc,sc,inType):!(crepl.original&&guaranteedSameLocations(crepl.original,sl,sl.loc,sc,inType)||guaranteedSameLocations(crepl.write,access,sl.loc,sc,inType)&&readChecked())) continue; // (through slices, as for an index)
+		return matched(crepl);
+	}
+	if(!context.constResult) if(auto crepl=borrowedForTransformation(cid.meaning,sl,sc)) return matched(crepl); // (as for an index)
 	bool captureAggregate=false; // (as for an index)
 	foreach(vcrepl;sc.versionComponentReplacements(cid.meaning)){
 		auto version_=vcrepl[0],crepl=vcrepl[1];

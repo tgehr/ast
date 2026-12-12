@@ -3103,7 +3103,17 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 					auto id=mk!Identifier(fd.name.loc,fd.name.id);
 					auto de=mk!DefineExp(fd.loc,id,functionValue(fd));
 					sl.replay~=renamedCopy(de,renamed);
-				}else sl.replay~=renamedCopy(s,renamed);
+				}else{
+					auto c=renamedCopy(s,renamed);
+					static if(language==silq) if(auto de=cast(DefineExp)c){ // (a component that a `with` transformation borrows, e.g., `t:=x[0]` of the lowering of a component replacement, for a forget in its body: the recomputation reads a copy, as it does not write it back)
+						auto rhs=unwrap(de.e2);
+						if((cast(IndexExp)rhs||cast(SliceExp)rhs)&&rhs.byRef){
+							rhs.byRef=false;
+							rhs.setConstLookup(true);
+						}
+					}
+					sl.replay~=c;
+				}
 				auto fresh=n.defines.filter!(m=>!n.reads.canFind(m)).array;
 				foreach(m;fresh) if(!keep.canFind(m)) current.remove(m);
 				sl.needed=sl.needed.filter!(m=>!fresh.canFind(m)).array;
