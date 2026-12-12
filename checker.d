@@ -1457,7 +1457,7 @@ class Checker {
 		auto vd = cast(ast_decl.VarDecl) decl;
 		assert(fd || vd, format("TODO: Unsupported declaration type %s: %s on %s << %s >>", typeid(decl).name, causeType, causeExpr.loc, causeExpr));
 		assert(!vd || isBorrow || !vd.isPinned, format("ERROR: Consuming pinned variable %s: %s on %s << %s >>", id, causeType, causeExpr.loc, causeExpr));
-		assert(!decl.splitInto.any!(d=>nscope.isNestedIn(d.scope_)), format("ERROR: variable access %s does not refer to maximally split version: %s on %s << %s >>", id, causeType, causeExpr.loc, causeExpr));
+		assert(isBorrow || !decl.splitInto.any!(d=>nscope.isNestedIn(d.scope_)), format("ERROR: variable access %s does not refer to maximally split version: %s on %s << %s >>", id, causeType, causeExpr.loc, causeExpr)); // (a `const` use may refer to the version before a split into this scope, as in the code generator, e.g., in a copy of a type, `dup(N)` in `ceil(log₂(dup(N))) coerce !ℕ` for `n[N]` after `def n[N:!ℕ]⇒ceil(log₂(N)) coerce !ℕ;`)
 
 		if(fd && (!fd.scope_.getFunction() || nscope.isNestedIn(fd.fscope_))) {
 			auto capturedDecls = fd.capturedDecls;
