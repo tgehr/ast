@@ -20,7 +20,8 @@ import ast.substitute:updateLambdaDefinition,updateLambdaDefinitions;
 
 // Conservative check that evaluating `e` cannot fail (e.g., an `assert` or out-of-bounds access) or diverge.
 // Only such code may be removed, or executed where the original program would not execute it.
-bool cannotFail(Expression e){
+bool cannotFail(Expression e){ return cannotFailImpl(e,false); }
+private bool cannotFailImpl(Expression e,bool forgetsHold){ // (`forgetsHold`: the forgets with values hold, see `inverseCannotFail`)
 	bool ok=true;
 	// calls in definition targets are reversed: e.g., `dup(a):=z` checks that `z` equals `a`, which may fail
 	SetX!CallExp targetCalls;
@@ -59,10 +60,26 @@ bool cannotFail(Expression e){
 			if(tae.annotationType==TypeAnnotationType.coercion) ok=false;
 		}else if(auto fe=cast(ForgetExp)x){
 			// an explicit value may be correct only on some basis states (e.g., where a guarding condition holds)
-			if(fe.val) ok=false;
+			if(fe.val&&!forgetsHold) ok=false;
+		}else static if(language==silq) if(auto we=cast(WithExp)x){
+			if(!inverseCannotFail(we)) ok=false;
 		}
 	});
 	return ok;
+}
+static if(language==silq)
+bool inverseCannotFail(WithExp we){ // (the inverse of the transformation checks with its forgets that what the transformation computed is unchanged, which it is if the body changes no variable that the transformation mentions, unlike, e.g., `0:𝔹⊕=1`, which is `with { t:=0:𝔹; } do { t⊕=1; }`; also for a copy without the inverse)
+	SetX!Id changed;
+	void add(Expression s){
+		foreach(n;loopChangedNames(s)) changed.insert(n);
+		visitStm(s,(Expression x){ if(auto nwe=cast(WithExp)x) if(nwe.itrans) add(nwe.itrans); }); // (e.g., the inverse that writes a component back)
+	}
+	add(we.bdy);
+	bool mentioned=false;
+	foreach(s;only(we.trans,we.itrans)) visitStm(s,(Expression x){
+		if(auto id=cast(Identifier)x) if((id.meaning&&id.meaning.name?id.meaning.name.id:id.id) in changed) mentioned=true;
+	});
+	return !mentioned&&(!we.itrans||cannotFailImpl(we.itrans,true));
 }
 void visitStm(Expression e,scope void delegate(Expression) dg){
 	if(!e) return;
@@ -775,6 +792,11 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		});
 	}
 	bool[size_t] isPseudo;
+	bool atomCannotFail(size_t a){ // (the pseudo atom of a `with` statement also stands for the inverse of its transformation, see `inverseCannotFail`)
+		if(!cannotFail(atoms[a].e)) return false;
+		static if(language==silq) if(a in isPseudo) foreach(ref it;ites) if(it.isWith&&it.pseudo==a) if(auto we=cast(WithExp)it.e) if(!inverseCannotFail(we)) return false;
+		return true;
+	}
 	Id[size_t] condVars;
 	SetX!Id isCondVar;
 	Id condVar(size_t k){
@@ -1312,7 +1334,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		// The split-off loops also run for basis states that have returned already, and the iterations after a statement
 		// that does not complete (e.g., a failing `assert`, which only the main loop runs): their computations must not
 		// fail on such data (e.g., a division by zero that the return guards against, or an index that the `assert` checks).
-		foreach(a,c;atomColor) if(c!=P&&!cannotFail(atoms[a].e)) return null;
+		foreach(a,c;atomColor) if(c!=P&&!atomCannotFail(a)) return null;
 		foreach(ref it;ites) if(!it.heads.all!cannotFail) return null;
 		foreach(a,c;atomColor) if(c!=P&&c!=SHARED&&atoms[a].ites.any!(k=>ites[k].isLoop&&cast(WhileExp)ites[k].e)) return null; // (nor diverge, e.g., in `if k>5 { j:=0; while true { j+=1; } }` after the return)
 	}
@@ -2016,14 +2038,21 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(l.ite!=size_t.max) foreach(u;ites[l.ite].info.uses) evaluated.insert(u);
 			foreach(e;only(l.access,l.bound)) visitStm(e,(Expression x){ if(auto id=cast(Identifier)x) evaluated.insert(vname(id)); });
 		}
+		bool checkedForget(size_t a){ // (a forget that the program states and that may fail, e.g., `forget(c=0:𝔹)` after `c:=1:𝔹`, as in `dce`)
+			auto fe=cast(ForgetExp)atoms[a].e;
+			return fe&&fe.written&&!cannotFail(fe);
+		}
 		foreach(a;0..atoms.length){
 			if(atomColor[a]!=SHARED) continue;
 			auto inf=&ainfos[a];
-			if(!inf.isForget&&(inf.effects||inf.nonQfree||!cannotFail(atoms[a].e))) neededShared[a]=true; // (not removed)
+			if(!inf.isForget&&(inf.effects||inf.nonQfree||!atomCannotFail(a))) neededShared[a]=true; // (not removed)
+			if(X==P&&checkedForget(a)) neededShared[a]=true; // (the main loop runs it, with the atoms that compute what it forgets)
 			if(X==P&&inSharedWhile(a)) neededShared[a]=true;
 			foreach(l;logs) if(l.src==X&&l.var in inf.defs) neededShared[a]=true;
 			if(!inf.isForget&&intersect(inf.defs,evaluated)) neededShared[a]=true;
 		}
+		static if(language==silq) foreach(k,ref it;ites) if(it.isWith&&atomColor[it.pseudo]==SHARED) if(auto we=cast(WithExp)it.e) if(!inverseCannotFail(we)) // (its body changes what the inverse of the transformation checks, e.g., `0:𝔹⊕=1`: it runs with the transformation, see `atomCannotFail`)
+			foreach(b;0..atoms.length) if(atomColor[b]==SHARED&&atoms[b].ites.canFind(k)) neededShared[b]=true;
 		for(bool changed=true;changed;){
 			changed=false;
 			foreach(a;0..atoms.length){
@@ -2044,7 +2073,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				}
 				foreach(b;0..atoms.length){
 					if(b==a||!keepAtom(b,X)) continue;
-					if(atomColor[b]==SHARED&&(!neededShared[b]||ainfos[b].isForget)) continue; // (see above)
+					if(atomColor[b]==SHARED&&(!neededShared[b]||ainfos[b].isForget&&!checkedForget(b))) continue; // (see above)
 					if(!intersect(ainfos[a].defs,ainfos[b].uses)) continue;
 					neededShared[a]=true;
 					changed=true;
@@ -3756,7 +3785,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				break;
 			case K.with_:{
 				auto we=cast(WithExp)n.e;
-				mayFail[n.id]=!cannotFail(we.trans)||we.itrans&&!cannotFail(we.itrans);
+				mayFail[n.id]=!cannotFail(we.trans)||we.itrans&&!cannotFail(we.itrans)||!inverseCannotFail(we); // (also without the inverse)
 				break;
 			}
 			case K.block: break;
@@ -6150,6 +6179,8 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		stmts~=late;
 		stmts~=forgetFunction();
 	}
+	static if(isDoWhile) bool replaysAfter=!!replays.length; // (definitions of the body that are available after the loop, which the call does not return, e.g., `y:=dup(x)` in `do{ y:=dup(x); }while c<3;`)
+	else enum replaysAfter=false;
 	if(continuation){
 		auto fret=mk!ReturnExp(loop.loc,ce2);
 		stmts~=fret;
@@ -6167,7 +6198,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			auto fret=mk!ReturnExp(loop.loc,ce2);
 			stmts~=fret;
 		}else stmts~=ce2; // (the call does not return either, so it does not consume the other variables)
-	}else if(defTpl.e.length){
+	}else if(defTpl.e.length||replaysAfter){
 		defineLocals(stmts,ce2);
 	}else{
 		stmts~=ce2;

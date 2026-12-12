@@ -1168,6 +1168,7 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 	EqualityContext fresh;
 	if(!ctx) ctx=&fresh;
 	if(a.isEqualImpl(b,*ctx)) return true;
+	if(!cast(LetExp)a) if(auto lb=cast(LetExp)b) if(auto fwd=lb.forwardedValue()) return isEqual(a,fwd,ctx); // (as for `a`, see `LetExp.isEqualImpl`)
 	static if(language==silq) if(ctx.congruent&&ctx.congruent(a,b,*ctx)) return true;
 	// (types may be evaluated to different extents, e.g., an annotation and its substituted copy)
 	if(a.isSemCompleted()&&b.isSemCompleted()&&a.type&&b.type&&isTypeTy(a.type)&&isTypeTy(b.type)){
@@ -3776,8 +3777,24 @@ class LetExp: Expression{
 		auto r=mk!LetExp(loc,ns,ne);
 		return r;
 	}
+	Expression forwardedValue(){ // (the value of `let { v:=e; } in v`, also of an analyzed one, which declares `v` in its block)
+		if(s.s.length!=1) return null;
+		auto st=s.s[0];
+		while(auto ce=cast(CompoundExp)st){ // (e.g., the block of a lowered definition)
+			if(ce.s.length!=1) return null;
+			st=ce.s[0];
+		}
+		auto de=cast(DefineExp)st;
+		if(!de) return null;
+		auto id=cast(Identifier)e,dId=cast(Identifier)de.e1;
+		if(!id||!dId||id.implicitDup||dId.implicitDup||id.id!=dId.id) return null;
+		if(id.meaning&&dId.meaning&&id.meaning !is dId.meaning) return null;
+		return de.e2;
+	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto r=cast(LetExp)rhs;
+		auto fwd=forwardedValue(),rfwd=r?r.forwardedValue():null;
+		if(fwd||rfwd) return isEqual(fwd?fwd:this,rfwd?rfwd:rhs,&ctx); // (e.g., `let { t:=n+m; } in t` and `n+m`, as for a temporary of a lowering)
 		if(!r) return false;
 		if(!ctx.stmtsEquals(s.s,r.s.s)) return false;
 		static if(language==silq) if(auto a=cast(Identifier)e) if(auto b=cast(Identifier)r.e) if(a.meaning&&b.meaning&&!ctx.isBound(a.meaning)&&!ctx.isBound(b.meaning)) if(s.blscope_&&r.s.blscope_&&a.meaning.scope_ is s.blscope_&&b.meaning.scope_ is r.s.blscope_&&a.meaning.getId==b.meaning.getId) ctx.bind(a.meaning,b.meaning); // (a version of the block that no statement declares, which each analysis declares anew, e.g., after a conditional whose branches both abort, `if false { x:=n; } else { x:=(n,)[1]; }`)
@@ -3820,6 +3837,7 @@ class LetExp: Expression{
 			if(bad) return this;
 		}
 		MapSX!(Id,Expression) cur;
+		SetX!Id forgotten; // (variables from outside that the statements forget)
 		static if(language==silq) SetX!Id opened; // (the variables of the definitions that open values, and the witnesses that they declare, which are not the values of expressions, e.g., of `z:=lengths(m)` with a union type, see `OpenExp`: what depends on them keeps the `let` expression)
 		bool isLetDecl(Declaration d){
 			if(d in letDecls) return true;
@@ -3916,7 +3934,13 @@ class LetExp: Expression{
 					bool forget(Expression y){
 						if(auto tpl=cast(TupleExp)y) return tpl.e.all!forget;
 						auto id=cast(Identifier)y;
-						if(!id||id.id !in cur||!id.meaning||!isLetDecl(id.meaning)) return false;
+						if(!id||!id.meaning) return false;
+						if(!isLetDecl(id.meaning)){ // (a variable from outside, which the value cannot mention then, see below, e.g., the parameter `k` that its last use forgets in `let { t:=let { n:=k+m; } in m; forget(k); } in t`)
+							if(fe.val||id.id in cur) return false;
+							forgotten.insert(id.id);
+							return true;
+						}
+						if(id.id !in cur) return false;
 						cur.remove(id.id);
 						return true;
 					}
@@ -3963,6 +3987,11 @@ class LetExp: Expression{
 		}
 		auto r=cur.length?e.substitute(cur):e.eval();
 		if(type&&r.type&&!isSubtype(r.type,type)) return this;
+		if(forgotten.length){
+			bool mentions=false;
+			r.freeVarsImpl((id){ if(id.id in forgotten){ mentions=true; return 1; } return 0; });
+			if(mentions) return this;
+		}
 		return r;
 	}
 	override Annotation getAnnotation(){ return min(s.getAnnotation(),e.getAnnotation()); }
