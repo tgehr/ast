@@ -2355,8 +2355,8 @@ void continueAbortingBranches(IteExp ite,Scope sc,AbortingBranchEnd[] ends){ // 
 		auto id=split.getId;
 		if(id in seen) continue;
 		seen.insert(id);
-		auto dd=cast(DeadDecl)sc.rnsymtab.get(id,null);
-		if(!dd) continue; // (not consumed by the split)
+		auto cur=sc.rnsymtab.get(id,null),dd=cast(DeadDecl)cur;
+		if(cur&&!dd) continue; // (not consumed by the split; one that the merge removed is continued as well, e.g., `x` after `x:=X(x); if k { t:=dup(x) coerce ⊥; } else { fail(); }`)
 		continueVariable(id,dd);
 	}
 	foreach(end;ends) foreach(id;end.fresh){

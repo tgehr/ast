@@ -7197,11 +7197,12 @@ void erpAfterStatement(Expression original,Expression[] stms,size_t i,Scope sc){
 		return;
 	}
 	if(join) erpRecordJoin(original,sc);
+	if(!containsReturn(original)&&erpKey(original)) erpDiverging[erpKey(original)]=stms[i].type&&isEmpty(stms[i].type); // (it aborts: the code after it in its block does not run, see `erpDropUnreachable`; as of the last analysis, e.g., not a recursive call whose return type is not inferred yet)
 	if(isLoopStatement(original)&&containsReturn(original)){
 		auto stm=stms[i];
 		if(auto cmp=cast(CompoundExp)stm) if(cmp.s.length==1&&isLoopStatement(cmp.s[0])) stm=cmp.s[0]; // (see `anchorLoopConstForgets`)
 		erpRecordJoin(original,sc); // (variables after the loop, see `erpExplicitExits`)
-		if(stm.type==bottom&&erpKey(original)) erpDivergingLoops[erpKey(original)]=true; // (loop never exits normally)
+		if(erpKey(original)) erpDiverging[erpKey(original)]=stm.type==bottom; // (loop never exits normally)
 		if(auto we=cast(WhileExp)stm){ // (see `erpLoopExplicit`)
 			bool consumes=false;
 			visitStm(we.cond,(Expression x){
@@ -7212,7 +7213,7 @@ void erpAfterStatement(Expression original,Expression[] stms,size_t i,Scope sc){
 		}
 	}
 }
-bool[size_t] erpDivergingLoops;
+bool[size_t] erpDiverging; // whether statements never complete normally: loops with returns that never exit, and statements that abort without returning
 bool[size_t] erpConsumingGuards; // `while` conditions that consume variables
 // information about `return` statements, recorded in stage 1
 struct ERPReturn{
@@ -7233,7 +7234,7 @@ void clearLoopLoweringState(){
 	erpJoins=null;
 	continuationLoops=null;
 	erpStage1Functions=null;
-	erpDivergingLoops=null;
+	erpDiverging=null;
 	erpConsumingGuards=null;
 	erpReturns=null;
 	erpForgettableAtReturn=null;
@@ -7394,6 +7395,7 @@ bool erpRewrite(FunctionDef fd){
 Expression[] erpExplicitExits(Expression[] stms,FunctionDef fd){
 	Expression[] r;
 	foreach(s;stms){
+		if(isLoopStatement(s)) erpDropUnreachable(s); // (the returns that do not run need no exits)
 		if((cast(ForExp)s||cast(WhileExp)s||cast(RepeatExp)s)&&containsReturn(s)){
 			if(auto ns=erpLoopExplicit(s,fd)){
 				r~=ns;
@@ -7773,8 +7775,19 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 	}
 	Expression[] post=[at(new IteExp(mk(done),at(new CompoundExp(exitBlock)),null))];
 	if(kind==Kind.quantum) post~=at(new ForgetExp(mk(res),dummy(R)));
-	if(erpKey(loop) in erpDivergingLoops) post~=at(new AssertExp(at(LiteralExp.makeBoolean(false)))); // (unreachable)
+	if(erpDiverging.get(erpKey(loop),false)) post~=at(new AssertExp(at(LiteralExp.makeBoolean(false)))); // (unreachable)
 	return pre~nloop~post;
+}
+// Drops the statements that follow a statement that aborts without returning in the blocks of `loop`: they do not run, so
+// their returns need no exits, as the analysis of the original does not reach them either, e.g., `if k { return (x,)[1]; }`
+// after `assert(false);`, which does not consume `x` (see `erpAfterStatement`).
+void erpDropUnreachable(Expression loop){
+	visitStm(loop,(Expression x){
+		if(auto ce=cast(CompoundExp)x) foreach(i,s;ce.s) if(erpDiverging.get(erpKey(s),false)&&!containsReturn(s)){
+			ce.s=ce.s[0..i+1];
+			break;
+		}
+	});
 }
 // Moves the code after statements that contain loops with early returns into join points.
 // Returns `null` if some needed information is missing.
