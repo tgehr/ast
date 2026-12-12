@@ -1951,7 +1951,11 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	}
 	Id[Id] fNames;
 	foreach(i,p;carried[0]) if(rank[classOf[i]]>P) fNames[p[1].name.id]=freshName();
-	bool skip(int X){ return !iota(atoms.length).any!(a=>atomColor[a]==X&&!dropped(a,X))&&!(X==P&&atomColor.any!(c=>c>P))&&!logs.any!(l=>l.src==X&&l.primary)&&!(X==P&&iota(atoms.length).any!(a=>inSharedWhile(a))); }
+	bool checkedForget(size_t a){ // (a forget that the program states and that may fail, e.g., `forget(c=0:𝔹)` after `c:=1:𝔹`, as in `dce`)
+		auto fe=cast(ForgetExp)atoms[a].e;
+		return fe&&fe.written&&!cannotFail(fe);
+	}
+	bool skip(int X){ return !iota(atoms.length).any!(a=>atomColor[a]==X&&!dropped(a,X))&&!(X==P&&atomColor.any!(c=>c>P))&&!logs.any!(l=>l.src==X&&l.primary)&&!(X==P&&iota(atoms.length).any!(a=>inSharedWhile(a)||atomColor[a]==SHARED&&checkedForget(a))); }
 	auto counting=cast(int)max(0,iota(cast(int)classDeps.length+1).countUntil!(X=>!skip(X))); // (for a `while` loop: the first loop, which evaluates the condition and counts the iterations, e.g., the main loop for `while k<2 { if n>0 { …; assert(false); } }`)
 	foreach(X;0..cast(int)classDeps.length+1){
 		if(skip(X)&&!(is(T==WhileExp)&&X==counting)) continue;
@@ -2019,8 +2023,13 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			return r;
 		}
-		bool hasIn(size_t k){
-			foreach(a,ref at;atoms) if((inX(a,X)||X==P&&inSharedWhile(a))&&at.ites.canFind(k)) return true;
+		auto anyway=new bool[](atoms.length); // (the shared atoms that this loop runs whether or not it uses what they define)
+		foreach(a;0..atoms.length) if(atomColor[a]==SHARED){
+			auto inf=&ainfos[a];
+			anyway[a]=!inf.isForget&&(inf.effects||inf.nonQfree||!atomCannotFail(a))||X==P&&(checkedForget(a)||inSharedWhile(a)); // (the main loop runs a forget that the program states, with the atoms that compute what it forgets)
+		}
+		bool hasIn(size_t k){ // (also a nested loop all of whose atoms are shared, if this loop runs one of them anyway, e.g., `repeat 1 { c:=1:𝔹; forget(c=0:𝔹); }`: their conditions only read shared values)
+			foreach(a,ref at;atoms) if((inX(a,X)||anyway[a])&&at.ites.canFind(k)) return true;
 			foreach(l;logs){
 				if(l.src==X&&l.primary&&atoms[l.wAt].ites[0..l.level].canFind(k)) return true;
 				if(l.dst==X&&atoms[l.rAt].ites[0..l.rLevel].canFind(k)) return true;
@@ -2041,16 +2050,10 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(l.ite!=size_t.max) foreach(u;ites[l.ite].info.uses) evaluated.insert(u);
 			foreach(e;only(l.access,l.bound)) visitStm(e,(Expression x){ if(auto id=cast(Identifier)x) evaluated.insert(vname(id)); });
 		}
-		bool checkedForget(size_t a){ // (a forget that the program states and that may fail, e.g., `forget(c=0:𝔹)` after `c:=1:𝔹`, as in `dce`)
-			auto fe=cast(ForgetExp)atoms[a].e;
-			return fe&&fe.written&&!cannotFail(fe);
-		}
 		foreach(a;0..atoms.length){
 			if(atomColor[a]!=SHARED) continue;
 			auto inf=&ainfos[a];
-			if(!inf.isForget&&(inf.effects||inf.nonQfree||!atomCannotFail(a))) neededShared[a]=true; // (not removed)
-			if(X==P&&checkedForget(a)) neededShared[a]=true; // (the main loop runs it, with the atoms that compute what it forgets)
-			if(X==P&&inSharedWhile(a)) neededShared[a]=true;
+			if(anyway[a]) neededShared[a]=true; // (not removed)
 			foreach(l;logs) if(l.src==X&&l.var in inf.defs) neededShared[a]=true;
 			if(!inf.isForget&&intersect(inf.defs,evaluated)) neededShared[a]=true;
 		}
@@ -5750,6 +5753,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		};
 	}
 	auto nbdy=loop.bdy.copy(bargs);
+	static if(language==silq){ // (see `copyChangedCaptures`)
+		SetX!Id classicalCaptures;
+		foreach(n;loopCaptures()) if(auto t=state.prevStateSnapshot.typeOfName(n)) if(t.isClassical()) classicalCaptures.insert(n);
+		copyChangedCaptures(loop.bdy,nbdy,classicalCaptures);
+	}
 	if(dropped.length) nbdy.s=withoutForgets(nbdy.s,dropped,false);
 	// (nested blocks used as statements share the enclosing scope, e.g., when the analysis wrapped a nested loop: flatten
 	// them, so that nested loops are in the same block as the statements after them and can take continuations)
@@ -6300,6 +6308,73 @@ bool containsReturn(Expression e){
 	bool r=false;
 	visitStm(e,(Expression x){ if(cast(ReturnExp)x) r=true; });
 	return r;
+}
+// The function of a loop captures the variables from before the loop that the types of its parameters mention and that the
+// paths that continue the loop do not change, see `loopParams`. A path that aborts may still change one, e.g., `m` in
+// `if m>5 { m+=2; assert(false); }` with `x:!𝔹^m` from before the loop, which the analysis of the loop accepts: in the
+// function, it changes a copy from there on (`orig`: the analyzed body, `cpy`: its copy, `captures`: classical captures).
+static if(language==silq)
+private void copyChangedCaptures(CompoundExp orig,CompoundExp cpy,ref SetX!Id captures){
+	static void targets(Expression lhs,scope void delegate(Identifier) dg){ // (the variables that a definition, an update or a forget changes)
+		if(auto tpl=cast(TupleExp)lhs){
+			foreach(c;tpl.e) targets(c,dg);
+			return;
+		}
+		if(auto tae=cast(TypeAnnotationExp)lhs) return targets(tae.e,dg);
+		if(auto id=cast(Identifier)componentRoot(lhs)) dg(id);
+	}
+	static bool changes(Expression e,Id v){
+		bool r=false;
+		void target(Identifier id){ if(id.id==v) r=true; }
+		visitStm(e,(Expression x){
+			if(auto de=cast(DefineExp)x) targets(de.e1,&target);
+			else if(auto ae=cast(AAssignExp)x) targets(ae.e1,&target);
+			else if(auto fe=cast(ForgetExp)x) targets(fe.var,&target);
+			else if(auto id=cast(Identifier)x) if(id.moved) target(id);
+		});
+		return r;
+	}
+	static bool containsFunction(Expression e){
+		bool r=false;
+		visitStm(e,(Expression x){ if(cast(LambdaExp)x||cast(FunctionDef)x) r=true; });
+		return r;
+	}
+	static CompoundExp[] blocks(Expression e){ // (in the same order for a statement and its copy)
+		if(auto ce=cast(CompoundExp)e) return [ce];
+		if(auto ite=cast(IteExp)e) return ite.othw?[ite.then,ite.othw]:[ite.then];
+		if(auto fe=cast(ForExp)e) return [fe.bdy];
+		if(auto we=cast(WhileExp)e) return [we.bdy];
+		if(auto re=cast(RepeatExp)e) return [re.bdy];
+		if(auto dw=cast(DoWhileExp)e) return dw.reset?[dw.bdy,dw.reset]:[dw.bdy];
+		if(auto we=cast(WithExp)e) return [we.trans,we.bdy];
+		return [];
+	}
+	Id[] vars;
+	foreach(v;captures) if(changes(cpy,v)) vars~=v;
+	if(!vars.length) return;
+	vars.sort!((a,b)=>a.str<b.str);
+	void process(CompoundExp o,CompoundExp c){
+		if(o.s.length!=c.s.length) return;
+		foreach(i;0..c.s.length){
+			if(!vars.any!(v=>changes(c.s[i],v))) continue;
+			auto rest=c.s[i..$];
+			if(o.s[i..$].any!(s=>definitelyReturns(s))&&!rest.any!(s=>containsReturn(s)||containsFunction(s))){ // (the rest of the block aborts)
+				Expression[] defs;
+				foreach(v;vars){
+					if(!rest.any!(s=>changes(s,v))) continue;
+					auto nv=freshName();
+					foreach(s;rest) visitStm(s,(Expression x){ if(auto id=cast(Identifier)x) if(id.id==v) id.id=nv; });
+					auto loc=c.s[i].loc;
+					defs~=mk!DefineExp(loc,mk!Identifier(loc,nv),mk!CallExp(loc,mk!Identifier(loc,Id.s!"dup"),mk!Identifier(loc,v),false,false));
+				}
+				c.s=c.s[0..i]~defs~rest;
+				return;
+			}
+			auto ob=blocks(o.s[i]),cb=blocks(c.s[i]);
+			if(ob.length==cb.length) foreach(k;0..cb.length) process(ob[k],cb[k]);
+		}
+	}
+	process(orig,cpy);
 }
 static if(language==silq)
 bool containsUnionConversion(Expression e){ // (e.g., a decay, see `ast.semantic_.decayTypeMentions`: its witness can be a variable whose components the code reads, e.g., `t` for `z:=vector(t[0],0:𝔹); z:=z:⋃[t:!ℕ^2]. 𝔹^t[0];`, which the copies of a split loop then read as a whole, see `splitLoop`: the stand-in of a logged component, e.g., `[t[0]]`, does not have the type of the variable)
