@@ -1961,7 +1961,7 @@ class IndexExp: Expression{ //e[a]
 						if(isClassical_)
 							r=r.getClassical();
 					}
-					return r;
+					if(!r.type||isSubtype(r.type,type)) return r; // (not a component of another empty type than the index, e.g., `v` of type `!⊥^2` for `(v,)[0]` of type `⊥`, see `SliceExp.evalImpl`)
 				}
 			}
 		}
