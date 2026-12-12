@@ -2014,7 +2014,7 @@ class SliceExp: Expression{
 			if(auto lv=nl.asIntegerConstant()){
 				if(auto rv=nr.asIntegerConstant()){
 					auto lid=lv.get(), rid=rv.get();
-					if(cast(size_t)lid==0 && cast(size_t)rid==exprs.length) return e;
+					if(cast(size_t)lid==0 && cast(size_t)rid==exprs.length && isSubtype(ne.type,type)) return ne; // (the evaluated operand, e.g., `[1]` for `([1,2]:!ℕ[])[0..1][0..1]`, whose operand `e` is the inner slice; otherwise, the components, e.g., `[0,2,1,3]` of type `!ℕ^4` for `([0,2,1,3]:!ℕ[])[0..4]`, as below)
 					if(0<=lid&&lid<=rid&&rid<=exprs.length&&iota(exprs.length).all!(j=>lid<=j&&j<rid||exprs[j].isTotal())){
 						auto rexprs=exprs[cast(size_t)lid..cast(size_t)rid];
 						if(tpl){
@@ -2702,10 +2702,10 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		static if(op == Tok!"~"){
 			auto ok1=false,ok2=false;
 			Expression[] es1=[],es2=[];
-			if(auto tpl1=cast(TupleExp)e1){ ok1=true; es1=tpl1.e; }
-			if(auto vec1=cast(VectorExp)e1){ ok1=true; es1=vec1.e; }
-			if(auto tpl2=cast(TupleExp)e2){ ok2=true; es2=tpl2.e; }
-			if(auto vec2=cast(VectorExp)e2){ ok2=true; es2=vec2.e; }
+			if(auto tpl1=cast(TupleExp)ne1){ ok1=true; es1=tpl1.e; } // (of the evaluated operands, e.g., `[2,2]` for `[2,2]:!ℕ[]`)
+			if(auto vec1=cast(VectorExp)ne1){ ok1=true; es1=vec1.e; }
+			if(auto tpl2=cast(TupleExp)ne2){ ok2=true; es2=tpl2.e; }
+			if(auto vec2=cast(VectorExp)ne2){ ok2=true; es2=vec2.e; }
 			if(ok1 && ok2) return new TupleExp(es1 ~ es2);
 		} else static if(util.among(op, Tok!"+", Tok!"-", Tok!"sub", Tok!"·", Tok!"^", Tok!"=", Tok!"≠", Tok!"<", Tok!"≤", Tok!">", Tok!"≥", Tok!"div", Tok!"%", Tok!"&", Tok!"|", Tok!"⊕", Tok!"∧", Tok!"∨", Tok!"⊻", Tok!"&&", Tok!"||")){
 			static if(util.among(op, Tok!"+", Tok!"-", Tok!"·", Tok!"=", Tok!"≠")) if(type && (isFixedIntTy(e1.type) || isFixedIntTy(e2.type))) {
@@ -2747,6 +2747,13 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		if(ne1 is e1 && ne2 is e2) return this;
 		static if(op == Tok!"→") {
 			return new BinaryExp!op(ne1, ne2, captureAnnotation, annotation, isLifted);
+		} else static if(op == Tok!"~") {
+			auto r = new BinaryExp!op(ne1, ne2);
+			import ast.semantic_:concatType;
+			static if(language==silq) auto rtype=concatType(unfoldTypeVariables(ne1.type),unfoldTypeVariables(ne2.type));
+			else auto rtype=concatType(ne1.type,ne2.type);
+			if(rtype && isSubtype(rtype, type)) r.type = rtype; // (the type of the evaluated operands, which an analysis of the result gives, e.g., `!ℕ[]` for `[0]~a` from `([0]:!ℤ[])~a` with `a:!ℕ[]`: a coercion of it does not depend on whether it is analyzed again, see `TypeAnnotationExp.evalImpl`)
+			return r;
 		} else {
 			return new BinaryExp!op(ne1, ne2);
 		}
@@ -2808,7 +2815,9 @@ class FieldExp: Expression{
 		return !f.meaning&&f.name=="length"&&e.isTotal();
 	}
 	static if(language==silq) override bool isConstant(){ // (the length of a constant aggregate, e.g., `a().length` for a simple value alias `a` of a tuple, see `CallExp.isConstant`)
-		return !f.meaning&&f.name=="length"&&isSemCompleted()&&e.isConstant()&&eval().isConstant();
+		if(f.meaning||f.name!="length"||!isSemCompleted()||!e.isConstant()) return false;
+		auto r=eval();
+		return !cast(FieldExp)r&&r.isConstant(); // (not a length that the evaluation keeps, e.g., of `([0,1]:!ℕ[]) coerce !ℕ^2`, a coercion that can fail)
 	}
 
 	override Expression evalImpl(){
