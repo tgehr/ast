@@ -186,7 +186,7 @@ private bool isSubtypeShallow(Expression lhs,Expression rhs,EqualityContext* ctx
 		rhs = rhs.getClassical();
 		if(!rhs) return false;
 		if(lhs is rhs) return true;
-	} else if(!lhsClassical&&rhsClassical) {
+	} else if(!lhsClassical&&rhsClassical&&!isUnit(rhs)) { // (a unit type is classical, and may be equal to a type that is not classical by its form, by the known values of the variables that this type mentions, e.g., `𝔹^n` and `𝔹^0` after `n:=0`, see `VectorTy.isSubtypeImpl`)
 		return false;
 	}
 	if(auto ru=cast(UnionTy)rhs) if(!cast(UnionTy)lhs) return isSubtypeOfUnion(lhs,ru,ctx);
@@ -769,8 +769,7 @@ class VectorTy: Type, ITupleTy{
 		auto lvec=this,rvec=cast(VectorTy)r;
 		if(rvec){
 			if(!isEqual(num,rvec.num,ctx)) return false;
-			if(auto nlit=num.asIntegerConstant())
-				if(nlit.get()==0) return true;
+			if(isZero(num)||isZero(rvec.num)) return true; // (the lengths are equal, e.g., `𝔹^n` and `!𝔹^0` after `n:=0`)
 			return isSubtype(lvec.next,rvec.next,ctx);
 		}
 		auto ltup=this.isTupleTy(),rtup=r.isTupleTy();

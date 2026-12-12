@@ -6072,12 +6072,15 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		arg=tae;
 	}
 	Expression[] weakenings; // (of the lifted variables whose types mention variables that the call consumes while they are live, and of the arguments that are converted, see `convertedParams`)
-	Expression weakening(Q!(Id,Declaration,Expression,bool) p){
+	Expression weakening(Q!(Id,Declaration,Expression,bool) p,bool unopened=false){ // (`unopened`: a definition of a tuple, which keeps a union or an array as it is, as the analysis of the loop does after it, see `ast.semantic_.openUnions`)
 		auto use=mk!Identifier(loop.loc,p[1].name.id);
 		use.moved=true;
 		auto weak=mk!TypeAnnotationExp(loop.loc,use,p[2].copy(cargsDefault),p[0] in convertedParams?TypeAnnotationType.conversion:TypeAnnotationType.annotation);
-		auto def=new DefineExp(new Identifier(p[1].name.id),weak);
-		def.loc=def.e1.loc=loop.loc;
+		auto lhs=new Identifier(p[1].name.id);
+		lhs.loc=loop.loc;
+		if(unopened) return mk!DefineExp(loop.loc,mk!TupleExp(loop.loc,[cast(Expression)lhs]),mk!TupleExp(loop.loc,[cast(Expression)weak]));
+		auto def=new DefineExp(lhs,weak);
+		def.loc=loop.loc;
 		return def;
 	}
 	foreach(p;constParams){
@@ -6090,14 +6093,14 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		weakenings~=weakening(p);
 	}
 	foreach(p;movedParams) if(p[0] in convertedParams) weakenings~=weakening(p); // (the call does not convert its arguments)
-	static if(language==silq) foreach(decl;state.origStateSnapshot.declarations()){ // (classical variables that the loop does not mention, whose types it weakens at its start, e.g., `x` in `x:=vector(n,…); do{ n+=1; }while …;`, whose type decays where the first iteration changes `n`, see `ast.semantic_.decayTypeMentions`: the call consumes `n`)
+	static if(language==silq) foreach(decl;state.origStateSnapshot.declarations()){ // (variables that the loop does not mention, whose types it weakens at its start, e.g., `x` in `x:=vector(n,…); do{ n+=1; }while …;`, whose type decays where the first iteration changes `n`, see `ast.semantic_.decayTypeMentions`: the call consumes `n`; they have the weakened types after the loop, e.g., `⋃[t:!ℕ^2]. 𝔹^t[0]` for `q:=vector(t[0],…); for j in 0..2 { t[1]=5; }`, which the decay at the call would open)
 		auto vid=decl.getId;
 		if(!decl.name||constParams.any!(q=>q[0]==vid)||movedParams.any!(q=>q[0]==vid)||forgetBefore.canFind(decl)) continue;
 		auto type=typeForDecl(decl);
-		if(!type||!type.isClassical()||!type.freeIdentifiers.any!(id=>id.meaning&&movedParams.any!(q=>q[0]==id.meaning.getId))) continue;
+		if(!type||!type.freeIdentifiers.any!(id=>id.meaning&&movedParams.any!(q=>q[0]==id.meaning.getId))) continue;
 		auto htype=state.prevStateSnapshot.typeOf(vid);
 		if(!htype||htype==type||htype.freeIdentifiers.any!(id=>id.meaning&&movedParams.any!(q=>q[0]==id.meaning.getId))||!isSubtype(type,htype)) continue;
-		weakenings~=weakening(q(vid,decl,htype,false));
+		weakenings~=weakening(q(vid,decl,htype,false),true);
 	}
 	Expression[] stmts=forgetBefore.map!((d){
 		auto id=mk!Identifier(loop.loc,d.name.id);
@@ -6750,6 +6753,7 @@ private final class ExitDefinitions{
 			if(v in renames) continue;
 			if(!parent&&recomputed&&fv.type&&fv.type.isClassical()&&!cast(FunTy)fv.type&&!isTypeTy(fv.type)&&!isQNumeric(fv.type)&&v !in *recomputed) continue; // (logged, see `recomputed`)
 			if(v==name){ // (the definition consumes the previous version, which is available after the loop only by an earlier definition of the body that is computed again as well, see `chainDefinition`, e.g., `b:=𝔹^m` for `b:=b`)
+				if(auto de=cast(DefineExp)stms[i]) if(de.decay) return false; // (not for a decay, whose value the function returns, e.g., `x:=x:⋃[j:!ℕ]. 𝔹^(m+j+1)` for `j+=1` after `x:=vector(m+j+1,…)`, see `reopened`)
 				auto e=chainDefinition(i,v);
 				if(!e.ctx) return false;
 				renames[v]=e.ctx.freshOf[e.k];
