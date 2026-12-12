@@ -1094,6 +1094,13 @@ struct EqualityContext{
 			bind(wa[0],wb[0]);
 			break;
 		}
+		auto usedElse=new bool[](eb.length);
+		foreach(wa;ea) foreach(j,wb;eb){ // (also the witnesses that only the `else` branches give values, e.g., after a `then` branch that aborts, `if false { b:=bits(3); } else { b:=bits(2); }`)
+			if(usedElse[j]||valueIn(ta,wa[0])||valueIn(tb,wb[0])||isBound(wa[0])||isBound(wb[0])||!isEqual(wa[1],wb[1],&this)) continue;
+			usedElse[j]=true;
+			bind(wa[0],wb[0]);
+			break;
+		}
 	}
 
 	private bool functionDefEquals(FunctionDef a,FunctionDef b){
