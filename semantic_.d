@@ -739,6 +739,11 @@ Expression toplevelBottomPart(Expression e){ // (a part of the initializer of a 
 	foreach(c;e.components) if(auto r=toplevelBottomPart(c)) return r;
 	return null;
 }
+Expression innermostBottomPart(Expression e){ // (the innermost part of type `⊥`, see `toplevelBottomPart`)
+	if(auto idx=cast(IndexExp)e) if(idx.a.isSemError()) return null;
+	foreach(c;e.components) if(auto r=innermostBottomPart(c)) return r;
+	return e.type==bottom&&!e.isSemError()?e:null;
+}
 void completeToplevel(ToplevelDefinition td){
 	auto rhs=td.result;
 	Expression lhs=null;
@@ -748,13 +753,7 @@ void completeToplevel(ToplevelDefinition td){
 	}
 	if(rhs&&!td.isSemError()&&td.vars.length){
 		auto e=toplevelBottomPart(rhs);
-		if(!e&&lhs){ // (also a part of the pattern, the innermost one, e.g., `b coerce ⊥` in `(a:𝔹,)~(b coerce ⊥):=[1,2,3]`, which no value fits, as for `b:=(… coerce ⊥)`)
-			static Expression innermost(Expression x){
-				foreach(c;x.components) if(auto r=innermost(c)) return r;
-				return x.type==bottom&&!x.isSemError()?x:null;
-			}
-			e=innermost(lhs);
-		}
+		if(!e&&lhs) e=innermostBottomPart(lhs); // (also a part of the pattern, the innermost one, e.g., `b coerce ⊥` in `(a:𝔹,)~(b coerce ⊥):=[1,2,3]`, which no value fits, as for `b:=(… coerce ⊥)`)
 		if(e){
 			auto sc=td.vars[0].scope_;
 			sc.error("value of top-level definition depends on itself",e.loc);
@@ -5746,7 +5745,7 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 					if(auto nt=updatedType(comp,context.type)){
 						if(auto vd=cast(VarDecl)id.meaning){
 							if(vd.vtype&&!isEqual(vd.vtype,nt,null)&&sc.rnsymtab.get(vd.getId,null) is vd&&sc.lastUses.get(vd,true)){ // (a new version of the aggregate with the type after the write, e.g., `x[0]:=H(x[0])` for `x:!𝔹×!𝔹`)
-								if(auto meaning=sc.consume(vd,id)){
+								if(auto meaning=sc.consume(vd,id,comp)){ // (the write changes only the component: a `const` block of another component, e.g., of the condition of a quantum `if` that contains the write, allows it, as it allows writes that keep the type, see `checkReplaceable`)
 									auto dep=getDependency(id,sc);
 									auto var=addVar(meaning.name.id,nt,context.initializer?context.initializer.loc:comp.loc,sc);
 									sc.deriveVersion(meaning,var);
@@ -11997,6 +11996,16 @@ Expression toplevelProjection(Expression e,ExpSemContext context){ // (a part of
 		auto unknown=mk!ToplevelPartExp(e.loc,e.toString(),r.type);
 		unknown.setSemCompleted();
 		r=unknown;
+	}else if(auto b=toplevelBottomPart(r)){ // (it depends on itself, as its part of type `⊥` shows: only that part, for the same reason, e.g., for `gs:=(1,1,gs[0]+(gs~[])[1],gs[1]+gs[2],…)`, also where the part has an error, e.g., `xs[1]+f(0)` in `xs:=(xs[1]+f(0),xs[0]);` for `f:=dup(f);`, see `completeToplevel`)
+		auto bottomPart=mk!ToplevelPartExp(b.loc,e.toString(),bottom);
+		bottomPart.setSemCompleted();
+		if(b is r||r.isSemError()) r=bottomPart;
+		else{ // (with the type of the part, which the reference keeps)
+			auto tae=mk!TypeAnnotationExp(e.loc,bottomPart,r.type,TypeAnnotationType.coercion);
+			tae.type=r.type;
+			tae.setSemCompleted();
+			r=tae;
+		}
 	}
 	return td.projections[key]=r;
 }
