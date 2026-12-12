@@ -2514,7 +2514,8 @@ abstract class Scope{
 				decls~=d;
 			}
 			size_t[] mentioned(Declaration d){ // (the variables of the scope that the dependency of `d` mentions)
-				for(Scope sc=this;sc;sc=sc.parentScope()){
+				// PSI does not populate the dependency table.
+				static if(language==silq) for(Scope sc=this;sc;sc=sc.parentScope()){
 					if(!sc.dependencyTracked(d)) continue;
 					auto dep=sc.dependencies.get(d);
 					size_t[] r;
@@ -3127,7 +3128,9 @@ abstract class Scope{
 				if(lu.loopGuard) return true;
 			return false;
 		}
-		if(atLastUse&&lastUses.canForget(decl,true,false,earlyReturn)&&!(earlyReturn&&atLoopGuard())){
+		// In PSI, drop classical values at scope exit. Moving a forget into
+		// the branches of a merge requires Silq's dependency tracking.
+		static if(language==silq) if(atLastUse&&lastUses.canForget(decl,true,false,earlyReturn)&&!(earlyReturn&&atLoopGuard())){
 			lastUses.forget(decl,false,earlyReturn);
 			return true;
 		}
