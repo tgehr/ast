@@ -162,6 +162,9 @@ Expression rescopeLet(LetExp le,MapSX!(Id,Expression) active){
 		if(!v.isSemCompleted()) return let.result;
 		foreach(id;v.freeIdentifiers) if(!id.meaning) return let.result;
 	}
+	if(le.reanalyzing) return let.result; // (its analysis reaches it again, e.g., a function called within the type of a parameter of the function that it returns, `h(1)` in `def h(m:!ℕ)⇒λ(x:!𝔹^(let { r:=h(1); } in m))⇒x;`)
+	le.reanalyzing=true;
+	scope(exit) le.reanalyzing=false;
 	return reanalyzeLet(let.result,cast(TypeScope)bs?(cast(TypeScope)bs).origin:bs);
 }
 // the substituted values may have more precise types than the variables they replace: the most precise types

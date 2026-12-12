@@ -6434,22 +6434,34 @@ void replacePromotedMeanings(Expression e,ref MapX!(Declaration,Declaration) rep
 
 MapX!(Declaration,Declaration) promoteQuantumReadAggregates(Expression[] reads,CompoundExp prologue,Scope sc){ // promote aggregate to quantum for by-ref quantum reads
 	MapX!(Declaration,Declaration) replacements;
+	static Expression forwarded(Expression e){ // (e.g., nested again by the analysis of a copy, for a component of type `⊥`)
+		for(auto le=cast(LetExp)e;le;le=cast(LetExp)e){
+			auto lef=le.isForward(true);
+			if(!lef) break;
+			e=lef;
+		}
+		return e;
+	}
+	static Expression aggregate(Expression e){ // (the aggregate of a component: also of an annotated one, e.g., `(bits:(𝔹^n)^4)[anc]`, as for `getIdFromComponent`)
+		for(;;){
+			if(auto tae=cast(TypeAnnotationExp)e) e=tae.e;
+			else{
+				auto f=forwarded(e);
+				if(f is e) return e;
+				e=f;
+			}
+		}
+	}
 	static Expression component(Expression read){
 		auto de=cast(DefineExp)read;
 		assert(!!de);
-		Expression comp=de.e2;
-		for(auto le=cast(LetExp)comp;le;le=cast(LetExp)comp){ // (e.g., nested again by the analysis of a copy, for a component of type `⊥`)
-			auto lef=le.isForward(true);
-			if(!lef) break;
-			comp=lef;
-		}
-		return comp;
+		return forwarded(de.e2);
 	}
 	static Expression promotedType(Expression comp,VarDecl prev,bool first){ // (the type to which a read of the component `comp` promotes its aggregate, whose current version is `prev`, if any)
 		auto idx=cast(IndexExp)comp,sl=cast(SliceExp)comp;
 		if(!idx&&!sl||!comp.byRef||!comp.type||!prev||!prev.vtype) return null;
 		bool anyQuantum=false,quantumTuple=false; // (a tuple that a quantum index selects from is promoted to a vector, e.g., `𝔹×𝔹` to `𝔹^2`, also for a slice of a component, e.g., `x[i][l..r]`)
-		for(auto idx2=idx?idx:cast(IndexExp)sl.e;idx2;idx2=cast(IndexExp)idx2.e){
+		for(auto idx2=idx?idx:cast(IndexExp)aggregate(sl.e);idx2;idx2=cast(IndexExp)aggregate(idx2.e)){
 			if(!idx2.a.type||idx2.a.type.isClassical()) continue;
 			anyQuantum=true;
 			quantumTuple|=!!cast(TupleTy)idx2.e.type;
@@ -8458,6 +8470,8 @@ Expression updatedType(Expression lhs,Expression rhsty,Expression baseTyOverride
 	SliceExp slice=null; // (of the component that the indices select, see `defineLhsComponentSemantic`)
 	void collect(Expression e){
 		if(auto id=cast(Identifier)e){ base=id; return; }
+		if(auto tae=cast(TypeAnnotationExp)e) return collect(tae.e); // (an annotated aggregate, e.g., `(bits:(𝔹^n)^4)[anc]`, as for `getIdFromComponent`)
+		if(auto le=cast(LetExp)e) if(auto lef=le.isForward(true)) return collect(lef); // (a component of type `⊥` that the analysis of a copy nested again, see `promoteQuantumReadAggregates`)
 		if(auto fe=cast(FieldExp)e){
 			collect(fe.e);
 			field=fe;

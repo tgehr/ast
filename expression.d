@@ -3601,6 +3601,7 @@ class LetExp: Expression{
 	CompoundExp s;
 	Expression e;
 	bool analyzed=false; // (a copy of an analyzed `let` expression renames its variables whose names are taken where it is analyzed again)
+	bool reanalyzing=false; // (a substituted copy of it is being analyzed again, see `ast.substitute.rescopeLet`)
 	static if(language==silq) private static void scopeOpenings(Expression x,scope void delegate(OpenExp) dg){ // (the openings that declare witnesses where `x` is, see `evalImpl`, not those within nested `let` expressions and functions, whose blocks bind them)
 		if(cast(LetExp)x||cast(LambdaExp)x||cast(FunctionDef)x) return;
 		if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnesses.length) dg(oe);
@@ -3813,7 +3814,12 @@ class LetExp: Expression{
 		if(fwd||rfwd) return isEqual(fwd?fwd:this,rfwd?rfwd:rhs,&ctx); // (e.g., `let { t:=n+m; } in t` and `n+m`, as for a temporary of a lowering)
 		if(!r) return false;
 		if(!ctx.stmtsEquals(s.s,r.s.s)) return false;
-		static if(language==silq) if(auto a=cast(Identifier)e) if(auto b=cast(Identifier)r.e) if(a.meaning&&b.meaning&&!ctx.isBound(a.meaning)&&!ctx.isBound(b.meaning)) if(s.blscope_&&r.s.blscope_&&a.meaning.scope_ is s.blscope_&&b.meaning.scope_ is r.s.blscope_&&a.meaning.getId==b.meaning.getId) ctx.bind(a.meaning,b.meaning); // (a version of the block that no statement declares, which each analysis declares anew, e.g., after a conditional whose branches both abort, `if false { x:=n; } else { x:=(n,)[1]; }`)
+		static if(language==silq) if(s.blscope_&&r.s.blscope_){ // (the versions of the block that no statement declares, which each analysis declares anew, e.g., after a conditional whose branches both abort, `if false { x:=n; } else { x:=(n,)[1]; }`, also where the result mentions them within a nested expression, e.g., `let { a:=dup(x); } in a`)
+			MapX!(Id,Declaration) ownA,ownB;
+			foreach(id;e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is s.blscope_&&!ctx.isBound(d)) ownA[d.getId]=d; // (also of its splits, e.g., into the block of the result)
+			foreach(id;r.e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is r.s.blscope_&&!ctx.isBound(d)) ownB[d.getId]=d;
+			foreach(k,a;ownA) if(auto b=ownB.get(k,null)) ctx.bind(a,b);
+		}
 		return isEqual(e,r.e,&ctx);
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
