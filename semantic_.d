@@ -741,9 +741,21 @@ Expression toplevelBottomPart(Expression e){ // (a part of the initializer of a 
 }
 void completeToplevel(ToplevelDefinition td){
 	auto rhs=td.result;
-	if(auto de=cast(DefineExp)rhs) rhs=de.e2;
+	Expression lhs=null;
+	if(auto de=cast(DefineExp)rhs){
+		rhs=de.e2;
+		lhs=de.e1;
+	}
 	if(rhs&&!td.isSemError()&&td.vars.length){
-		if(auto e=toplevelBottomPart(rhs)){
+		auto e=toplevelBottomPart(rhs);
+		if(!e&&lhs){ // (also a part of the pattern, the innermost one, e.g., `b coerce ⊥` in `(a:𝔹,)~(b coerce ⊥):=[1,2,3]`, which no value fits, as for `b:=(… coerce ⊥)`)
+			static Expression innermost(Expression x){
+				foreach(c;x.components) if(auto r=innermost(c)) return r;
+				return x.type==bottom&&!x.isSemError()?x:null;
+			}
+			e=innermost(lhs);
+		}
+		if(e){
 			auto sc=td.vars[0].scope_;
 			sc.error("value of top-level definition depends on itself",e.loc);
 			sc.note("top-level definition is here",td.definition.loc);
@@ -5916,7 +5928,21 @@ Expression defineLhsSemanticImpl(TypeAnnotationExp tae,DefineLhsContext context)
 	else auto ntype=tae.type;
 	tae.e=defineLhsSemantic!isPresemantic(tae.e,context.nest(context.constResult,ntype,initializer));
 	static if(!isPresemantic){
-		if(cast(CallExp)unwrap(tae.e)) return tae.e;
+		if(cast(CallExp)unwrap(tae.e)){
+			if(context.type&&tae.type&&!tae.e.isSemError()&&context.sc.allowsLinear()){ // (the reversed call gets the annotated type, so the right-hand side must have it, as for a variable, where the definition is lowered, e.g., not the function `foo` for `foo(t):𝔹^2:=foo` with `def foo(x:𝔹)⇒(0,x);`)
+				bool ok=initializer?!!explicitConversion(initializer,tae.type,tae.annotationType,statedType(initializer)):!!typeExplicitConversion(context.type,tae.type,tae.annotationType);
+				if(!ok){
+					final switch(tae.annotationType){
+						case TypeAnnotationType.annotation: sc.error(format("type is `%s`, not `%s`",context.type,tae.type),tae.loc); break;
+						case TypeAnnotationType.conversion: sc.error(format("cannot convert from type `%s` to `%s`",context.type,tae.type),tae.loc); break;
+						case TypeAnnotationType.coercion: sc.error(format("cannot coerce type `%s` to `%s`",context.type,tae.type),tae.loc); break;
+						case TypeAnnotationType.punning: sc.error(format("punning type `%s` to `%s` not supported",context.type,tae.type),tae.loc); break;
+					}
+					tae.e.setSemForceError();
+				}
+			}
+			return tae.e;
+		}
 		return expressionSemantic(tae,context.expSem);
 	}else return tae;
 	// TODO: need to do anything else?

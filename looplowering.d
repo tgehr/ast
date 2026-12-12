@@ -761,6 +761,8 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		walkShallow(root,(Expression x){
 			if(cast(CompoundExp)x||cast(IteExp)x||isLoopStatement(x)||cast(WithExp)x) simple=false;
 		});
+		SetX!Declaration inner; // (declared within the statement, which the call cannot run before, e.g., the component `x[j]` that the transformation of `with { x[j]:=x[j]; } do { t:=measure(x[j]); }` moves out, for `x[j]:=measure(x[j])`)
+		if(!simple) visitStm(root,(Expression x){ if(auto de=cast(DefineExp)x) visitStm(de.e1,(Expression y){ if(auto id=cast(Identifier)y) if(id.meaning) inner.insert(id.meaning); }); });
 		SetX!Expression covered;
 		walkShallow(root,(Expression x){
 			if(x in covered) return;
@@ -773,6 +775,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				covered.insert(y);
 				if(auto id=cast(Identifier)y) if(id.type&&!id.type.isClassical()&&!cast(FunctionDef)id.meaning){
 					if(!simple&&(id.constLookup||id.implicitDup)&&vname(id) in rootInfo.defs) ok=false;
+					if(id.meaning&&id.meaning in inner) ok=false;
 				}
 				if(cast(LambdaExp)y||cast(FunctionDef)y) ok=false;
 			});
@@ -5225,6 +5228,11 @@ private bool callsNonQfree(T)(T loop){ // (whether the function of the lowering 
 	}
 	return r;
 }
+private bool callsNonMfree(T)(T loop){ // (whether `loop` cannot be reversed, as it calls functions that are not `mfree`, e.g., `measure`)
+	bool r=false;
+	visitStm(loop,(Expression x){ if(auto ce=cast(CallExp)x) if(auto ft=cast(FunTy)ce.e.type) if(!ft.isSquare&&ft.annotation<Annotation.mfree) r=true; });
+	return r;
+}
 private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags,bool keepLifted=false){ // (`keepLifted`: with the code after the loop, see below)
 	static if(language==silq) enum isDoWhile=is(T==DoWhileExp);
 	else enum isDoWhile=false;
@@ -5532,7 +5540,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			returnTpl.e~=r;
 		}
 	}
-	static if(language==silq) static if(is(T==WhileExp)||isDoWhile) if(!continuation&&state.liftedUnsliced.length&&!isEmpty(loop)&&!singleIteration&&callsNonQfree(loop)){ // (the function would return lifted values without their dependencies, as loop slicing does not lower the loop and the function is not `qfree`, see `FixedPointIterState.liftedUnsliced`, nor computes them again after the loop, e.g., `a` and `g` after `do{ (a[1],g):=(0:𝔹,()⇒a[1]); s+=measure(g()) as !ℕ; }while s<2;`: the code after the loop becomes part of the function, as for a loop with early returns, so that it has them, e.g., to forget them implicitly; not for a `for` or a `repeat` loop, which is reversed as the loop, see `lowerLoop`)
+	static if(language==silq) if((is(T==WhileExp)||isDoWhile||callsNonMfree(loop))&&!continuation&&state.liftedUnsliced.length&&!isEmpty(loop)&&!singleIteration&&callsNonQfree(loop)){ // (the function would return lifted values without their dependencies, as loop slicing does not lower the loop and the function is not `qfree`, see `FixedPointIterState.liftedUnsliced`, nor computes them again after the loop, e.g., `a` and `g` after `do{ (a[1],g):=(0:𝔹,()⇒a[1]); s+=measure(g()) as !ℕ; }while s<2;`: the code after the loop becomes part of the function, as for a loop with early returns, so that it has them, e.g., to forget them implicitly; a `for` or a `repeat` loop only if it is not `mfree`, e.g., `x` after `for i in [0..n){ x[i]:=measure(x[i]); }`, as it is reversed as the loop otherwise, see `lowerLoop`)
 		static Identifier returned(Expression e){
 			if(auto tae=cast(TypeAnnotationExp)e) e=tae.e;
 			return cast(Identifier)e;
@@ -6974,8 +6982,9 @@ struct LoopContinuation{
 		if(!astopt.removeLoops||!isLoopStatement(e)) return false;
 		if(i+1>=block.length) return false;
 		bool returns=containsReturn(e)&&block[i+1..$].any!endsWithReturn; // (the scan of the rest of the block only for a loop that returns)
-		// the code after an infinite loop is unreachable; it is dropped by the lowering (only the type of a `for` loop is never empty)
-		if(!returns&&cast(ForExp)e) return false;
+		// (also to a loop that does not return: the code after an infinite loop is unreachable, which the lowering drops, and
+		// the lowering of a loop whose function does not keep the dependencies of its lifted values takes the code after it,
+		// also for a `for` loop that is not `mfree`, whose type is never empty, see `lowerLoopImpl`)
 		stms=block[i+1..$];
 		target=e;
 		returning=returns;
