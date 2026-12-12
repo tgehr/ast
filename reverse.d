@@ -759,7 +759,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		if(ft.isConstForReverse.all!(x=>x==ft.isConstForReverse[0])){
 			if(!ft.isConstForReverse.any){
 				if(cast(TupleExp)ce.arg){
-					auto tmp=new Identifier(freshName);
+					auto tmp=mk!Identifier(ce.arg.loc,freshName); // (with a location, which the definitions of the components from it use, e.g., of `if c then z else z` in `f(x,if c then z else z):=…`)
 					newlhs=new CallExp(ce.e,tmp,ce.isSquare,ce.isClassical_);
 					newlhs.loc=loc;
 					auto def=lowerDefine!flags(newlhs,rhs,loc,sc,unchecked,noImplicitDup);

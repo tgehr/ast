@@ -7194,6 +7194,17 @@ void erpBeforeClose(ReturnExp ret,Scope sc){
 	auto fun=sc.getFunction();
 	SetX!Identifier returned;
 	if(ret.e) visitStm(ret.e,(Expression x){ if(auto id=cast(Identifier)x) returned.insert(id); });
+	SetX!Id capturedClassical; // (classical variables that nested functions in the returned expression consume, also in branches that the analysis merged, e.g., `s` in `return if c then (λ()⇒move(s))() else 0;`: the rewrite cannot keep their values)
+	if(ret.e) visitStm(ret.e,(Expression x){
+		FunctionDef cfd=null;
+		if(auto le=cast(LambdaExp)x) cfd=le.fd;
+		else cfd=cast(FunctionDef)x;
+		if(cfd) foreach(decl;cfd.capturedDecls){
+			if(!decl.name||!cfd.isConsumedCapture(decl)) continue;
+			auto type=typeForDecl(decl);
+			if(type&&type.isClassical()) capturedClassical.insert(decl.name.id);
+		}
+	});
 	SetX!Id decided,unforgettable;
 	for(Scope c=sc;c;c=c.parentScope()){
 		foreach(_,d;c.rnsymtab){
@@ -7203,7 +7214,7 @@ void erpBeforeClose(ReturnExp ret,Scope sc){
 				auto type=typeForDecl(vd);
 				if(type&&!type.isClassical()&&!sc.canRecompute(vd)) unforgettable.insert(d.name.id); // (in the iterations of the analysis of the loops, as `consumed`)
 			}
-			if(!cast(DeadDecl)d||cast(DeadMerge)d) continue; // (merged in the returned expression, e.g., `return if c then x else x;`)
+			if(!cast(DeadDecl)d||cast(DeadMerge)d&&d.name.id !in capturedClassical) continue; // (merged in the returned expression, e.g., `return if c then x else x;`, unless nested functions consume it there)
 			auto cd=cast(ConsumedDecl)d;
 			bool captured=cd&&cd.use.meaning&&cd.use.meaning.scope_&&cd.use.meaning.scope_.getFunction() !is fun;
 			if(cd&&cd.use in returned&&!(captured&&cd.use.type&&cd.use.type.isClassical())) continue; // (consumed by the returned expression: the rewrite replaces them by placeholders or keeps their values, see `erpRecordReturn`, but not those of the classical variables that nested functions consume, e.g., `s` in `return (λ()⇒move(s))();`)

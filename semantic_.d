@@ -14459,7 +14459,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 	static if(language==silq) fsc.clearConsumed();
 	if(fd.ftype) foreach(id;fd.ftype.freeIdentifiers){
 		if(!id.meaning){
-			assert(id.isSemError(),text(id," ",id.sstate," ",fd.ftype," ",fd));
+			assert(id.isSemError()||isBuiltIn(id),text(id," ",id.sstate," ",fd.ftype," ",fd)); // (a special operator has no declaration, e.g., `__qabort` in a local function in the return type)
 			continue;
 		}
 		typeConstBlockDecl(id.meaning,fd,sc);

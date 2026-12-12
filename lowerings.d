@@ -599,6 +599,7 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 	}
 	void visId(Identifier id){
 		auto cur=id.meaning;
+		if(!cur&&isBuiltIn(id)) return; // (a special operator has no declaration, e.g., `__qabort` in a local function in a type)
 		assert(!!cur);
 		if(!cur.scope_.getFunction()) return; // no need to capture global declarations
 		fd.addCapture(capturedVersion(cur),id);
