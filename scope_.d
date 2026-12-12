@@ -5336,6 +5336,19 @@ class CapturingScope(T): NestedScope{
 		import ast.semantic_:typeConstBlocked;
 		static if(language==silq&&is(T==FunctionDef)) if(kind!=Lookup.constant&&!id.isSemError()&&!meaning.isLinear()&&!meaning.typeConstBlocker&&(id.byRef||id.moved||meaning.name&&meaning.name.id in decl.consumingCaptures)&&meaning.scope_&&meaning.scope_.getFunction() is parent.getFunction()&&typeConstBlocked(meaning,parent))
 			parent.tryUncomputeTypeDependents(meaning,id); // (an update of the variable: its dependents that do not decay before the statement are forgotten early, as for an update there, see `ast.semantic_.closureUpdates` and `checkConsumable`)
+		static if(language==silq&&is(T==FunctionDef)) if(kind!=Lookup.constant&&!id.isSemError()&&(meaning.isLinear()||id.byRef||id.moved||meaning.name&&meaning.name.id in decl.consumingCaptures)){
+			if(auto mention=signatureMention(decl,meaning)){ // (the type of the function would mention the consumed variable, e.g., `t` for `λ(x:!𝔹^t){ t=3; return t; }`)
+				origin.error(format("cannot consume `const` %s `%s`",meaning.kind,id),id.loc);
+				import ast.semantic_:typeDependency;
+				if(auto p=cast(Parameter)mention) origin.note(format("`%s` cannot be consumed because the %s of parameter `%s` depends on it",meaning.name,typeDependency(p,meaning),p.getName),p.loc);
+				else origin.note(format("`%s` cannot be consumed because the return type `%s` depends on it",meaning.name,decl.rret),decl.rret.loc);
+				id.typeofSuppressedCapture=true; // (as within a product type)
+				id.setSemError();
+				return null;
+			}
+			if(!meaning.isConst&&!meaning.typeConstBlocker&&typeConstBlocked(meaning,origin)&&!origin.isConst(meaning))
+				origin.tryUncomputeTypeDependents(meaning,id); // (its dependents in the function as well, as `checkConsumable` would after the lookup: otherwise, the capture is `const`, and the consumption does not consume it, e.g., `t` for `move(t)` after `z:=vector(t,0:𝔹)`)
+		}
 		bool isConstDecl=meaning.isConst||typeConstBlocked(meaning,origin)||origin.isConst(meaning);
 		bool isConstLookup=kind==Lookup.constant||isConstDecl;
 		static if(language==silq&&is(T==FunctionDef)){
@@ -5481,6 +5494,14 @@ class CapturingScope(T): NestedScope{
 	}
 }
 
+static if(language==silq) Node signatureMention(FunctionDef fd,Declaration decl){ // (a parameter of `fd` whose type mentions a version of `decl`, a variable from outside that `fd` captures, or the declared return type if it does)
+	static bool mentions(Expression type,Declaration decl){
+		return only(type,unfoldTypeVariables(type)).any!(e=>e.freeIdentifiers.any!(id=>id.meaning&&id.meaning.canonicalSource is decl.canonicalSource));
+	}
+	foreach(p;fd.params) if(p.vtype&&mentions(p.vtype,decl)) return p;
+	if(fd.rret&&fd.ret&&mentions(fd.ret,decl)) return fd.ret;
+	return null;
+}
 class FunctionScope: CapturingScope!FunctionDef{
 	alias fd=decl;
 	static if(language==silq) bool returnAnalyzed=false; // (a capture consumed afterwards requires another analysis)
