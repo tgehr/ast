@@ -3933,6 +3933,18 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		use.moved=true;
 		stmts~=define(mkId(v),annot(use,p[2].copy()));
 	}
+	static if(language==silq) foreach(decl;state.origStateSnapshot.declarations().sort!((a,b)=>a.getId.str<b.getId.str)){ // (the other variables whose types mention variables that the loop changes get the types of the loop state, by a definition of a tuple, which does not open a union, as for the variables that a lowered loop does not mention, see `lowerLoopImpl`: the main loop may not mention them, e.g., `z` for `z:=vector(t[0],0:𝔹)` where the loop only reads it in a nested loop that the main loop drops, so that `t[1]=5` would not decay its type)
+		if(!decl.name) continue;
+		auto v=decl.getId;
+		if(v in liftedNames||v in carriedNames) continue;
+		auto type=typeForDecl(decl);
+		if(!type||!mentions(type,true)) continue;
+		auto htype=state.prevStateSnapshot.typeOf(v);
+		if(!htype||htype==type||mentions(htype,true)||!isSubtype(type,htype)) continue;
+		auto use=mkId(v);
+		use.moved=true;
+		stmts~=define(setLoc(new TupleExp([cast(Expression)mkId(v)])),setLoc(new TupleExp([annot(use,htype.copy())])));
+	}
 	Id[Id] copyOf;
 	auto liftedOrder=sorted(liftedNames).filter!(v=>v in mLive).array;
 	foreach(v;liftedOrder){
@@ -4200,7 +4212,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(u;vars) names.remove(u);
 			return names;
 		}
-		static if(language==silq) Expression[] resetStateTypes(SliceNode n,DoWhileExp dw){ // (the lifted variables that a nested `do`-`while` loop recomputes end its iterations with the types of its state where these are unions, as in the main loop, see `stateTypes`: the recomputation reads the values that the loop changes from the logs, e.g., `t` for `q:=vector(t[0],dup(x))` in the reset after `t=[3,1]` in the body, and the next iteration would weaken the type of `q`, which mentions the logged value, see `weakenedExitType`)
+		static if(language==silq) Expression[] resetStateTypes(SliceNode n,DoWhileExp dw,Expression[] reset){ // (the lifted variables that a nested `do`-`while` loop recomputes end its iterations with the types of its state where these are unions, as in the main loop, see `stateTypes`: the recomputation reads the values that the loop changes from the logs, e.g., `t` for `q:=vector(t[0],dup(x))` in the reset after `t=[3,1]` in the body, and the next iteration would weaken the type of `q`, which mentions the logged value, see `weakenedExitType`; not those that the recomputed `reset` forgets at its end, e.g., for the body `forget(q); q:=vector(t[0],dup(x));`)
 			Expression[] r;
 			if(!dw.bdy.blscope_) return r;
 			SetX!Id defined;
@@ -4210,8 +4222,21 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(c;m.a~m.b) collect(c);
 			}
 			foreach(c;n.a~n.b) collect(c);
+			int lastAt(Expression[] ss,Id v){ // (1: forgotten by the last statement of `ss` that forgets or defines `v`, 2: defined, 0: neither)
+				bool target(Expression e){
+					if(auto tpl=cast(TupleExp)e) return tpl.e.any!target;
+					auto id=cast(Identifier)e;
+					return id&&id.id==v;
+				}
+				foreach_reverse(s;ss){
+					if(auto ce=cast(CompoundExp)s){ if(auto k=lastAt(ce.s,v)) return k; }
+					else if(auto fe=cast(ForgetExp)s){ if(target(fe.var)) return 1; }
+					else if(auto de=cast(DefineExp)s){ if(target(de.e1)) return 2; }
+				}
+				return 0;
+			}
 			foreach(v;classVars[S.cls]){
-				if(v !in defined) continue;
+				if(v !in defined||lastAt(reset,v)==1) continue;
 				Expression type=null;
 				foreach(d;dw.bdy.blscope_.splitVars) if(d.name&&d.name.id==v&&d.splitFrom) type=typeForDecl(d.splitFrom);
 				if(!type||!type.subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(type,true)) continue;
@@ -4323,7 +4348,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 								r~=define(mkId(c),zero());
 								auto nb=emitS(n.a,bnames,&after);
 								auto nr=emitS(n.b,after);
-								r~=setLoc(new DoWhileExp(block(nb),setLoc(new BinaryExp!(Tok!"<")(mkId(c),mkId(t))),block(inc(c)~nr~resetStateTypes(n,dw))));
+								r~=setLoc(new DoWhileExp(block(nb),setLoc(new BinaryExp!(Tok!"<")(mkId(c),mkId(t))),block(inc(c)~nr~resetStateTypes(n,dw,nr))));
 							}
 							break;
 						}
@@ -6093,7 +6118,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		weakenings~=weakening(p);
 	}
 	foreach(p;movedParams) if(p[0] in convertedParams) weakenings~=weakening(p); // (the call does not convert its arguments)
-	static if(language==silq) foreach(decl;state.origStateSnapshot.declarations()){ // (variables that the loop does not mention, whose types it weakens at its start, e.g., `x` in `x:=vector(n,…); do{ n+=1; }while …;`, whose type decays where the first iteration changes `n`, see `ast.semantic_.decayTypeMentions`: the call consumes `n`; they have the weakened types after the loop, e.g., `⋃[t:!ℕ^2]. 𝔹^t[0]` for `q:=vector(t[0],…); for j in 0..2 { t[1]=5; }`, which the decay at the call would open)
+	static if(language==silq) foreach(decl;state.origStateSnapshot.declarations().sort!((a,b)=>a.getId.str<b.getId.str)){ // (variables that the loop does not mention, whose types it weakens at its start, e.g., `x` in `x:=vector(n,…); do{ n+=1; }while …;`, whose type decays where the first iteration changes `n`, see `ast.semantic_.decayTypeMentions`: the call consumes `n`; they have the weakened types after the loop, e.g., `⋃[t:!ℕ^2]. 𝔹^t[0]` for `q:=vector(t[0],…); for j in 0..2 { t[1]=5; }`, which the decay at the call would open)
 		auto vid=decl.getId;
 		if(!decl.name||constParams.any!(q=>q[0]==vid)||movedParams.any!(q=>q[0]==vid)||forgetBefore.canFind(decl)) continue;
 		auto type=typeForDecl(decl);

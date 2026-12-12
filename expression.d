@@ -3875,8 +3875,29 @@ class LetExp: Expression{
 			});
 			return ok;
 		}
-		bool substitutable(Expression x){ // (a function that updates its copy of a variable is not substituted into, e.g., `λ(){ y+=1; return y; }`)
+		bool substitutable(Expression x){ // (a function that updates its copy of a variable is not substituted into, e.g., `λ(){ y+=1; return y; }`, nor one that consumes it, e.g., `λ(){ y:=move(y); return y; }`, whose analysis records the consumption of the capture)
 			bool updates(Expression b,bool inFunction){
+				bool target(Expression lhs){
+					if(auto tpl=cast(TupleExp)lhs) return tpl.e.any!target;
+					auto id=cast(Identifier)lhs;
+					return id&&id.id in cur;
+				}
+				bool moved(Expression e){ // (by `move`, of the variable or of one of its components)
+					if(auto id=cast(Identifier)e) return id.moved&&id.id in cur;
+					static if(language==silq){
+						bool component=false;
+						if(auto idx=cast(IndexExp)e) component=idx.moved;
+						else if(auto sl=cast(SliceExp)e) component=sl.moved;
+						if(!component) return false;
+						for(;;){
+							if(auto idx=cast(IndexExp)e) e=idx.e;
+							else if(auto sl=cast(SliceExp)e) e=sl.e;
+							else break;
+						}
+						auto id=cast(Identifier)e;
+						return id&&id.id in cur;
+					}else return false;
+				}
 				foreach(se;b.subexpressions){
 					if(inFunction) if(auto ae=cast(AAssignExp)se){
 						auto lhs=ae.e1;
@@ -3887,6 +3908,8 @@ class LetExp: Expression{
 						}
 						if(auto id=cast(Identifier)lhs) if(id.id in cur) return true;
 					}
+					if(inFunction&&moved(se)) return true;
+					if(inFunction) if(auto fe=cast(ForgetExp)se) if(target(fe.var)) return true;
 					FunctionDef fd;
 					if(auto le=cast(LambdaExp)se) fd=le.fd;
 					else fd=cast(FunctionDef)se;
