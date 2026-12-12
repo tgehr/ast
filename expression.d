@@ -4591,7 +4591,7 @@ else alias stmKinds=stmKindsCommon;
 alias exprStmKinds=AliasSeq!(CallExp,TypeAnnotationExp,ObserveExp,CObserveExp,AssertExp,ForgetExp);
 private alias expKindsCommon=AliasSeq!(
 	IteExp,AssertExp,LiteralExp,LetExp,LambdaExp,CallExp,ForgetExp,Identifier,
-	FieldExp,IndexExp,SliceExp,TupleExp,VectorExp,TypeAnnotationExp,OpenExp,
+	FieldExp,IndexExp,SliceExp,TupleExp,VectorExp,TypeAnnotationExp,
 	UPlusExp,UMinusExp,UNotExp,UBitNotExp,
 	AddExp,SubExp,NSubExp,MulExp,DivExp,IDivExp,ModExp,PowExp,
 	BitOrExp,BitXorExp,BitAndExp,AndThenExp,OrElseExp,OrExp,XorExp,AndExp,
@@ -4600,7 +4600,7 @@ private alias expKindsCommon=AliasSeq!(
 	QNumericTy,BottomTy,NumericTy,StringTy,UnionTy
 );
 static if(language==psi) alias expKinds=AliasSeq!(expKindsCommon,PlaceholderExp);
-else alias expKinds=expKindsCommon;
+else alias expKinds=AliasSeq!(expKindsCommon,OpenExp);
 alias unanalyzedExpKinds=AliasSeq!(
 	CommaExp,WildcardExp,TypeofExp,BinaryExp!(Tok!"×"),BinaryExp!(Tok!"→")
 );

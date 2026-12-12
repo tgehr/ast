@@ -7932,7 +7932,7 @@ Expression erpJoinPoint(Expression s,Expression[] rest,ERPVar[] vars,out Express
 		bool local(Identifier id){ return id.id in localNames||id.meaning&&id.meaning.name&&id.meaning.name.id in localNames; }
 		Expression target=null; // (the type that the value is coerced back to)
 		Id[] witnesses; // (that the definition of the value declares)
-		if(v.type.freeIdentifiers.any!local){
+		static if(language==silq) if(v.type.freeIdentifiers.any!local){
 			target=v.type;
 			static if(language==silq){
 				foreach(id;v.type.freeIdentifiers){

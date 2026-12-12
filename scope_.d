@@ -1169,6 +1169,9 @@ abstract class Scope{
 					if(!isComponentConstBlock(read)) return true;
 		return false;
 	}
+	static if(language==psi)
+	final bool componentConstBlocksAllow(Declaration decl,Expression write,Location loc){ return false; }
+	else
 	final bool componentConstBlocksAllow(Declaration decl,Expression write,Location loc){
 		import ast.semantic_:guaranteedDisjointAccesses,InType;
 		bool any=false,result=true;

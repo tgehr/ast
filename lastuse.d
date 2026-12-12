@@ -394,11 +394,12 @@ final class LastUse{
 			scope_.lastUses.noteConsumed(decl,scope_);
 		}
 		consumedAt=fromNested?scope_.lastUses.tick():time; // (a nested scope consumes it now)
-		if(!fromNested&&!copy) noteBranchEvent();
+		static if(language==silq) if(!fromNested&&!copy) noteBranchEvent();
 		recordCancelable();
 		if(fromNested&&isBranchSplit()) updateDependenciesOnConsumption(from); // (consumed in a nested scope)
 		else if(!unread||fromNested) updateDependenciesOnConsumptionLocal(!fromNested);
 	}
+	static if(language==silq)
 	private void noteBranchEvent(){ // (for the order of the branches of the enclosing conditionals, see `checkBranchOrder`)
 		auto outside=decl; // (the first version that `decl` derives from that is not in the branches noted so far, where the search for its outer version resumes for the next one, see `versionOutside`)
 		void note(BlockScope bs){
@@ -417,6 +418,7 @@ final class LastUse{
 			if(nsc.continuedLog) noteContinued(nsc);
 		}
 	}
+	static if(language==silq)
 	private void noteContinued(NestedScope nsc){ // (as `note` of `noteBranchEvent` for each branch of `nsc.continuedLog`, at once: the outer version of a consumption for each of them is the one of the version that it consumes, see `checkBranchOrder`)
 		auto log=nsc.continuedLog;
 		ContinuedEvent e;
@@ -2073,7 +2075,7 @@ struct LastUses{
 		}
 		if(lastUse.isConsumption()||lastUse.use&&lastUse.use.implicitDup) lastUse.recordCancelable();
 		if(lastUse.isConsumption()){
-			lastUse.noteBranchEvent();
+			static if(language==silq) lastUse.noteBranchEvent();
 			if(lastUse.splitSource&&lastUse.splitSource.splitFrom)
 				lastUse.splitSource.splitFrom.markConsumed(lastUse.use,false,true,lastUse.consumedComponent,false,lastUse.scope_);
 			lastUse.updateDependenciesOnConsumption();
@@ -2552,6 +2554,7 @@ struct LastUses{
 	}
 }
 
+static if(language==silq)
 void queueBranchOrder(Scope sc,BlockScope[] branches){ // (the forgets in the branches are only known after the analysis of the function)
 	if(!branches.all!(b=>LastUse.isBranch(b))) return;
 	if(auto fd=sc.getFunction()) if(fd.fscope_){
@@ -2560,6 +2563,7 @@ void queueBranchOrder(Scope sc,BlockScope[] branches){ // (the forgets in the br
 	}
 	checkBranchOrder(sc,branches);
 }
+static if(language==silq)
 void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator splits a variable that a branch consumes after the uncomputations in the branches that recompute values from its version from before the split, and before the consumptions of its versions: without such an order, those cannot be forgotten, see `interleaveBranches` in hqir.d)
 	auto fixed=!branches.all!(b=>LastUse.interleavable(b)); // (the code generator does not interleave the branches: it splits the variables before them)
 	static struct Event{

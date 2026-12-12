@@ -3300,7 +3300,8 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 		auto cntFin=cntId.copy();
 		cntFin.moved=true;
 		Expression rest=cntFin;
-		auto cty=unfoldTypeVariables(cnt.e.type);
+		static if(language==silq) auto cty=unfoldTypeVariables(cnt.e.type);
+		else auto cty=cnt.e.type;
 		Expression ety=null;
 		if(auto vt=cast(VectorTy)cty){
 			auto len=vt.num.asIntegerConstant();
@@ -3404,7 +3405,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	static if(language==silq) if(!fe.isSemError()&&lowersLoops(sc)&&!checkBorrowedComponents(fe,state,sc,flags)) fe.setSemError(); // (also without `--remove-loops`, see `ast.looplowering.borrowAccessedComponents`)
 	fe.setSemCompleted();
 	Expression result=fe;
-	if(fe.isSemCompleted()&&shouldLowerLoop(sc))
+	static if(language==silq) if(fe.isSemCompleted()&&shouldLowerLoop(sc))
 		result=lowerLoop(fe,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is fe,state.earlierScopes);
@@ -3531,7 +3532,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	static if(language==silq) if(!we.isSemError()&&lowersLoops(sc)&&!checkBorrowedComponents(we,state,sc,flags)) we.setSemError(); // (also without `--remove-loops`, see `ast.looplowering.borrowAccessedComponents`)
 	we.setSemCompleted();
 	Expression result=we;
-	if(we.isSemCompleted()&&shouldLowerLoop(sc))
+	static if(language==silq) if(we.isSemCompleted()&&shouldLowerLoop(sc))
 		result=lowerLoop(we,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is we,state.earlierScopes);
@@ -3584,7 +3585,7 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	static if(language==silq) if(!re.isSemError()&&lowersLoops(sc)&&!checkBorrowedComponents(re,state,sc,flags)) re.setSemError(); // (also without `--remove-loops`, see `ast.looplowering.borrowAccessedComponents`)
 	re.setSemCompleted();
 	Expression result=re;
-	if(re.isSemCompleted()&&shouldLowerLoop(sc))
+	static if(language==silq) if(re.isSemCompleted()&&shouldLowerLoop(sc))
 		result=lowerLoop(re,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is re,state.earlierScopes);
@@ -6548,7 +6549,7 @@ bool buildIndexReplacements(Scope.DeclProp.ComponentReplacement[][] creplss,Scop
 		}
 		auto prologue=mk!CompoundExp(loc,reads.filter!(read=>!!read).array);
 		prologue=statementSemanticImpl(prologue,sc,flags,resetConst:false);
-		prologue.boundsChecks=boundsChecks;
+		static if(language==silq) prologue.boundsChecks=boundsChecks;
 		if(boundsChecks) propErr(boundsChecks,prologue);
 		if(prologue.isSemError()){
 			foreach(i,ref crepl;crepls){
@@ -7341,7 +7342,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 		be.e2=expressionSemantic(be.e2,context.nestConsumed);
 		propErr(be.e2,be);
 		static if(language==silq) resolvePatternComponentForgets(patternComponentForgets,be,sc);
-		checkIndexReplacement(be,sc);
+		static if(language==silq) checkIndexReplacement(be,sc);
 		updateLhs();
 		if(!be.isSemError()){
 			static if(language==silq) if(auto e=lowerNondeterministicType(be)){
@@ -8085,6 +8086,7 @@ bool erroneousComponentAccess(Expression e,Expression component){ // (whether `e
 	return false;
 }
 }
+static if(language==silq)
 void checkIndexReplacement(Expression be,Scope sc){
 	auto inType=InType.no;
 	auto lhs=cast(ABinaryExp)be?(cast(ABinaryExp)be).e1:null, rhs=cast(ABinaryExp)be?(cast(ABinaryExp)be).e2:null;
@@ -9071,7 +9073,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 		keepErroneous(ae.e1);
 		return ae;
 	}
-	checkIndexReplacement(ae,sc);
+	static if(language==silq) checkIndexReplacement(ae,sc);
 	void checkLhs(Expression lhs,bool indexed,IndexExp component=null){
 		if(auto id=cast(Identifier)lhs){
 			static if(language==silq)
@@ -9428,7 +9430,7 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 		}
 		return be;
 	}
-	checkIndexReplacement(be,sc);
+	static if(language==silq) checkIndexReplacement(be,sc);
 	void checkULhs(Expression lhs,bool indexed=false){
 		if(auto id=cast(Identifier)lhs){
 			bool isReversible=!!isInvertibleOpAssignExp(be);
@@ -10980,7 +10982,6 @@ Expression expressionSemanticImpl(LiteralExp le,ExpSemContext context){
 	return expressionSemanticImplDefault(le,context);
 }
 
-static if(language==silq)
 void walkIdentifiers(Expression x,scope void delegate(Identifier) dg,bool renaming=false,Expression skip=null){ // (unanalyzed code, also within lambdas and local functions)
 	if(!x||x is skip) return;
 	if(auto id=cast(Identifier)x) return dg(id);
@@ -11845,6 +11846,7 @@ void closureReplacedComponentError(Scope.DeclProp.ComponentReplacement* crepl,De
 	else sc.error(format("closure may access component of aggregate `%s` that is being replaced",version_.getName),cid.loc);
 	sc.note("replaced component is here",crepl.write.loc);
 }
+static if(language==silq)
 void captureComponentAggregate(Identifier cid,Scope sc){ // (the aggregate of components that a closure accesses while other components of it are being replaced, from which they are disjoint, e.g., `x` for `[dup(x[i]) for i in 1..10]` in `with t:=H(x[0]) { … }`: the closure captures it as `const`, as other variables, with the values of the replaced components that it does not access, see `Scope.addCapture`)
 	if(cid.isSemError()||!cid.meaning) return;
 	cid.componentCapture=true;
@@ -11853,6 +11855,7 @@ void captureComponentAggregate(Identifier cid,Scope sc){ // (the aggregate of co
 	auto meaning=lookupMeaning(cid,Lookup.constant,sc,true,&failures);
 	if(!meaning) cid.setSemError();
 }
+static if(language==silq)
 bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expression idx,Scope sc,InType inType,ConstResult constResult,Expression access=null,bool imprecise=false,Expression[] ranges=[])in{ // (`access`, `imprecise`, `ranges`: the component that `idx` accesses through slices, see `componentThroughSlices`)
 	assert(!!crepl.write);
 	assert(cast(IndexExp)idx||cast(SliceExp)idx);
@@ -12806,7 +12809,7 @@ FunctionDef vectorForFunction(VectorForExp vfe,Expression elemTy,ExpSemContext c
 	fd.annotation=pure_;
 	fd.inferAnnotation=true;
 	fd.loc=vfe.loc;
-	fd.elementOf=vfe;
+	static if(language==silq) fd.elementOf=vfe;
 	auto le=mk!LambdaExp(vfe.loc,fd);
 	auto lcontext=context.nestConsumed;
 	lcontext.inConst=InConst.yes; // (the uses of the variables that the function captures end at the vector comprehension, which evaluates it, rather than at the function, whose value it does not keep: e.g., a `let` for the forgets after their last uses goes around the comprehension, see `LastUses.constUse`, as the function itself is not part of the program)
@@ -15002,11 +15005,9 @@ static if(language==silq)
 private bool definitelyReturnsImpl(DoWhileExp dw){
 	return definitelyReturns(dw.bdy)||(dw.cond.type?isTrue(dw.cond):writtenLiteral(dw.cond,true)); // (as for `while true`)
 }
-static if(language==silq)
 private bool definitelyReturnsImpl(WithExp we){
 	return definitelyReturns(we.trans)||definitelyReturns(we.bdy)||we.itrans&&we.itrans.type&&definitelyReturns(we.itrans); // (e.g., the write-back of a component of type `⊥` after `x[0]+=2^(j,)[2]`, see `lowerIndexReplacement`)
 }
-static if(language==silq)
 Expression withType(WithExp we){
 	return definitelyReturnsImpl(we)?bottom:unit;
 }

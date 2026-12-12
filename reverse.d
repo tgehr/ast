@@ -1898,10 +1898,11 @@ Identifier[] escapingIdentifiers(Expression e){ // (as for `definedNames`, also 
 	}
 	return definedIdentifiers(e);
 }
+}
 bool availableAfter(Expression e,Id n,bool avail=true){ // (whether a classical variable is available after a statement, e.g., not after `with { … } do { forget(v); if c { v:=1; } }`)
 	if(cast(FunctionDef)e||cast(LambdaExp)e) return avail;
 	if(auto ce=cast(CompoundExp)e){
-		if(ce.loweredFrom) return availableAfter(ce.loweredFrom,n,avail);
+		static if(language==silq) if(ce.loweredFrom) return availableAfter(ce.loweredFrom,n,avail);
 		foreach(s;ce.s) avail=availableAfter(s,n,avail);
 		return avail;
 	}
@@ -1921,6 +1922,7 @@ bool availableAfter(Expression e,Id n,bool avail=true){ // (whether a classical 
 	foreach(x;e.subexpressions) if(auto id=cast(Identifier)x) if(id.moved&&nameOf(id)==n) return false;
 	return avail;
 }
+static if(language==silq){
 Id[] classicalEscapingNames(Expression e){ return escapingIdentifiers(e).filter!(id=>id.type&&id.type.isClassical()).map!nameOf.array; }
 static if(language==silq) bool singleValued(Expression t){ // (a type with a single value, e.g., `𝔹^0`, the type of an empty slice of a quantum aggregate, or `𝟙`: a variable of such a type carries no information)
 	while(auto ct=cast(ClassicalTy)t) t=ct.inner;
@@ -2669,7 +2671,6 @@ private Expression callProjection(DefineExp de,CallExp ce,Scope sc,Id[] drop,Id[
 }
 }
 
-static if(language==silq)
 bool hasExactInverse(ABinaryExp be){ // (classical updates that the reversal of a function reverts in place, e.g., `t+=c` or `t*=2`, but neither `t*=c`, which loses the value for `c=0`, nor updates of floating-point numbers)
 	auto num=isNumericTy(be.e1.type);
 	if(num==NumericType.ℝ||num==NumericType.ℂ) return false;
@@ -2789,10 +2790,12 @@ ForgetExp makeForget(Expression var,Expression val,Location loc){
 	fe.setSemCompleted();
 	return fe;
 }
+}
 Expression[] forgottenVariables(ForgetExp fe){
 	if(auto tpl=cast(TupleExp)unwrap(fe.var)) return tpl.e;
 	return [fe.var];
 }
+static if(language==silq){
 Expression[] uncomputed(Expression s){ // (with explicit forgets for the quantum variables that a forget without value forgets, see `resolveForgets`)
 	if(auto fe=cast(ForgetExp)s) if(fe.uncomputation.length){
 		if(!fe.outerUncomputation.length) return fe.uncomputation;
@@ -3484,6 +3487,9 @@ void resolveForgets(CompoundExp body_){ // (see `ForgetExp.uncomputation`)
 	ForgetResolution r;
 	r.statements(flatten(body_.s),null,null);
 }
+}else static if(language==psi){
+// PSI has no implicit uncomputations to discard when evaluating a copy.
+private Expression reevaluationCopy(Expression e){ return e.copy(); }
 }
 Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope sc,bool unchecked,bool noImplicitDup,bool hoistClassical=false,bool defer=false,Id[] given=null,Id[] alive=null,Id[] copied=null,Id[]* excludedCopied=null,Id[] forgotten=null,NeedOld* needOld=null){
 	statements=mergeCompound(statements);
