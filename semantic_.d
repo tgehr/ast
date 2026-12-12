@@ -1368,6 +1368,18 @@ private void openingFact(DefineExp be,Scope sc){ // (the witness of the length o
 	bs.facts~=Fact([cast(Expression)witnessUse(be.witnesses[$-1],sc),a],true);
 }
 static if(language==silq)
+private void decayWitnessValue(DefineExp be){ // (the witness of a decay has the value before the update of the variable that the decay eliminates from the types, see `decayDependents`, also in a copy of the analyzed code, e.g., `3` for `n₍₃₎` after `n:=3; x:=vector(n,0:𝔹);` in the function of a lowered loop, whose argument for the next iteration has the type `𝔹^n₍₃₎`)
+	if(!be.decay||be.witnesses.length!=1||be.carriedWitnesses.length&&be.carriedWitnesses[0]) return;
+	auto tae=cast(TypeAnnotationExp)be.e2;
+	if(!tae||!tae.e.type||!tae.type) return;
+	foreach(id;tae.e.type.freeIdentifiers){
+		auto vd=cast(VarDecl)id.meaning;
+		if(!vd||!vd.name||vd.name.id!=be.decayOf||tae.type.freeIdentifiers.any!(x=>x.meaning is vd)) continue;
+		be.witnesses[0].knownValue=knownValueOf(vd);
+		return;
+	}
+}
+static if(language==silq)
 Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFacts,Scope sc,ref StmFlags flags,bool resetConst){ // (the variables that are arrays after the loop and whose lengths the facts after it mention are opened by definitions `x:=x`, see `opensArray`, so that the facts relate the witnesses of their lengths to other values, e.g., `n₍₁₎=n` for `x:𝔹^n₍₁₎` after `while x.length≠n { x~=[H(0)]; }`, see `openingFact`; not again for a copy of the analyzed code, which has those definitions, see `WhileExp.exitOpened`)
 	if(loop.exitOpened||!exitFacts.facts.length||result.isSemError()||definitelyReturns(result)) return result;
 	Declaration[] opened;
@@ -3193,7 +3205,9 @@ bool lowersLoops(Scope sc){ // (`--remove-loops` lowers the loops at `sc`, or th
 	if(auto fd=sc.getFunction()) if(fd.keepLoops) return false;
 	for(auto s=sc;s;s=s.parentScope()) if(s.droppedCodeAnalysis) return false; // (code that the lowering drops, e.g., a loop with a quantum-controlled `return` at its end, which has no continuation there, see `unreachableSemantic`)
 	static if(language==silq) for(auto s=sc;s;s=s.parentScope()) if(s.copiedLengthAnalysis) return false; // (see `lengthWithoutUse`)
-	if(sc.inUnreachableCode()) return false; // (code that does not run, which the code generator drops)
+	static if(language==silq) auto inType=!!sc.letTypeBoundary();
+	else enum inType=false;
+	if(sc.inUnreachableCode()&&!inType) return false; // (code that does not run, which the code generator drops; not a `let` expression of a type, whose values the code generator computes where the type is used, e.g., in the return type of a function that only the code after an abort determines)
 	return true;
 }
 // Run the final ("mode-(b)") loop iteration with `loopFinalPass` set, together
@@ -7285,6 +7299,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 				if(be.exitWitnesses.length&&!be.witnessNames.length) bindExitWitnesses(be,lhsType);
 				lhsType=openUnions(be.e1,be.e2,be.witnesses,be.opened,be.witnessNames,lhsType,sc,be.carriedWitnesses);
 				if(be.exitOpening) openingFact(be,sc);
+				if(be.decay) decayWitnessValue(be);
 				if(lhsType !is be.e2.type) initializer=null;
 			}
 			auto dcontext=defineLhsContext(context,be.e2.isSemError(),lhsType,initializer);

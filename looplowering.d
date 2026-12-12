@@ -6674,7 +6674,13 @@ private final class ExitDefinitions{
 			auto v=varName(fv);
 			if(v in renames) continue;
 			if(!parent&&recomputed&&fv.type&&fv.type.isClassical()&&!cast(FunTy)fv.type&&!isTypeTy(fv.type)&&!isQNumeric(fv.type)&&v !in *recomputed) continue; // (logged, see `recomputed`)
-			if(v==name) return false; // (the definition consumes the previous version)
+			if(v==name){ // (the definition consumes the previous version, which is available after the loop only by an earlier definition of the body that is computed again as well, see `chainDefinition`, e.g., `b:=𝔹^m` for `b:=b`)
+				auto e=chainDefinition(i,v);
+				if(!e.ctx) return false;
+				renames[v]=e.ctx.freshOf[e.k];
+				if(!chain.canFind(e)) chain~=e;
+				continue;
+			}
 			if(!available(i,v,fv.meaning,fv.type,renames,chain)) return false;
 		}
 		return true;
