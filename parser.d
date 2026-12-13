@@ -1026,6 +1026,12 @@ struct Parser{
 		if(isPythonConditional()) left=parsePythonConditional(left); // e.g., `a if c else b`
 		return left;
 	}
+	void parseExpected(ReturnExp r){
+		if(ttype==Tok!"expected"){
+			r.expected=tok.str;
+			nextToken();
+		}
+	}
 	T parseCompoundExp(T=CompoundExp)(){
 		mixin(SetLoc!T);
 		expect(Tok!"{");
@@ -1036,12 +1042,7 @@ struct Parser{
 			putStatement(s,e);
 			if(!e.isCompound()&&ttype!=Tok!"}"||ttype==Tok!";")
 			   expect(Tok!";");
-			if(auto r=cast(ReturnExp)e){
-				if(ttype==Tok!"expected"){
-					r.expected=tok.str;
-					nextToken();
-				}
-			}
+			if(auto r=cast(ReturnExp)e) parseExpected(r);
 		}
 		expect(Tok!"}");
 		return res=New!T(s.data);
@@ -1145,6 +1146,7 @@ struct Parser{
 			}
 			auto r=New!ReturnExp(e);
 			r.loc=e.loc;
+			static if(!lambda) parseExpected(r);
 			body_= New!CompoundExp([cast(Expression)r]);
 			body_.loc=e.loc;
 		}else{
