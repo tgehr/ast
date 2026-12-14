@@ -1290,7 +1290,6 @@ Expression[] typeWitnesses(Expression e,ref Expression[] rest,ref Location[] loc
 	rec(e,false);
 	return r;
 }
-static if(language==silq)
 Expression openUnions(Expression lhs,Expression rhs,ref VarDecl[] witnesses,ref Expression[] opened,Id[] names,Expression type,Scope sc,bool[] carried=null){ // (a value of a union type defines the witnesses of its bound variables as `const` locals, and the left-hand side gets the type of the member, e.g., `x:𝔹^n₍₁₎` for `x:=e` with `e:⋃[n:!ℕ]. 𝔹^n`, also for `e:𝔹[]` (see `opensArray`); not for left-hand sides with a type annotation, which converts the value, components and reversed calls)
 	static bool pattern(Expression e){
 		if(auto id=cast(Identifier)e) return !id.implicitDup;
@@ -1302,7 +1301,6 @@ Expression openUnions(Expression lhs,Expression rhs,ref VarDecl[] witnesses,ref 
 	if(!pattern(lhs)) return type;
 	return declareWitnesses(type,rhs.loc,witnesses,opened,names,sc,opensArray(lhs,sc),carried);
 }
-static if(language==silq)
 Expression openPatternComponents(Expression lhs,Expression rhs,ExpSemContext context){ // (the components of a tuple of unions that the left-hand side destructures are opened, as a definition opens a value of a union type, see `openUnions`, e.g., `merge(…)` in `((s,c),(r,rc)):=((u,v),merge(…))` with `merge(…):⋃[n:!ℕ][n':!ℕ]. (!ℕ^2)^n × !ℂ^n'`)
 	auto ltpl=cast(TupleExp)lhs,rtpl=cast(TupleExp)rhs;
 	if(!ltpl||!rtpl||ltpl.e.length!=rtpl.e.length||!rtpl.isSemCompleted()) return rhs;
@@ -1341,7 +1339,6 @@ bool mayOverlap(Expression t1,Expression t2){ // (the types have common values, 
 	auto u1=unknownLengths(t1),u2=unknownLengths(t2);
 	return joinTypes(u1,u2)&&meetTypes(u1,u2);
 }
-static if(language==silq)
 Expression openedAsArray(Expression rhs,bool openedArray,ExpSemContext context){ // (the value of a copy of a definition or an assignment that opened an array, where it has the type of a vector, e.g., in the copies of the body of a loop that start from the types before the loop, see `ast.looplowering.sliceLoop`: it is opened as the array, with the witness that the copied code mentions, e.g., `n₍₂₅₎` in `y:=y~vector(1,0:𝔹); z:=measure[𝔹^n₍₂₅₎](dup(y));`)
 	if(!openedArray||rhs.isSemError()) return rhs;
 	auto vt=cast(VectorTy)rhs.type;
@@ -1408,12 +1405,11 @@ Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFact
 	if(!r.isSemError()) r.setSemCompleted();
 	return r;
 }
-static if(language==silq)
 bool opensArray(Expression lhs,Scope sc){ // (a local variable that a definition or an assignment of an array gives the type of a vector whose length is a witness, as for a value of `⋃[n:!ℕ]. τ^n`, see `declareWitnesses`)
 	auto id=cast(Identifier)lhs;
-	return id&&!id.implicitDup&&sc.getFunction();
+	// PSI arrays remain dynamically sized. Only an explicit union binds witnesses.
+	return language==silq&&id&&!id.implicitDup&&sc.getFunction();
 }
-static if(language==silq)
 Id witnessName(Id name){ // (unspeakable, see `isUnionWitness`)
 	auto k=freshNameCount();
 	freshName();
@@ -1473,7 +1469,6 @@ void bindExitWitnesses(DefineExp be,Expression type){ // (the call of the functi
 		e=t;
 	}
 }
-static if(language==silq)
 Identifier declareWitness(Id name,Expression dom,Location loc,Scope sc,bool carried=false){ // (a `const` local for the witness of an opened value; `carried`: a variable of the program, see `DefineExp.carriedWitnesses`)
 	auto id=temporaryIdentifier(name,loc);
 	id.isTemporary=!carried;
@@ -1483,10 +1478,9 @@ Identifier declareWitness(Id name,Expression dom,Location loc,Scope sc,bool carr
 	vd.isConst_=!carried;
 	vd=varDeclSemantic(vd,sc);
 	if(vd.isSemError()) return null;
-	if(!sc.dependencyTracked(vd)) sc.addDefaultDependency(vd); // (as for a definition, e.g., such that the state of a loop does not change by its first lookup in the body, see `Scope.getDependency`)
+	static if(language==silq) if(!sc.dependencyTracked(vd)) sc.addDefaultDependency(vd); // (as for a definition, e.g., such that the state of a loop does not change by its first lookup in the body, see `Scope.getDependency`)
 	return witnessUse(vd,sc);
 }
-static if(language==silq)
 Identifier witnessUse(VarDecl vd,Scope sc){
 	auto use=mk!Identifier(vd.loc,vd.getId);
 	use.meaning=vd;
@@ -1496,7 +1490,6 @@ Identifier witnessUse(VarDecl vd,Scope sc){
 	use.setSemCompleted();
 	return use;
 }
-static if(language==silq)
 Expression declareWitnesses(Expression type,Location loc,ref VarDecl[] witnesses,ref Expression[] opened,Id[] names,Scope sc,bool arrays=false,bool[] carried=null){ // (the member of the unions that `type` is, whose witnesses are declared; with `arrays`, an array is a vector whose length is the witness, as a value of `⋃[n:!ℕ]. τ^n`)
 	Id name(Id bound){ return witnesses.length<names.length?names[witnesses.length]:witnessName(bound); } // (with the names of the definition that this one is a copy of)
 	while(true){
@@ -1516,19 +1509,16 @@ Expression declareWitnesses(Expression type,Location loc,ref VarDecl[] witnesses
 	if(witnesses.length) opened~=type;
 	return type;
 }
-static if(language==silq)
 private bool opensInType(Scope sc){ // (in the block of a `let` expression, whose result and types open values as its statements do, see `openOperand`)
 	for(auto bs=cast(BlockScope)sc;bs;bs=cast(BlockScope)bs.parent) if(bs.isLetBody) return true;
 	return false;
 }
-static if(language==silq)
 Expression openOperand(Expression e,ExpSemContext context,bool arrays=false){ // (an operand of a union type, or an array with `arrays`, is used as a value of its member, see `OpenExp`)
 	if(context.inType&&!opensInType(context.sc)||!e.isSemCompleted()||!e.type||!cast(UnionTy)e.type&&!(arrays&&cast(ArrayTy)e.type)) return e;
 	auto oe=mk!OpenExp(e.loc,e);
 	oe.declares=false; // (unless it is not a `const` parameter with witnesses)
 	return expressionSemantic(oe,context);
 }
-static if(language==silq)
 Expression expressionSemanticImpl(OpenExp oe,ExpSemContext context){
 	auto sc=context.sc;
 	oe.e=expressionSemantic(oe.e,context);
@@ -1621,7 +1611,6 @@ Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression wh
 	oe.witnessNames=[witnessName(id?id.id:name)];
 	return expressionSemantic(oe,context);
 }
-static if(language==silq)
 bool readsOpenedWitnesses(Expression e,Expression arg){ // (`e` mentions the witnesses that opened values in `arg` declare, see `CallExp.argumentsFirst`)
 	VarDecl[] witnesses;
 	foreach(x;arg.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares) witnesses~=oe.witnesses;
@@ -1629,13 +1618,11 @@ bool readsOpenedWitnesses(Expression e,Expression arg){ // (`e` mentions the wit
 	foreach(id;e.freeIdentifiers) if(id.meaning&&witnesses.any!(w=>w is id.meaning)) return true;
 	return false;
 }
-static if(language==silq)
 bool consumesRead(Expression e,Expression read){ // (`e` consumes a variable that `read` mentions)
 	foreach(x;e.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&!id.constLookup&&!id.implicitDup)
 		foreach(r;read.freeIdentifiers) if(r.meaning&&r.meaning.canonicalSource is id.meaning.canonicalSource) return true;
 	return false;
 }
-static if(language==silq)
 private bool openWithKnownWitnesses(OpenExp oe,Scope sc){ // (the witnesses of a `const` parameter, see `openParameters`, or of another use of the same variable, see `openArguments`, by name for a copy)
 	auto ut=cast(UnionTy)oe.e.type;
 	if(!ut){
@@ -1751,7 +1738,6 @@ static if(language==silq)
 bool dependsOnValue(Expression cod,Id name,Expression type){ // (whether `cod` depends on the value of the parameter `name` for an argument of type `type`, rather than only on that type, e.g., not `!𝔹^x.length` for an argument of type `!𝔹^n`, see `lengthsOfArguments`)
 	return !type||!cast(VectorTy)type||!lengthOnly(cod,name);
 }
-static if(language==silq)
 void openParameters(FunctionDef fd,FunctionScope fsc){ // (the parameters of union types are opened at the start of the body: a `moved` one by the definition `p:=p`, a `const` one by the witnesses that its uses read, see `OpenExp`; a `moved` array by the definition `p:=p` as well, see `opensArray`, if it is quantum or the body changes it: a classical one that the body does not change is `const` in the body, as if the type of the function mentioned it, see `viewsArrayLength`)
 	if(!fd.body_) return;
 	auto lowered=Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes; // (functions that the loop lowering generates, whose parameters keep their types, as in the loops: only their `const` quantum arrays, as below)
@@ -1759,11 +1745,12 @@ void openParameters(FunctionDef fd,FunctionScope fsc){ // (the parameters of uni
 	foreach(p;fd.params){
 		if(!p.name||p.name.id==Id.s!"_") continue;
 		auto ut=lowered?null:cast(UnionTy)p.vtype;
-		bool array=!lowered&&!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&(!p.vtype.isClassical()||writesVariable(fd.body_,p.name.id)); // (not one that the type of the function mentions, which is `const`)
+		static if(language==silq) bool array=!lowered&&!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&(!p.vtype.isClassical()||writesVariable(fd.body_,p.name.id)); // (not one that the type of the function mentions, which is `const`)
+		else enum array=false;
 		bool constArray=!ut&&p.isConst&&cast(ArrayTy)p.vtype&&!p.vtype.isClassical(); // (a `const` quantum array, whose uses read the witness of its length, as for a `const` parameter of a union type, see `openWithKnownWitnesses`, and which is that length, see `parameterLengthFacts`; a classical one views its length instead, see `viewsArrayLength`; also in the functions of the loops of `--remove-loops`, as in the loops)
 		if(!ut&&!array&&!constArray){
 			if(lowered) continue;
-			if(!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&p.vtype.isClassical()) typeConstBlockDecl(p,fd,fd.scope_); // (its last use does not move it, as its uses view its length)
+			static if(language==silq) if(!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&p.vtype.isClassical()) typeConstBlockDecl(p,fd,fd.scope_); // (its last use does not move it, as its uses view its length)
 			continue;
 		}
 		if(!p.witnessNames.length){
@@ -2154,7 +2141,7 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	}
 	ite.then.blscope_.isBranch=ite.othw.blscope_.isBranch=true;
 	ite.then.blscope_.conditional=ite.othw.blscope_.conditional=ite;
-	static if(language==silq) foreach(i,b;[ite.then,ite.othw]) b.blscope_.facts=quantumControl?null:branchFacts(ite,!i,sc); // (see `BlockScope.facts`)
+	foreach(i,b;[ite.then,ite.othw]) b.blscope_.facts=quantumControl?null:branchFacts(ite,!i,sc); // (see `BlockScope.facts`)
 	auto continued=insideDoWhileBody(sc)?null:continuedBranch(ite,!insideLoopBody(sc)); // (also in a loop body, where `--remove-loops` puts the code after the conditional into the other branch, see `guard` in `erpLoopExplicit`, or lowers the loop to a function whose body continues it; not yet in the body of a `do`-`while` loop, where the versions that the code after the conditional continues reach the merge after the condition, which does not keep their dependencies, e.g., `t` for `do { t:=dup(x); if k==0 { return x; } c+=1; } while c<3;`, TODO)
 	auto bothReturn=only(ite.then,ite.othw).all!(b=>definitelyReturns(b)&&returnsOnEveryPath(b)); // (the code generator interleaves their statements as for branches that do not return, and merges their results; in a loop body, `--remove-loops` rewrites the returns, see `erpLoopExplicit`, and the branches do not return)
 	ite.then.blscope_.returningConditional=ite.othw.blscope_.returningConditional=insideLoopBody(sc)&&!continued&&!bothReturn&&(containsReturn(ite.then)||containsReturn(ite.othw)); // (in a loop body, `--remove-loops` rewrites the returns, and guards the code after the conditional by another conditional, see `erpLoopExplicit`, unless it continues the other branch)
@@ -2212,7 +2199,7 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 		sc.note("trying to merge branches of this if expression", ite.loc);
 		ite.setSemError();
 	}
-	static if(language==silq) if(!quantumControl&&!diverges&&!ite.then.blscope_.returningConditional){ // (the code after the conditional continues the branch that does not diverge, unless `--remove-loops` guards it by another conditional, see `BlockScope.returningConditional`)
+	if(!quantumControl&&!diverges&&!ite.then.blscope_.returningConditional){ // (the code after the conditional continues the branch that does not diverge, unless `--remove-loops` guards it by another conditional, see `BlockScope.returningConditional`)
 		auto thenDiverges=definitelyReturns(ite.then);
 		if(thenDiverges!=definitelyReturns(ite.othw)) if(auto bs=cast(BlockScope)sc) bs.facts~=conditionFacts(ite.cond,!thenDiverges);
 	}
@@ -2770,7 +2757,7 @@ struct FixedPointIterState{
 	bool restoreable; // (only a loop that is lowered restores its state before the loop, see `restoreBeforeLoop`, and its lowering reads the `const` blocks of the state before the last iteration, see `ScopeState.loopParams`)
 	bool dummyAnalysisRan=false;
 	static if(language==silq) UnreachableCode unreachable=null; // (see `lowerLoop`)
-	static if(language==silq) SetX!Id loopChanged; // (see `BlockScope.loopChanged`)
+	SetX!Id loopChanged; // (see `BlockScope.loopChanged`)
 	static if(language==silq) SetX!Id liftedUnsliced; // (the lifted values that the loop carries or defines, where loop slicing does not lower it: the recursive function of the lowering returns them without their dependencies unless it is `qfree`, see `ast.looplowering.sliceLoop` and `ast.looplowering.lowerLoopImpl`)
 	void beginIteration(){
 		prevStateSnapshot=nextStateSnapshot;
@@ -2788,7 +2775,7 @@ struct FixedPointIterState{
 		forgetScope.isLoopEntry=true;
 		loopScope=new BlockScope(sc,restriction_,restrictionCause);
 		loopScope.isLoopBody=true;
-		static if(language==silq) forgetScope.loopChanged=loopScope.loopChanged=loopChanged;
+		forgetScope.loopChanged=loopScope.loopChanged=loopChanged;
 		return loopScope;
 	}
 	void endIteration(Scope sc,ref StmFlags flags,CompoundExp bdy){
@@ -2963,7 +2950,7 @@ ForAggregate forAggregateSemantic(ForAggregate aggr,ExpSemContext context,ForExp
 		return ForAggregate(range);
 	}else if(auto cnt=aggr.isContainer()){
 		cnt.e=expressionSemantic(cnt.e,context.nestConsumed);
-		static if(language==silq) cnt.e=openOperand(cnt.e,context.nestConsumed);
+		cnt.e=openOperand(cnt.e,context.nestConsumed);
 		propErr(cnt.e,fe);
 		return ForAggregate(cnt);
 	}else{
@@ -3265,7 +3252,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	bool converged=false;
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(sc,flags);
-	static if(language==silq) state.loopChanged=loopChangedNames(fe.bdy);
+	state.loopChanged=loopChangedNames(fe.bdy);
 	int numTries=-1;
 	bool anyDeferredSpecificityCheck=false; // tracks across iterations
 	Declaration[] constForgets;
@@ -3364,7 +3351,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 		}
 		vd.setSemCompleted();
 		if(vd.scope_) fesc.lastUses.definition(vd,null);
-		static if(language==silq) if(!erroneousContainer&&!fe.isSemError()&&vd.scope_) if(auto range=fe.aggr.isRange){ // (the facts of its bounds, see `forRangeFacts`, not those that mention variables that the loop may change, as for the facts from before the loop, see `Scope.visibleFacts`, except for the loop variable, whose facts are about its value in this iteration, also where the body changes or forgets it, e.g., a copy of an analyzed body, whose end forgets it, which the function of the loop of `--remove-loops` analyzes)
+		if(!erroneousContainer&&!fe.isSemError()&&vd.scope_) if(auto range=fe.aggr.isRange){ // (the facts of its bounds, see `forRangeFacts`, not those that mention variables that the loop may change, as for the facts from before the loop, see `Scope.visibleFacts`, except for the loop variable, whose facts are about its value in this iteration, also where the body changes or forgets it, e.g., a copy of an analyzed body, whose end forgets it, which the function of the loop of `--remove-loops` analyzes)
 			auto var=new Identifier(vd.getId);
 			var.loc=fe.var.loc;
 			var.meaning=vd;
@@ -3417,7 +3404,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	static if(language==silq) sc.clearConsumed();
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(sc,flags);
-	static if(language==silq) state.loopChanged=loopChangedNames(we.bdy,we.cond);
+	state.loopChanged=loopChangedNames(we.bdy,we.cond);
 	bool converged=false;
 	bool condSucceeded=false;
 	Expression ncond=null;
@@ -3466,8 +3453,8 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 				if(id.meaning&&id.meaning.name&&id.meaning.name.id !in redefined)
 					if(auto lu=wesc.lastUses.get(id.meaning,true)) if(lu.use is id) lu.loopGuard=true;
 			wesc.clearConsumed();
-			wesc.facts=conditionFacts(ncond,true); // (as in the branch of the conditional of the function of the loop of `--remove-loops`, see `ast.looplowering`)
 		}
+		wesc.facts=conditionFacts(ncond,true);
 		propErr(ncond,we);
 		condSucceeded|=ncond.isSemCompleted();
 	}
@@ -3508,9 +3495,9 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		scope(exit) if(suppress) handler.suppress--;
 		fcond=conditionSemantic(we,fcond,sc,InType.no); // TODO: treat like `if cond { do { ... } until cond; }` instead.
 	}
-	static if(language==silq) foreach(x;fcond.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares) foreach(w;oe.witnesses) if(w.scope_ is sc&&sc.rnsymtab.get(w.getId,null) is w) sc.symtabRemove(w); // (`fcond` is not kept: its witnesses are not defined)
+	foreach(x;fcond.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares) foreach(w;oe.witnesses) if(w.scope_ is sc&&sc.rnsymtab.get(w.getId,null) is w) sc.symtabRemove(w); // (`fcond` is not kept: its witnesses are not defined)
 	propErr(fcond,we);
-	static if(language==silq) auto exitFacts=fcond.isSemCompleted()&&!loopContainsReturn(we)?LoopExitFacts.make(conditionFacts(fcond,false),sc):LoopExitFacts.init; // (of the condition that the analysis evaluates after the loop; not after a loop that returns, whose lowering continues the code after the loop in the function of the loop, see `lowerLoopImpl`)
+	auto exitFacts=fcond.isSemCompleted()&&!loopContainsReturn(we)?LoopExitFacts.make(conditionFacts(fcond,false),sc):LoopExitFacts.init; // (of the condition that the analysis evaluates after the loop; not after a loop that returns, whose lowering continues the code after the loop in the function of the loop, see `lowerLoopImpl`)
 	static if(language==silq){
 		import ast.type:freeIdentifiers;
 		SetX!Id consumedByCond; // (every evaluation of the condition consumes the same variables, including the final one)
@@ -3537,7 +3524,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is we,state.earlierScopes);
 	static if(language==silq) result=openExitArrays(we,result,exitFacts,sc,flags,resetConst);
-	static if(language==silq) exitFacts.add(we,result,sc);
+	exitFacts.add(we,result,sc);
 	return result;
 }
 
@@ -3555,7 +3542,7 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	bool converged=false;
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(sc,flags);
-	static if(language==silq) state.loopChanged=loopChangedNames(re.bdy);
+	state.loopChanged=loopChangedNames(re.bdy);
 	int numTries=-1;
 	bool anyDeferredSpecificityCheck=false; // tracks across iterations
 	Declaration[] constForgets;
@@ -3795,6 +3782,7 @@ Expression statementSemanticImpl(ObserveExp oe,Scope sc,ref StmFlags flags,bool 
 	oe.e=conditionSemantic(oe,oe.e,sc,InType.no);
 	propErr(oe.e,oe);
 	oe.type=isFalse(oe.e)?bottom:unit;
+	if(!oe.isSemError()) if(auto bs=cast(BlockScope)sc) bs.facts~=conditionFacts(oe.e,true);
 	return oe;
 }
 
@@ -3821,7 +3809,7 @@ Expression statementSemanticImpl(AssertExp ae,Scope sc,ref StmFlags flags,bool r
 	ae.e=conditionSemantic(ae,ae.e,sc,InType.no);
 	propErr(ae.e,ae);
 	ae.type=isFalse(ae.e)?bottom:unit;
-	static if(language==silq) if(!ae.isSemError()) if(auto bs=cast(BlockScope)sc) bs.facts~=conditionFacts(ae.e,true); // (for the code after it, see `BlockScope.facts`)
+	if(!ae.isSemError()) if(auto bs=cast(BlockScope)sc) bs.facts~=conditionFacts(ae.e,true); // (for the code after it, see `BlockScope.facts`)
 	return ae;
 }
 
@@ -4261,13 +4249,16 @@ struct DefineLhsContext{
 	Expression type;
 	Expression initializer;
 }
-static if(language==silq)
 Expression definedValue(Expression e){ // (the known value of a variable that `e` defines, a deterministic classical number, in terms of variables without known values, see `knownValueOf`)
+	static if(language==psi) while(auto le=cast(LetExp)e){ // (the checker forwards an operator result through a temporary)
+		auto value=le.forwardedValue();
+		if(!value) return null;
+		e=value;
+	}
 	if(!hasKnownValueType(e)||e.getAnnotation()<deterministic||hasBinders(e)) return null;
 	auto r=knownForm(e,null);
 	return r is e?e.eval():r;
 }
-static if(language==silq){
 private Expression factAtom(Expression e,bool raw=false){ // (the side of a fact for `e`, a deterministic classical integer, see `Fact`: its known form, if that is a variable without a known value or an integer constant, or else another expression, e.g., `m+1` or `f(m)` for a deterministic function `f`; `raw`: `e`, not its known form, e.g., at the end of the body of a `do`-`while` loop, whose versions have the values at its exit, see `statementSemanticImpl(DoWhileExp)`)
 	if(!e||!e.isSemCompleted()||e.isSemError()||!hasKnownValueType(e)||!e.isDeterministic()||hasBinders(e)) return null;
 	auto k=unwrap(raw?e:knownForm(e,null));
@@ -4289,7 +4280,7 @@ private Expression factAtomType(Expression a){ // (of the values of a side of a 
 Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the facts that hold where the classical condition `cond` has the value `polarity`, e.g., `n=m` in the `then` branch of `if n=m`: of the operands of a conjunction where it holds, of those of a disjunction where it does not; `raw`: see `factAtom`)
 	cond=unwrap(cond);
 	if(!cond.type||!cond.type.isClassical()||cond.isSemError()) return null;
-	if(cast(CallExp)cond&&cond.isSemCompleted()){ // (a call of a simple value alias, e.g., `n=0` for `isZero(n)` after `def isZero(n:!ℕ)⇒n=0;`, see `ast.expression.valueAliasBody`)
+	if(cast(CallExp)cond&&cond.isSemCompleted()&&cond.isDeterministic()){ // (a call of a simple value alias, e.g., `n=0` for `isZero(n)` after `def isZero(n:!ℕ)⇒n=0;`, see `ast.expression.valueAliasBody`)
 		auto v=unwrap(cond.eval());
 		if(!cast(CallExp)v) return conditionFacts(v,polarity,raw);
 	}
@@ -4916,7 +4907,7 @@ private Expression withScope(Expression t,Scope sc,scope bool delegate(Identifie
 		r.scope_=sc;
 		r.loc=id.loc;
 		r.constLookup=true;
-		r.classical=id.classical;
+		static if(language==silq) r.classical=id.classical;
 		r.setSemEvaluated();
 		subst[id.id]=r;
 	}
@@ -5063,6 +5054,7 @@ private Identifier factUse(Declaration d,Location loc,Scope at){ // (a use of `d
 	r.setSemCompleted();
 	return r;
 }
+static if(language==silq){
 private Expression inLoopFunction(FunctionDef fd,Expression e){ // (`e`, a side of a fact at the loop that `fd` lowers, with the `const` parameters of `fd` instead of the variables of the same names that they stand for, see `loopFunctionFacts`; `null` if it mentions a variable that the loop changes)
 	auto sc=fd.scope_;
 	MapSX!(Id,Expression) subst;
@@ -5121,21 +5113,24 @@ Fact[] closureFacts(FunctionDef fd){ // (the facts at the definition of a nested
 	foreach(ref f;r) if(f.equal) f.aliasOnly=true;
 	return r;
 }
+}
 Fact[] branchFacts(IteExp ite,bool polarity,Scope sc){ // (of a branch of `ite`, see `conditionFacts`; in the function of a `for` loop of `--remove-loops`, the branch of its condition also has the fact of the condition with the value of the bound instead of the parameter for it, as the loop variable in the body of the loop, see `forRangeFacts`)
 	auto r=conditionFacts(ite.cond,polarity);
-	if(!polarity||r.length!=1) return r;
-	auto fd=sc.getFunction();
-	if(!fd||!fd.loweredFor||!fd.loweredFor.staticCondition||!fd.params.length||!fd.body_||!fd.body_.blscope_||!fd.scope_) return r;
-	auto i=fd.params.countUntil!(p=>p.name&&p.name.id==fd.loweredFor.right);
-	if(i<0) return r;
-	bool isParam(Expression e,Parameter p){ auto id=cast(Identifier)e; return id&&id.meaning is p; }
-	foreach(k;0..2) if(isParam(r[0].sides[k],fd.params[i])&&isParam(r[0].sides[1-k],fd.params[0])){
-		if(auto b=loweredForBound(fd,fd.loweredFor.right)){
-			auto f=r[0];
-			f.sides[k]=b;
-			r~=f;
+	static if(language==silq){
+		if(!polarity||r.length!=1) return r;
+		auto fd=sc.getFunction();
+		if(!fd||!fd.loweredFor||!fd.loweredFor.staticCondition||!fd.params.length||!fd.body_||!fd.body_.blscope_||!fd.scope_) return r;
+		auto i=fd.params.countUntil!(p=>p.name&&p.name.id==fd.loweredFor.right);
+		if(i<0) return r;
+		bool isParam(Expression e,Parameter p){ auto id=cast(Identifier)e; return id&&id.meaning is p; }
+		foreach(k;0..2) if(isParam(r[0].sides[k],fd.params[i])&&isParam(r[0].sides[1-k],fd.params[0])){
+			if(auto b=loweredForBound(fd,fd.loweredFor.right)){
+				auto f=r[0];
+				f.sides[k]=b;
+				r~=f;
+			}
+			break;
 		}
-		break;
 	}
 	return r;
 }
@@ -5278,7 +5273,6 @@ bool factsOrdered(Expression e1,Expression e2,bool strict,Scope sc){ // (the law
 	ctx.syntactic=true;
 	return arithmeticallyOrdered(a1,a2,strict,ctx,[],[]);
 }
-}
 auto defineLhsContext(ExpSemContext expSem,Expression type,Expression initializer){
 	return DefineLhsContext(expSem,false,false,type,initializer);
 }
@@ -5377,11 +5371,11 @@ Expression defineLhsSemanticImpl(IteExp ite,DefineLhsContext context){ // TODO: 
 	if(ite.othw && !ite.othw.blscope_) ite.othw.blscope_ = new BlockScope(sc, restriction_, RestrictionCause(quantumControl?ite:null));
 	ite.then.blscope_.isBranch=true;
 	ite.then.blscope_.conditional=ite;
-	static if(language==silq) ite.then.blscope_.facts=quantumControl?null:branchFacts(ite,true,sc); // (see `BlockScope.facts`)
+	ite.then.blscope_.facts=quantumControl?null:branchFacts(ite,true,sc); // (see `BlockScope.facts`)
 	if(ite.othw){
 		ite.othw.blscope_.isBranch=true;
 		ite.othw.blscope_.conditional=ite;
-		static if(language==silq) ite.othw.blscope_.facts=quantumControl?null:branchFacts(ite,false,sc);
+		ite.othw.blscope_.facts=quantumControl?null:branchFacts(ite,false,sc);
 	}
 	ite.then=branchBlockSemanticLhs(ite.then, context, quantumControl);
 	if(!ite.othw){
@@ -5397,13 +5391,13 @@ Expression defineLhsSemanticImpl(IteExp ite,DefineLhsContext context){ // TODO: 
 		if(!ite.isSemError()){
 			auto t1=ite.then.type;
 			auto t2=ite.othw.type;
-			static if(language==silq) if(t1&&t2&&t1!=t2){
+			if(t1&&t2&&t1!=t2){
 				Scope[] branches=[ite.then.blscope_,ite.othw.blscope_];
 				if(auto c=commonBranchType([t1,t2],branches,sc)) t1=t2=c; // (see `BlockScope.facts`)
 				else if(auto k=knownBranchType([t1,t2],branches,sc)) t1=t2=k;
 			}
 			ite.type=joinTypes(t1,t2);
-			static if(language==silq) if(ite.type) ite.type=sanitize(ite.type,sc);
+			if(ite.type) ite.type=sanitize(ite.type,sc);
 			if(t1 && t2 && !ite.type){
 				sc.error(format("incompatible types `%s` and `%s` for branches of if expression",t1,t2),ite.loc);
 				ite.setSemError();
@@ -5573,7 +5567,7 @@ Expression defineLhsSemanticImpl(Identifier id,DefineLhsContext context){
 				if(context.initializer){
 					assert(!vd.initializer||vd.initializer is context.initializer);
 					vd.initializer=context.initializer;
-					static if(language==silq) if(!vd.isToplevelDeclaration()) vd.knownValue=definedValue(vd.initializer);
+					if(!vd.isToplevelDeclaration()) vd.knownValue=definedValue(vd.initializer);
 				}
 			}
 		}
@@ -7302,16 +7296,16 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 	void updateLhs(){
 		if(be.e2.type){
 			static if(language==silq) be.e2=openedAsArray(be.e2,be.openedArray,context);
-			static if(language==silq) if(!be.e2.isSemError()) be.e2=openPatternComponents(be.e1,be.e2,context.nestConsumed);
+			if(!be.e2.isSemError()) be.e2=openPatternComponents(be.e1,be.e2,context.nestConsumed);
 			auto initializer=be.e2;
 			if(initializer.isSemCompleted()&&initializer.isConstant())
 				if(auto folded=initializer.eval()) initializer=folded;
 			auto lhsType=be.e2.type;
-			static if(language==silq) if(!be.e2.isSemError()&&(cast(UnionTy)lhsType||cast(ArrayTy)lhsType)&&!(cast(Identifier)be.e1&&(cast(Identifier)be.e1).byRef)){ // (not a variable that stands for a component, which keeps its type, e.g., during the update of the component, see `buildIndexReplacements`)
-				if(be.exitWitnesses.length&&!be.witnessNames.length) bindExitWitnesses(be,lhsType);
+			if(!be.e2.isSemError()&&(cast(UnionTy)lhsType||cast(ArrayTy)lhsType)&&!(cast(Identifier)be.e1&&(cast(Identifier)be.e1).byRef)){ // (not a variable that stands for a component, which keeps its type, e.g., during the update of the component, see `buildIndexReplacements`)
+				static if(language==silq) if(be.exitWitnesses.length&&!be.witnessNames.length) bindExitWitnesses(be,lhsType);
 				lhsType=openUnions(be.e1,be.e2,be.witnesses,be.opened,be.witnessNames,lhsType,sc,be.carriedWitnesses);
-				if(be.exitOpening) openingFact(be,sc);
-				if(be.decay) decayWitnessValue(be);
+				static if(language==silq) if(be.exitOpening) openingFact(be,sc);
+				static if(language==silq) if(be.decay) decayWitnessValue(be);
 				if(lhsType !is be.e2.type) initializer=null;
 			}
 			auto dcontext=defineLhsContext(context,be.e2.isSemError(),lhsType,initializer);
@@ -9147,7 +9141,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 	}
 	static if(language==silq) if(!ae.isSemError()) ae.e2=openedAsArray(ae.e2,ae.openedArray,expSemContext(sc,ConstResult.no,InType.no));
 	auto rhsType=ae.e2.type;
-	static if(language==silq) if(!ae.isSemError()&&(cast(UnionTy)rhsType||cast(ArrayTy)rhsType)) rhsType=openUnions(ae.e1,ae.e2,ae.witnesses,ae.opened,ae.witnessNames,rhsType,sc); // (a strong update, as a definition)
+	if(!ae.isSemError()&&(cast(UnionTy)rhsType||cast(ArrayTy)rhsType)) rhsType=openUnions(ae.e1,ae.e2,ae.witnesses,ae.opened,ae.witnessNames,rhsType,sc); // (a strong update, as a definition)
 	if(rhsType) checkCompat(ae.e1,rhsType);
 	enum Stage{
 		collectDeps,
@@ -9268,7 +9262,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 			return updateVars(tae.e,rhs,stage);
 		}
 		updateVars2(lhs,lhs,false,rhs is ae.e2?rhsType:rhs.type,rhsdep,stage);
-		static if(language==silq) if(stage==Stage.defineVars&&!ae.witnesses.length) if(auto id=cast(Identifier)lhs) if(id.meaning) // (the new version, see `knownValueOf`)
+		if(stage==Stage.defineVars&&!ae.witnesses.length) if(auto id=cast(Identifier)lhs) if(id.meaning) // (the new version, see `knownValueOf`)
 			if(auto var=cast(VarDecl)defined.get(id.meaning.getId,null)) var.knownValue=definedValue(rhs);
 	}
 	updateVars(ae.e1,ae.e2,Stage.collectDeps);
@@ -9514,7 +9508,7 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 			auto origId=id.meaning.name.id;
 			assert(!var);
 			var=addVar(origId,resultType?resultType:!ce.e1.isSemError()?typeForDecl(id.meaning):null,be.loc,sc,be); // (error recovery: keep the type if the operation does not type check, but not where the previous version is erroneous, as its type may not be the type of the operation, e.g., `!ℤ` for `x%=n` with `n:!ℕ`: the new version is erroneous as well)
-			static if(language==silq) if(auto nvd=cast(VarDecl)var) nvd.knownValue=definedValue(ce); // (the new version, see `knownValueOf`)
+			if(auto nvd=cast(VarDecl)var) nvd.knownValue=definedValue(ce); // (the new version, see `knownValueOf`)
 			static if(language==psi) if(cast(IndexExp)be.e1) sc.deriveVersion(id.meaning,var);
 			be.replacements~=AAssignExp.Replacement(id.meaning,var);
 			if(var.scope_ is sc){
@@ -10049,7 +10043,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 	}
 	static if(isRhs){
 		ce.e=expressionSemantic(ce.e,context.nestCalled);
-		static if(language==silq) ce.e=openOperand(ce.e,context.nestCalled);
+		ce.e=openOperand(ce.e,context.nestCalled);
 		static if(language==silq) if(isBuiltInCall(ce)==BuiltIn.move) return moveSemantic(ce,context);
 		static if(language==silq) if(!context.inType&&!cast(Identifier)ce.e) holdValue(ce.e,context.sc); // (while the arguments are evaluated)
 	}else static if(!isPresemantic){
@@ -10442,7 +10436,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			}
 			return nft;
 		}
-		static if(language==silq&&isRhs)
+		static if(isRhs)
 		bool openArguments(ProductTy pft,scope bool delegate() retry,bool explainOpened=false){ // (where the call does not match otherwise, the arguments of union types are opened, and arrays where the parameter is a vector, e.g., `xs` in `len(xs)` for `len[a:type,n:!ℕ](const xs:a^n)` and `xs:!ℕ[]`; `explainOpened`: a failure is explained with the opened arguments, e.g., where their witnesses differ)
 			if(context.inType||ce.isSquare||!ce.arg.isSemCompleted()) return false;
 			auto arg=ce.arg;
@@ -10454,7 +10448,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			OpenExp[] variables; // (the arguments that are opened variables)
 			Expression open(Expression a,Expression paramTy,bool isConst){
 				if(!a.type||cast(UnionTy)paramTy) return a;
-				auto arrays=!!cast(VectorTy)paramTy;
+				auto arrays=language==silq&&!!cast(VectorTy)paramTy;
 				if(auto id=cast(Identifier)a) if(id.meaning&&(id.constLookup||id.implicitDup)&&!consumes(arg)) foreach(oe;variables){ // (another use of the same variable has the same witnesses, e.g., `xs` in `add(xs,xs)`)
 					auto oid=cast(Identifier)oe.e;
 					if(oid.meaning.canonicalSource !is id.meaning.canonicalSource||oe.e.type!=a.type) continue;
@@ -10527,7 +10521,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					if(ce.arg.isSemError()) return true;
 					Expression garg;
 					auto tt=nft.tryMatch(ce.arg,garg,context.sc);
-					static if(language==silq&&isRhs){
+					static if(isRhs){
 						bool argumentsFirst=false;
 						bool evaluationOrder(){ // (the arguments are evaluated first if the inferred arguments read the witnesses of opened arguments)
 							argumentsFirst=readsOpenedWitnesses(garg,ce.arg);
@@ -10542,12 +10536,12 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					Expression.CopyArgs cargs={ preserveMeanings: true };
 					auto nce=mk!CallExp(ce.e.loc,ce.e,garg.copy(cargs),true,false);
 					auto nnce=mk!CallExp(ce.loc,nce,ce.arg,false,false);
-					static if(language==silq&&isRhs) nnce.argumentsFirst=argumentsFirst;
+					static if(isRhs) nnce.argumentsFirst=argumentsFirst;
 					// TODO: this semantic analysis is out-of-order with the one for the arguments
 					static if(isRhs) nnce=cast(CallExp)callSemantic(nnce,context);
 					else nnce=cast(CallExp)callSemantic(nnce,context.expSem);
 					assert(!!nnce);
-					static if(language==silq&&isRhs) nnce.argumentsFirst=argumentsFirst;
+					static if(isRhs) nnce.argumentsFirst=argumentsFirst;
 					ce=nnce;
 					return true;
 				}
@@ -10558,7 +10552,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			if(!ce.arg.isSemCompleted()) return true;
 			static if(isRhs){
 				ce.type=ft.tryApply(ce.arg,ce.isSquare,context.sc);
-				static if(language==silq) if(!ce.type) openArguments(ft,(){ ce.type=ft.tryApply(ce.arg,ce.isSquare,context.sc); return !!ce.type; });
+				if(!ce.type) openArguments(ft,(){ ce.type=ft.tryApply(ce.arg,ce.isSquare,context.sc); return !!ce.type; });
 				return !!ce.type;
 			}else{
 				auto targs=cast(TupleExp)ce.arg;
@@ -10885,11 +10879,11 @@ Expression expressionSemanticImpl(IteExp ite,ExpSemContext context){
 	if(ite.othw && !ite.othw.blscope_) ite.othw.blscope_ = new BlockScope(sc, restriction_, RestrictionCause(quantumControl?ite:null));
 	ite.then.blscope_.isBranch=true;
 	ite.then.blscope_.conditional=ite;
-	static if(language==silq) ite.then.blscope_.facts=quantumControl?null:branchFacts(ite,true,sc); // (see `BlockScope.facts`)
+	ite.then.blscope_.facts=quantumControl?null:branchFacts(ite,true,sc); // (see `BlockScope.facts`)
 	if(ite.othw){
 		ite.othw.blscope_.isBranch=true;
 		ite.othw.blscope_.conditional=ite;
-		static if(language==silq) ite.othw.blscope_.facts=quantumControl?null:branchFacts(ite,false,sc);
+		ite.othw.blscope_.facts=quantumControl?null:branchFacts(ite,false,sc);
 	}
 	static if(language==silq){
 		auto crepls=sc.allComponentReplacements(); // (each branch may consume a replaced component)
@@ -10913,13 +10907,13 @@ Expression expressionSemanticImpl(IteExp ite,ExpSemContext context){
 	if(!ite.isSemError()){
 		auto t1=ite.then.type;
 		auto t2=ite.othw.type;
-		static if(language==silq) if(t1&&t2&&t1!=t2){
+		if(t1&&t2&&t1!=t2){
 			Scope[] branches=[ite.then.blscope_,ite.othw.blscope_];
 			if(auto c=commonBranchType([t1,t2],branches,sc)) t1=t2=c; // (see `BlockScope.facts`)
 			else if(auto k=knownBranchType([t1,t2],branches,sc)) t1=t2=k;
 		}
 		ite.type=joinTypes(t1,t2);
-		static if(language==silq) if(ite.type) ite.type=sanitize(ite.type,sc);
+		if(ite.type) ite.type=sanitize(ite.type,sc);
 		if(t1 && t2 && !ite.type){
 			sc.error(format("incompatible types `%s` and `%s` for branches of `if` expression",t1,t2),ite.loc);
 			ite.setSemError();
@@ -11098,7 +11092,7 @@ Expression generalLetExpSemantic(LetExp le,ExpSemContext context){
 	static if(language==silq) if(bsc) bsc.clearConsumed();
 	propErr(le.e,le);
 	le.type=le.e.type;
-	static if(language==silq) if(bsc&&le.type){ // (the type cannot mention the variables of the `let` expression, as for the merge of a block whose `const` locals a type mentions)
+	if(bsc&&le.type){ // (the type cannot mention the variables of the `let` expression, as for the merge of a block whose `const` locals a type mentions)
 		bool isLocal(Declaration d){ return !cast(DatDecl)d&&d.scope_&&d.scope_.isNestedIn(bsc)&&d.canonicalSource.scope_&&d.canonicalSource.scope_.isNestedIn(bsc); }
 		if(auto visible=eliminateVariables(le.type,&isLocal,&isLocal)) le.type=visible;
 		else foreach(id;le.type.freeIdentifiers){
@@ -11653,7 +11647,7 @@ Expression expressionSemanticImpl(FieldExp fe,ExpSemContext context){
 	static if(language==silq) if(auto r=toplevelProjection(fe,context)) return r;
 	static if(language==silq) if(auto r=lengthWithoutUse(fe,context)) return r;
 	fe.e=expressionSemantic(fe.e,context.nestConst);
-	static if(language==silq) fe.e=openOperand(fe.e,context.nestConst);
+	fe.e=openOperand(fe.e,context.nestConst);
 	propErr(fe.e,fe);
 	if(fe.isSemError())
 		return fe;
@@ -12053,7 +12047,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 	}
 	auto aggContext=context.nestAggregate(idx.e);
 	idx.e=expressionSemantic(idx.e,aggContext);
-	static if(language==silq) if(!idx.byRef) idx.e=openOperand(idx.e,aggContext);
+	if(!idx.byRef) idx.e=openOperand(idx.e,aggContext);
 	propErr(idx.e,idx);
 	auto ne=asPreludeType(idx.e,sc); // TODO: overloading
 	if(!ne&&!idx.e.type&&idx.e.isSemError()){ // (error recovery: the expression may also be a function, e.g., `g` in `g[H(0:𝔹)]`: the index is borrowed, as an index, but it does not have to be lifted, as an argument)
@@ -12086,7 +12080,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 		if(holdAggregate) holdValue(idx.e,sc);
 	}
 	idx.a=expressionSemantic(idx.a,context.nestConst);
-	static if(language==silq) idx.a=openOperand(idx.a,context.nestConst);
+	idx.a=openOperand(idx.a,context.nestConst);
 	static if(language==silq) if(holdAggregate) idx.e=weakenHeld(idx.e,aggContext);
 	propErr(idx.a,idx);
 	explainSliceSyntax(idx,index,sc); // e.g., `x[1:3]` instead of `x[1..3]`
@@ -12401,15 +12395,15 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 	}else enum component=false;
 	auto aggContext=component?context.nestAggregate(sl.e):context.nestConst;
 	sl.e=expressionSemantic(sl.e,aggContext);
-	static if(language==silq) if(!sl.byRef) sl.e=openOperand(sl.e,aggContext);
+	if(!sl.byRef) sl.e=openOperand(sl.e,aggContext);
 	propErr(sl.e,sl);
 	static if(language==silq) if(!context.inType) holdValue(sl.e,sc);
 	auto lloc=sl.l.loc,rloc=sl.r.loc; // (an analyzed bound can be a shared type, e.g., the result of `typeof(x)`)
 	sl.l=expressionSemantic(sl.l,context.nestConst);
-	static if(language==silq) sl.l=openOperand(sl.l,context.nestConst);
+	sl.l=openOperand(sl.l,context.nestConst);
 	propErr(sl.l,sl);
 	sl.r=expressionSemantic(sl.r,context.nestConst);
-	static if(language==silq) sl.r=openOperand(sl.r,context.nestConst);
+	sl.r=openOperand(sl.r,context.nestConst);
 	propErr(sl.r,sl);
 	static if(language==silq) if(!context.inType) sl.e=weakenHeld(sl.e,context.nestConst);
 	if(sl.isSemError()){
@@ -13265,7 +13259,7 @@ Expression cmpType(bool eqOnly=false)(Expression t1,Expression t2){
 
 private Expression handleUnary(alias determineType)(string name,Expression e,ref Expression e1,ExpSemContext context){
 	e1=expressionSemantic(e1,context.nestConst);
-	static if(language==silq) e1=openOperand(e1,context.nestConst);
+	e1=openOperand(e1,context.nestConst);
 	propErr(e1,e);
 	if(e.isSemError())
 		return e;
@@ -13372,10 +13366,10 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 			return expressionSemantic(r, context);
 		}
 	}
-	static if(language==silq) e1=openOperand(e1,context.nestConst);
+	e1=openOperand(e1,context.nestConst);
 	static if(language==silq) if(!context.inType) holdValue(e1,sc);
 	e2 = expressionSemantic(e2, context.nestConst);
-	static if(language==silq) e2=openOperand(e2,context.nestConst);
+	e2=openOperand(e2,context.nestConst);
 	static if(language==silq) if(!context.inType) e1=weakenHeld(e1,context.nestConst);
 	propErr(e2, e);
 	if(!e1.type || !e2.type) {
@@ -13384,7 +13378,7 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 	}
 	static if(language==silq) e.type = determineType(unfoldTypeVariables(e1.type), unfoldTypeVariables(e2.type)); // (as for unary operators)
 	else e.type = determineType(e1.type, e2.type);
-	static if(language==silq) if(cast(SubExp)e&&naturalDifference(e1,e2,e.type,sc)) e.type=ℕt(true);
+	if(cast(SubExp)e&&naturalDifference(e1,e2,e.type,sc)) e.type=ℕt(true);
 	if(!e.type){
 		sc.error(format("incompatible types `%s` and `%s` for %s",e1.type,e2.type,name),e.loc);
 		explainIncompatibleOperands(sc,e1,e2,name);
@@ -13395,7 +13389,6 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 	return e;
 }
 
-static if(language==silq)
 private bool naturalDifference(Expression e1,Expression e2,Expression type,Scope sc){ // (the difference of classical natural numbers that are ordered, a natural number as well, e.g., `n-1` in the `else` branch of `if n=0`, by the facts there, see `BlockScope.facts`, or by the laws of arithmetic, e.g., `(n+1)-1`)
 	if(!type||type!=ℤt(true)||!isSubtype(e1.type,ℕt(true))||!isSubtype(e2.type,ℕt(true))) return false;
 	return factsOrdered(e2,e1,false,sc);
@@ -13536,10 +13529,10 @@ Expression concatType(Expression t1,Expression t2){
 Expression expressionSemanticImpl(CatExp ce,ExpSemContext context){
 	auto sc=context.sc;
 	ce.e1=expressionSemantic(ce.e1,context);
-	static if(language==silq) ce.e1=openOperand(ce.e1,context);
+	ce.e1=openOperand(ce.e1,context);
 	static if(language==silq) if(!context.inType) holdValue(ce.e1,sc);
 	ce.e2=expressionSemantic(ce.e2,context);
-	static if(language==silq) ce.e2=openOperand(ce.e2,context);
+	ce.e2=openOperand(ce.e2,context);
 	static if(language==silq) if(!context.inType) ce.e1=weakenHeld(ce.e1,context);
 	propErr(ce.e1,ce);
 	propErr(ce.e2,ce);
@@ -14017,9 +14010,9 @@ Expression expressionSemantic(Expression expr,ExpSemContext context){
 	auto constSave=sc.saveConst(); // TODO: make this faster?
 	static if(language==silq) auto typeConstBlockSave=sc.saveTypeConstBlocks();
 	expr=expr.dispatchExp!(expressionSemanticImpl,expressionSemanticImplDefault,true)(context);
+	if(!expr.isSemError()&&expr.type)
+		expr.type=rescope(expr.type,sc); // (so that comparisons apply the facts visible here, see `BlockScope.facts`)
 	static if(language==silq){
-		if(!expr.isSemError()&&expr.type)
-			expr.type=rescope(expr.type,sc); // (so that comparisons apply the facts visible here, see `BlockScope.facts`)
 		if(!expr.isSemError()&&expr.type)
 			sc.filterTypeConstBlocks(typeConstBlockSave,expr.type);
 		if(!expr.isSemError()){
@@ -14438,10 +14431,8 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 	assert(fsc.allowsLinear());
 	static if(language==silq) fsc.pendingBranchOrders=[];
 	StmFlags bdyFlags;
-	static if(language==silq){
-		erpBeforeBody(fd); // early-return elimination, stage 1
-		openParameters(fd,fsc);
-	}
+	static if(language==silq) erpBeforeBody(fd); // early-return elimination, stage 1
+	openParameters(fd,fsc);
 	static if(language==silq) if(fd.body_&&fd.body_.blscope_){
 		if(fd.lowersLoop) fd.body_.blscope_.facts=loopFunctionFacts(fd);
 		else if(fd.elementOf) fd.body_.blscope_.facts=comprehensionFacts(fd);
@@ -14671,7 +14662,7 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 	bool widenReturnType(Expression type){
 		if(fd.ret&&isSubtype(type,fd.ret))
 			return true;
-		static if(language==silq) type=sanitize(type,fd.fscope_); // (the facts of the scope of the `return` do not hold for the other values that the function returns, see `BlockScope.facts`)
+		type=sanitize(type,fd.fscope_); // (the facts of the scope of the `return` do not hold for the other values that the function returns, see `BlockScope.facts`)
 		if(!fd.inferringReturnType){
 			//imported!"util.io".writeln("NOT INFERRING: ",fd);
 			return false;
@@ -14685,6 +14676,9 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 				ret.setSemError();
 				break;
 			}
+		}
+		static if(language==psi) if(type){
+			if(auto visible=eliminateVariables(type,(Declaration d)=>isBodyLocal(fd,d))) type=visible;
 		}
 		if(!fd.ret){
 			fd.ret=type;
@@ -14825,8 +14819,7 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 Expression typeSemantic(Expression expr, Scope sc, bool allowQNumeric=false)in{assert(!!expr&&!!sc);}do{
 	if(expr.isSemError()) return null;
 	assert(expr.isSemCompleted());
-	static if(language==silq) if(isType(expr)||(allowQNumeric&&isQNumeric(expr))) return rescope(expr.eval(),sc); // (see `BlockScope.facts`)
-	if(isType(expr)||(allowQNumeric&&isQNumeric(expr))) return expr.eval();
+	if(isType(expr)||(allowQNumeric&&isQNumeric(expr))) return rescope(expr.eval(),sc); // (see `BlockScope.facts`)
 	if(!isType(expr)&&!(allowQNumeric&&isQNumeric(expr))){
 		if(!allowQNumeric&&isQNumeric(expr)){
 			sc.error(format("quantum `%s` cannot be used as a type",expr),expr.loc);

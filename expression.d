@@ -241,11 +241,10 @@ abstract class Expression: Node{
 		static if(language==silq){
 			auto ur=unfoldTypeVariables(r);
 			if(ur !is r) return unify(ur,subst,meet);
-			if(sameValues(l,r,subst)) return true;
 		}
+		if(sameValues(l,r,subst)) return true;
 		return false;
 	}
-	static if(language==silq)
 	private static bool sameValues(Expression l,Expression r,ref MapSX!(Id,UnificationResult) subst){ // (classical integers without the variables that the unification determines, by the known values of the variables that they mention, the facts and the laws of arithmetic, see `knownValuesEqual`, e.g., `n sub 1` and `m` after `n:=m+1`, for the value of a generic parameter that an earlier argument determines and that does not simplify to a variable, see `Identifier.unifyImpl`)
 		if(!hasKnownValueType(l)||!hasKnownValueType(r)) return false;
 		import ast.type:freeIdentifiers;
@@ -959,8 +958,8 @@ struct EqualityContext{
 	private MapSX!(Declaration,Declaration) mapL, mapR;
 	bool syntactic=false; // (without the known values of variables, as for `==`, see `knownValuesEqual`)
 	bool byName=false; // (free variables with the same canonical source are equal only if they have the same names, as for the code generator, which finds variables by name, see `hqir.Writer.exprInfoImpl`)
-	static if(language==silq) bool delegate(Expression,Expression,ref EqualityContext) congruent; // (values that facts or the laws of arithmetic equate, see `knownValuesEqual`)
-	static if(language==silq) int arithmeticDepth=0; // (see `ast.semantic_.arithmeticDifference`)
+	bool delegate(Expression,Expression,ref EqualityContext) congruent; // (values that facts or the laws of arithmetic equate, see `knownValuesEqual`)
+	int arithmeticDepth=0; // (see `ast.semantic_.arithmeticDifference`)
 	private static Declaration source(Declaration d){
 		return d?d.canonicalSource:d;
 	}
@@ -973,7 +972,7 @@ struct EqualityContext{
 		r.mapR=mapL;
 		r.syntactic=syntactic;
 		r.byName=byName;
-		static if(language==silq) r.congruent=congruent, r.arithmeticDepth=arithmeticDepth;
+		r.congruent=congruent, r.arithmeticDepth=arithmeticDepth;
 		return r;
 	}
 	bool lookup(Declaration l,Declaration r){
@@ -1176,14 +1175,14 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 	if(!ctx) ctx=&fresh;
 	if(a.isEqualImpl(b,*ctx)) return true;
 	if(!cast(LetExp)a) if(auto lb=cast(LetExp)b) if(auto fwd=lb.forwardedValue()) return isEqual(a,fwd,ctx); // (as for `a`, see `LetExp.isEqualImpl`)
-	static if(language==silq) if(ctx.congruent&&ctx.congruent(a,b,*ctx)) return true;
+	if(ctx.congruent&&ctx.congruent(a,b,*ctx)) return true;
 	// (types may be evaluated to different extents, e.g., an annotation and its substituted copy)
 	if(a.isSemCompleted()&&b.isSemCompleted()&&a.type&&b.type&&isTypeTy(a.type)&&isTypeTy(b.type)){
 		auto ea=a.eval(),eb=b.eval();
 		if(ea !is a||eb !is b) return ea.isEqualImpl(eb,*ctx);
 	}
+	if(knownValuesEqual(a,b,*ctx)) return true;
 	static if(language==silq){
-		if(knownValuesEqual(a,b,*ctx)) return true;
 		if(!ctx.syntactic&&a.isSemCompleted()&&b.isSemCompleted()&&a.type&&b.type&&(isTypeTy(a.type)||isQNumeric(a))&&(isTypeTy(b.type)||isQNumeric(b))){ // (through the values of type variables, but not for judgmental equality, which distinguishes the variables, see `unfoldTypeVariables`)
 			auto ua=unfoldTypeVariables(a),ub=unfoldTypeVariables(b);
 			if(ua !is a||ub !is b) return isEqual(ua,ub,ctx);
@@ -1192,7 +1191,6 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 	}else return false;
 }
 
-static if(language==silq)
 bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (with the values that the definitions of variables determine, e.g., `n+1` and `4` after `n:=3`, see `knownValueOf`)
 	if(ctx.syntactic||!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
 	import ast.semantic_:factSubstitution;
@@ -1213,7 +1211,6 @@ bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (wi
 	ctx.congruent=(Expression x,Expression y,ref EqualityContext c)=>arithmeticallyEqual(x,y,c,null); // (without known values and facts, only by the laws of arithmetic, which compare the variables as the syntactic comparison does, e.g., `n+m` and `m+n` for the type of a value that a loop carries and the one that its body computes)
 	return ctx.congruent(a,b,ctx);
 }
-static if(language==silq)
 private bool unchangedInLoopsEqual(Expression a,Expression b,Expression ka,Expression kb,scope Expression delegate(Identifier) representative,bool delegate(Expression,Expression,ref EqualityContext) congruent,ref EqualityContext ctx){ // (`a` and `b`, whose known forms `ka` and `kb` use variables in loops, with the uses in loops and outside of them of the variables that the loops do not change as the same variables, see `sameLoopContexts`, and only with the known values of the variables declared in those loops, not of those from outside of them, which `--remove-loops` passes to the functions of the loops unless the types of the variables at the loops mention them, e.g., `m` for `k:=m+1` before a loop and `m+1` in its body, where the function captures `k`, but has `m` as a parameter, see `ast.scope_.Scope.ScopeState.loopParams`)
 	import ast.declaration:VarDecl,loopContext;
 	import ast.type:freeIdentifiers;
@@ -1231,7 +1228,6 @@ private bool unchangedInLoopsEqual(Expression a,Expression b,Expression ka,Expre
 	ctx.congruent=congruent;
 	return isEqual(ia,ib,&ctx);
 }
-static if(language==silq)
 bool sameLoopContexts(Expression a,Expression b,ref EqualityContext ctx,bool unchanged=false){ // (a use in a loop of a variable from outside the loop stands for another variable than its uses outside the loop, as for `--remove-loops`, which passes it as a parameter; `unchanged`: not if the loops that contain one of the uses but not the other do not change the variable, see `BlockScope.loopChanged`, as the function of a loop captures the variables that the types of the variables at the loop mention, see `ast.scope_.Scope.ScopeState.loopParams`, whose uses in the loop then have their values outside of it, e.g., `m` for `n:=x.length` in the body for `x:𝔹^m`)
 	import ast.declaration:VarDecl,loopContext;
 	import ast.type:freeIdentifiers;
@@ -1256,19 +1252,16 @@ bool sameLoopContexts(Expression a,Expression b,ref EqualityContext ctx,bool unc
 	}
 	return true;
 }
-static if(language==silq)
 bool hasKnownValueType(Expression e){ // (a classical integer, see `knownValueOf`)
 	if(!e||!e.isSemCompleted()||!e.type||!e.type.isClassical()) return false;
 	auto nt=isNumericTy(e.type);
 	return nt!=NumericType.none&&nt<=NumericType.ℤt;
 }
-static if(language==silq)
 bool hasBinders(Expression e){ // (substitution does not avoid capture)
 	import ast.type:ProductTy;
 	foreach(x;e.subexpressions) if(cast(LambdaExp)x||cast(LetExp)x||cast(FunctionDef)x||cast(ProductTy)x) return true;
 	return false;
 }
-static if(language==silq)
 Expression knownForm(Expression e,EqualityContext* ctx,scope Expression delegate(Identifier) facts=null,scope bool delegate(Declaration) known=null){ // (`e` with the known values of the variables that it mentions, e.g., `4` for `n+1` after `n:=3`, see `knownValueOf`; `facts`: the representatives of the variables that facts equate to others, also within the known values, see `ast.semantic_.factSubstitution`; `known`: only of those variables)
 	import ast.declaration:knownValueOf,acrossLoop;
 	import ast.type:freeIdentifiers;
@@ -1343,7 +1336,6 @@ Expression unfoldTypeVariables(Expression e,scope bool delegate(Declaration) whi
 	if(!subst.length) return e;
 	return unfoldTypeVariables(e.substitute(subst).eval(),which); // (the values can mention other type variables)
 }
-static if(language==silq)
 bool foldable(Expression e,ref MapSX!(Id,Expression) subst){ // (the evaluation after the substitution computes no huge numbers, e.g., not `2^n` after `n:=10^8`)
 	enum limit=1<<12;
 	ulong bits(Expression e,bool substituted=false){ // (an upper bound for the length of the value, or for its constant parts)
@@ -1475,7 +1467,7 @@ class Identifier: Expression{
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		rhs=rhs.eval(); // (the value of the variable, also from a stated type, see `unify`)
-		if(id !in subst) return this==rhs||(meet?isSubtype(this,rhs):isSubtype(rhs,this))||language==silq&&sameValue(rhs); // (also another version of the same variable, e.g., a split)
+		if(id !in subst) return this==rhs||(meet?isSubtype(this,rhs):isSubtype(rhs,this))||sameValue(rhs); // (also another version of the same variable, e.g., a split)
 		if(this==rhs){
 			if(subst[id].bound(meet)&&subst[id].bound(meet)!=this) return false;
 			subst[id].add(this,meet);
@@ -1520,9 +1512,9 @@ class Identifier: Expression{
 		addSubst(rhs);
 		return true;
 	}
-	static if(language==silq) private bool sameValue(Expression rhs){ // (classical integers that the type system considers equal, e.g., through known values, see `knownValuesEqual`)
+	private bool sameValue(Expression rhs){ // (classical integers that the type system considers equal, e.g., through known values, see `knownValuesEqual`)
 		return hasKnownValueType(this)&&hasKnownValueType(rhs)&&isEqual(this,rhs,null);
-	}else private bool sameValue(Expression rhs){ return false; }
+	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		if(auto r=cast(Identifier)rhs){
 			if(meaning&&r.meaning&&(ctx.isBound(meaning)||ctx.isBound(r.meaning)||meaning.canonicalSource is r.meaning.canonicalSource)){
@@ -2101,14 +2093,14 @@ class CallExp: Expression{
 		static if(language==silq) this.isClassical_=isClassical_;
 	}
 	override CallExp copyImpl(CopyArgs args){
-		static if(language==silq) if(argumentsFirst&&!args.preserveSemantic) if(auto sq=cast(CallExp)e) if(sq.isSquare){ // (the analysis of the copy infers the arguments again, after it opens the arguments)
+		if(argumentsFirst&&!args.preserveSemantic) if(auto sq=cast(CallExp)e) if(sq.isSquare){ // (the analysis of the copy infers the arguments again, after it opens the arguments)
 			auto r=new CallExp(sq.e.copy(args),arg.copy(args),isSquare,isClassical_);
 			r.checkReverse=checkReverse;
 			return r;
 		}
 		auto r=new CallExp(e.copy(args),arg.copy(args),isSquare,isClassical_);
 		r.checkReverse=checkReverse;
-		static if(language==silq) if(args.preserveSemantic) r.argumentsFirst=argumentsFirst;
+		if(args.preserveSemantic) r.argumentsFirst=argumentsFirst;
 		return r;
 	}
 	mixin PrecedenceToString;
@@ -2139,7 +2131,7 @@ class CallExp: Expression{
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto ce=cast(CallExp)rhs;
 		if(!ce||isSquare!=ce.isSquare||isClassical_!=ce.isClassical_) return false;
-		static if(language==silq) if(argumentsFirst||ce.argumentsFirst) return isEqual(arg,ce.arg,&ctx)&&isEqual(e,ce.e,&ctx); // (as the evaluation, see `argumentsFirst`: the function reads the witnesses that the arguments declare)
+		if(argumentsFirst||ce.argumentsFirst) return isEqual(arg,ce.arg,&ctx)&&isEqual(e,ce.e,&ctx); // (as the evaluation, see `argumentsFirst`: the function reads the witnesses that the arguments declare)
 		return isEqual(e,ce.e,&ctx)&&isEqual(arg,ce.arg,&ctx);
 	}
 	override bool isSubtypeImpl(Expression rhs,EqualityContext* ctx){
@@ -2390,7 +2382,7 @@ class CallExp: Expression{
 	// semantic information
 	bool checkReverse=true; // (calls to reverse in the frontend implementation of reverse are more liberal)
 	Declaration newFunctionVar=null; // `once` → `spent` replacement
-	static if(language==silq) bool argumentsFirst=false; // (the inferred square-bracket arguments of the function read the witnesses of opened arguments, see `ast.semantic_.openOperand`: the arguments are evaluated before the function)
+	bool argumentsFirst=false; // (the inferred square-bracket arguments of the function read the witnesses of opened arguments, see `ast.semantic_.openOperand`: the arguments are evaluated before the function)
 }
 
 static if(language==silq)
@@ -2529,16 +2521,18 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	static if(op==Tok!":="){
 		Declaration toplevel;
 	}
-	static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
+	static if(op==Tok!":="||op==Tok!"←"){
 		VarDecl[] witnesses; // (of the bound variables of the unions that the value is in, which the definition or the assignment opens, see `openUnions`)
 		Expression[] opened; // (the unions, the inner ones with the witnesses of the outer ones, and the member)
 		Id[] witnessNames; // (of the definition that this one is a copy of, which its analysis reuses, so that the copies of the analyzed code that mention them refer to its own, e.g., `size[n₍₁₎+1](x)` in a lowered loop)
 		bool openedArray; // (the definition that this one is a copy of opened an array, see `ast.semantic_.openedAsArray`)
+		static if(op==Tok!":=") bool[] carriedWitnesses; // (the witnesses of `witnessNames` that are variables of the program that a lowered loop carries, not `const` temporaries)
+	}
+	static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
 		static if(op==Tok!":=") bool decay; // (a decay, see `ast.semantic_.decayTypeMentions`)
 		static if(op==Tok!":=") Id decayOf; // (of a decay: the variable whose update it is for, whose value before the update its witness is, see `ast.semantic_.decayDependents`)
 		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
 		static if(op==Tok!":=") bool loopVariable; // (it defines the variable of a `for` loop from the parameter of the function of the loop of `--remove-loops`, see `ast.semantic_.loopVariableFact`)
-		static if(op==Tok!":=") bool[] carriedWitnesses; // (the witnesses of `witnessNames` that are variables of the program that a lowered loop carries, not `const` temporaries)
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
 		static if(op==Tok!":=") bool[] exitWitnessesCarried; // (the variables of `exitWitnesses` that the loop carries)
 		static if(op==Tok!":=") Expression[] exitTypes; // (the types in the body of the loop of the components of the left-hand side that mention `exitWitnesses`)
@@ -2562,7 +2556,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		this(Expression left, Expression right){super(left,right);}
 		override BinaryExp!op copyImpl(CopyArgs args){
 			auto r=new BinaryExp!op(e1.copy(args),e2.copy(args));
-			static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
+			static if(op==Tok!":="||op==Tok!"←"){
 				r.witnessNames=witnesses.length?witnesses.map!(w=>w.getId).array:witnessNames;
 				r.openedArray=witnesses.length?!!cast(ArrayTy)opened[witnesses.length-1]:openedArray;
 			}
@@ -4610,10 +4604,10 @@ private alias expKindsCommon=AliasSeq!(
 	BitOrExp,BitXorExp,BitAndExp,AndThenExp,OrElseExp,OrExp,XorExp,AndExp,
 	LtExp,LeExp,GtExp,GeExp,EqExp,NeqExp,CatExp,VectorForExp,
 	ClassicalTy,ProductTy,ArrayTy,TupleTy,VectorTy,VariadicTy,TypeTy,
-	QNumericTy,BottomTy,NumericTy,StringTy,UnionTy
+	QNumericTy,BottomTy,NumericTy,StringTy,UnionTy,OpenExp
 );
 static if(language==psi) alias expKinds=AliasSeq!(expKindsCommon,PlaceholderExp);
-else alias expKinds=AliasSeq!(expKindsCommon,OpenExp);
+else alias expKinds=expKindsCommon;
 alias unanalyzedExpKinds=AliasSeq!(
 	CommaExp,WildcardExp,TypeofExp,BinaryExp!(Tok!"×"),BinaryExp!(Tok!"→")
 );

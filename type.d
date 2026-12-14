@@ -202,7 +202,7 @@ Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext*
 	if(isEmpty(lhs)) return meet?lhs:rhs;
 	if(isEmpty(rhs)) return meet?rhs:lhs;
 	auto result = l.combineTypesImpl(r,meet,here);
-	static if(language==silq) if(!result&&cast(UnionTy)r&&!cast(UnionTy)l) result=r.combineTypesImpl(l,meet,here); // (see `UnionTy.combineTypesImpl`)
+	if(!result&&cast(UnionTy)r&&!cast(UnionTy)l) result=r.combineTypesImpl(l,meet,here); // (see `UnionTy.combineTypesImpl`)
 	static if(language==silq) if(!result){ // (through the values of type variables, see `unfoldTypeVariables`)
 		if(isSubtype(l,r,here)) return meet?lhs:rhs;
 		if(isSubtype(r,l,here)) return meet?rhs:lhs;
@@ -693,11 +693,9 @@ ArrayTy arrayTy(Expression next)in{
 
 private bool sameLengths(Expression a,Expression b,EqualityContext* here){ // (of vector types, for joins: also by the laws of arithmetic, e.g., `n+m` and `m+n`, see `ast.semantic_.sameByArithmetic`; `here`: also by the known values of the variables that they mention and the facts, see `combineTypes`)
 	if(a==b) return true;
-	static if(language==silq){
-		if(here) return isEqual(a,b,here);
-		import ast.semantic_:sameByArithmetic;
-		return sameByArithmetic(a,b);
-	}else return false;
+	if(here) return isEqual(a,b,here);
+	import ast.semantic_:sameByArithmetic;
+	return sameByArithmetic(a,b);
 }
 class VectorTy: Type, ITupleTy{
 	Expression next,num;
@@ -775,7 +773,7 @@ class VectorTy: Type, ITupleTy{
 		auto ltup=this.isTupleTy(),rtup=r.isTupleTy();
 		if(ltup&&rtup&&ltup.length==rtup.length)
 			return all!(i=>isSubtype(ltup[i],rtup[i]))(iota(ltup.length));
-		static if(language==silq) if(!ltup&&rtup&&isEqual(num,LiteralExp.makeInteger(rtup.length),ctx)) // (e.g., `!𝔹^n` after `n:=3`)
+		if(!ltup&&rtup&&isEqual(num,LiteralExp.makeInteger(rtup.length),ctx)) // (e.g., `!𝔹^n` after `n:=3`)
 			return all!(i=>isSubtype(next,rtup[i],ctx))(iota(rtup.length));
 		return false;
 	}
@@ -1295,12 +1293,10 @@ class ProductTy: Type{
 		return applyUnchecked(arg,target);
 	}
 	private bool argumentsConvertStated(Expression arg){ // (with the witnesses of unions from the types that the program states for the arguments, which the code generator converts one at a time, see `convertsStated`)
-		static if(language==silq){
-			if(isSquare||dom.hasAnyFreeVar(names)) return false;
-			auto tpl=cast(TupleExp)arg,tdom=dom.isTupleTy();
-			if(isTuple&&tpl&&tdom&&tdom.length==tpl.length) return iota(tpl.length).all!(i=>isSubtype(tpl.e[i].type,tdom[i])||convertsStated(tpl.e[i],tdom[i]));
-			return convertsStated(arg,dom);
-		}else return false;
+		if(isSquare||dom.hasAnyFreeVar(names)) return false;
+		auto tpl=cast(TupleExp)arg,tdom=dom.isTupleTy();
+		if(isTuple&&tpl&&tdom&&tdom.length==tpl.length) return iota(tpl.length).all!(i=>isSubtype(tpl.e[i].type,tdom[i])||convertsStated(tpl.e[i],tdom[i]));
+		return convertsStated(arg,dom);
 	}
 	private bool mentionsParameters(){
 		return names.any!(n=>n!=Id()&&cod.hasFreeVar(n));
@@ -1803,29 +1799,27 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 }
 /// the type of `e` as the program states it, before its evaluation, e.g., `[!ℕ,!ℚ[]][1]` for `v:[!ℕ,!ℚ[]][1]`, whose type is `!ℚ[]`: unification tries it first, as the evaluation can lose structure that it matches, see `unionWitness`; or `null`
 Expression statedType(Expression e){
-	static if(language==silq){
-		Expression stated=null;
-		if(auto tae=cast(TypeAnnotationExp)e){
-			if(tae.type&&tae.t.isSemCompleted()&&!tae.t.isSemError()) stated=tae.t;
-		}else if(auto oe=cast(OpenExp)e){ // (e.g., the definition of an array, see `ast.semantic_.openOperand`)
-			stated=statedType(oe.e);
-		}else if(auto id=cast(Identifier)e){
-			auto vd=cast(VarDecl)id.meaning;
-			while(vd&&!vd.initializer&&!vd.definition&&vd.splitFrom&&!acrossLoop(vd.scope_,vd.splitFrom.scope_)) vd=cast(VarDecl)vd.splitFrom; // (e.g., in a branch, but not in a loop, whose lowering passes the variable as a parameter of its evaluated type)
-			if(vd){
-				if(vd.dtype&&!vd.dtype.isSemEvaluated()&&vd.dtype.isSemCompleted()&&!vd.dtype.isSemError()) stated=vd.dtype; // (e.g., of a parameter)
-				else if(auto de=vd.definition){ // (also `p:=p` for a parameter that the body opens, see `openedParameter`)
-					auto lid=cast(Identifier)de.e1;
-					if(lid&&lid.meaning is vd) stated=statedType(de.e2);
-					else if(auto ltpl=cast(TupleExp)de.e1) if(auto rtpl=cast(TupleExp)de.e2) if(ltpl.length==rtpl.length) foreach(i,c;ltpl.e) if(auto cid=cast(Identifier)c) if(cid.meaning is vd) stated=statedType(rtpl.e[i]); // (e.g., `(a,b):=(x:S,y:T)`)
-				}
-				if(!stated&&vd.initializer) stated=statedType(vd.initializer);
+	Expression stated=null;
+	if(auto tae=cast(TypeAnnotationExp)e){
+		if(tae.type&&tae.t.isSemCompleted()&&!tae.t.isSemError()) stated=tae.t;
+	}else if(auto oe=cast(OpenExp)e){ // (e.g., the definition of an array, see `ast.semantic_.openOperand`)
+		stated=statedType(oe.e);
+	}else if(auto id=cast(Identifier)e){
+		auto vd=cast(VarDecl)id.meaning;
+		while(vd&&!vd.initializer&&!vd.definition&&vd.splitFrom&&!acrossLoop(vd.scope_,vd.splitFrom.scope_)) vd=cast(VarDecl)vd.splitFrom; // (e.g., in a branch, but not in a loop, whose lowering passes the variable as a parameter of its evaluated type)
+		if(vd){
+			if(vd.dtype&&!vd.dtype.isSemEvaluated()&&vd.dtype.isSemCompleted()&&!vd.dtype.isSemError()) stated=vd.dtype; // (e.g., of a parameter)
+			else if(auto de=vd.definition){ // (also `p:=p` for a parameter that the body opens, see `openedParameter`)
+				auto lid=cast(Identifier)de.e1;
+				if(lid&&lid.meaning is vd) stated=statedType(de.e2);
+				else if(auto ltpl=cast(TupleExp)de.e1) if(auto rtpl=cast(TupleExp)de.e2) if(ltpl.length==rtpl.length) foreach(i,c;ltpl.e) if(auto cid=cast(Identifier)c) if(cid.meaning is vd) stated=statedType(rtpl.e[i]); // (e.g., `(a,b):=(x:S,y:T)`)
 			}
+			if(!stated&&vd.initializer) stated=statedType(vd.initializer);
 		}
-		if(!stated||!e.type||stated is e.type||!isSubtype(e.type,stated.eval())) return null; // (it describes the value, e.g., `!ℚ^n` for `v` after `v:=x:[!ℕ,!ℚ[]][1]`, which opens the array)
-		foreach(x;stated.freeVars) if(x.meaning&&!x.meaning.isToplevelDeclaration()&&!e.type.hasFreeVar(x.id)) return null; // (it mentions only variables that the type mentions, which the uses of the value keep)
-		return stated;
-	}else return null;
+	}
+	if(!stated||!e.type||stated is e.type||!isSubtype(e.type,stated.eval())) return null; // (it describes the value, e.g., `!ℚ^n` for `v` after `v:=x:[!ℕ,!ℚ[]][1]`, which opens the array)
+	foreach(x;stated.freeVars) if(x.meaning&&!x.meaning.isToplevelDeclaration()&&!e.type.hasFreeVar(x.id)) return null; // (it mentions only variables that the type mentions, which the uses of the value keep)
+	return stated;
 }
 /// whether unification tries the stated type before the type: where it is the type before its evaluation; otherwise, it can be less precise, e.g., `!ℚ[]` for `v` after `v:=x:[!ℕ,!ℚ[]][1]`, whose type `!ℚ^n` opens the array, and unification tries it only if the type does not unify
 bool statedFirst(Expression stated,Expression type){
@@ -2089,7 +2083,6 @@ bool hasFreeIdentifier(Expression self,Id name){
 	foreach(id;self.freeIdentifiers) if(id.id==name) return true;
 	return false;
 }
-static if(language==silq){
 bool isUnionWitness(Declaration d){ // (the variable that a definition declares for the bound variable of the union of its value, see `ast.semantic_.openUnions`)
 	auto vd=cast(VarDecl)d;
 	return vd&&vd.isTemporary&&vd.getName.canFind("₍");
@@ -2124,7 +2117,6 @@ private Expression packWitness(Expression type,scope bool delegate(Declaration) 
 	while(type.freeIdentifiers.any!(id=>id.id==name&&id.meaning !is last)) name=name.apos;
 	auto r=unionOf(name,dom,type.substitute(last.getId,varTy(name,dom)));
 	return isSubtype(type,r)?r:type; // (otherwise, the conversions into the union would not find the witness, e.g., for `!𝔹^dup(t)[dup(i)]`)
-}
 }
 static if(language==silq)
 bool lengthOnly(Expression cod,Id name){ // (`cod` reads only the length of the parameter `name`, e.g., `!𝔹^x.length`, and contains no code, whose substitution would analyze it again, e.g., a `let` expression)
@@ -2164,12 +2156,12 @@ Expression eliminateVariables(Expression type,scope bool delegate(Declaration) e
 	static if(language==silq){ // (an eliminated type variable stands for its value, see `typeVariableValue`)
 		auto u=unfoldTypeVariables(type,eliminated);
 		if(u !is type) return eliminateVariables(u,eliminated,packed);
-		auto p=packWitness(type,eliminated,packed); // (the values of the type for the values of the witness)
-		if(p !is type) return eliminateVariables(p,eliminated,packed);
-		if(auto ut=cast(UnionTy)type){
-			auto dom=eliminateVariables(ut.dom,eliminated,packed),cod=dom?eliminateVariables(ut.cod,eliminated,packed):null;
-			return cod?unionOf(ut.name,dom,cod):null;
-		}
+	}
+	auto p=packWitness(type,eliminated,packed); // (the values of the type for the values of the witness)
+	if(p !is type) return eliminateVariables(p,eliminated,packed);
+	if(auto ut=cast(UnionTy)type){
+		auto dom=eliminateVariables(ut.dom,eliminated,packed),cod=dom?eliminateVariables(ut.cod,eliminated,packed):null;
+		return cod?unionOf(ut.name,dom,cod):null;
 	}
 	if(auto vt=cast(VectorTy)type){
 		auto next=eliminateVariables(vt.next,eliminated,packed);

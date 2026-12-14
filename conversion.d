@@ -891,7 +891,7 @@ private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression fr
 		if(isNoOpConversion(from,to)) return new NoOpConversion(from,to);
 		if(isTypeTy(from)&&isTypeTy(to)&&isSubtype(from,to)) return new TypeConversion(from,to);
 	}else if(isSubtype(from,to)) return true;
-	static if(language==silq){ // (also where the check for a conversion does not compute it, e.g., for `x coerce !ℕ^k` with `x:⋃[n:!ℕ]. !ℕ^(n+1)`)
+	{ // (also where the check for a conversion does not compute it, e.g., for `x coerce !ℕ^k` with `x:⋃[n:!ℕ]. !ℕ^(n+1)`)
 		if(auto fu=cast(UnionTy)from){
 			if(auto tu=cast(UnionTy)to) if(isSubtype(fu.dom,tu.dom)){ // (the members at the same value, see `UnionTy.isSubtypeImpl`)
 				auto n=fu.freshName(tu);

@@ -312,7 +312,7 @@ class Parameter: VarDecl{
 		enforce(!args.preserveSemantic||ofType||util.among(sstate,SemState.initial,SemState.error),"TODO");
 		auto r=new Parameter(isConst,copyNameImpl(args),dtype?dtype.copy(args):dtype);
 		if(args.preserveSemantic&&ofType) r.vtype=r.dtype;
-		static if(language==silq) r.witnessNames=witnessNames;
+		r.witnessNames=witnessNames;
 		return r;
 	}
 	override bool isLinear(){
@@ -321,11 +321,9 @@ class Parameter: VarDecl{
 	override bool isPinned(){
 		return isConst_;
 	}
-	static if(language==silq){
-		Id[] witnessNames; // (of the witnesses of its union type, which each analysis of the body reuses, see `ast.semantic_.openParameters`)
-		VarDecl[] witnesses; // (of a `const` parameter of a union type, defined at the start of the body, which its uses read, see `OpenExp`)
-		Expression[] opened; // (as for `DefineExp`)
-	}
+	Id[] witnessNames; // (of the witnesses of its union type, which each analysis of the body reuses, see `ast.semantic_.openParameters`)
+	VarDecl[] witnesses; // (of a `const` parameter of a union type, defined at the start of the body, which its uses read, see `OpenExp`)
+	Expression[] opened; // (as for `DefineExp`)
 	override string toString(){
 		static if(language==silq){
 			return (isConst?"const ":"moved ")~getName~(vtype?": "~vtype.toString():dtype?": "~dtype.toString():"");
@@ -360,7 +358,6 @@ class ToplevelDefinition: FixedPointDeclaration{
 	override string toString(){ return text("toplevel definition `",definition,"`"); }
 }
 
-static if(language==silq)
 struct LoweredForRange{ // (of the function of a `for` loop over a range that `ast.looplowering` defines, see `FunctionDef.loweredFor`)
 	Id left,right; // (the variables for the bounds that the code before the definition defines, the left one updated to the first value of the parameter for the loop variable, unless the step aligns it; the right one is passed as the parameter of the same name, which the condition of the function compares with it)
 	int sign; // (of the step: the parameter increases from the first value if it is positive, decreases if it is negative; `0` if it is not known)
