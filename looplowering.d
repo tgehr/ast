@@ -5777,6 +5777,14 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			}
 		};
 	}
+	bool[const(void)*] diverging; // (the copies of the statements whose analysis does not complete, see `reachableStatements`)
+	static if(language==silq){
+		auto snapshotCopy=bargs.postCopy;
+		bargs.postCopy=(Expression src,Expression cpy){
+			if(snapshotCopy) snapshotCopy(src,cpy);
+			if(src.type&&isEmpty(src.type)) diverging[cast(const(void)*)cpy]=true;
+		};
+	}
 	auto nbdy=loop.bdy.copy(bargs);
 	static if(language==silq){ // (see `copyChangedCaptures`)
 		SetX!Id classicalCaptures;
@@ -5787,7 +5795,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	// (nested blocks used as statements share the enclosing scope, e.g., when the analysis wrapped a nested loop: flatten
 	// them, so that nested loops are in the same block as the statements after them and can take continuations)
 	nbdy.s=flattenStatementBlocks(nbdy.s);
-	nbdy.s=reachableStatements(nbdy.s); // (the analysis of the loop checked the others; in the function, a `return` in a branch drops the classical variables from outside, which the code after it cannot use, see `Scope.hiddenAfterReturn`)
+	nbdy.s=reachableStatements(nbdy.s,diverging); // (the analysis of the loop checked the others; in the function, a `return` in a branch drops the classical variables from outside, which the code after it cannot use, see `Scope.hiddenAfterReturn`)
 	static if(isDoWhile&&language==silq) foreach(k,x;snapshots){ // (see `ExitDefinitions.snapshot` and `ExitDefinitions.extracted`)
 		Expression value;
 		if(x.call){
@@ -5818,10 +5826,12 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	}
 
 	static if(isDoWhile){
-		auto nrst=loop.reset.copy(cargsDefault);
+		auto rargs=cargsDefault;
+		static if(language==silq) rargs.postCopy=(Expression src,Expression cpy){ if(src.type&&isEmpty(src.type)) diverging[cast(const(void)*)cpy]=true; };
+		auto nrst=loop.reset.copy(rargs);
 		if(dropped.length) nrst.s=withoutForgets(nrst.s,dropped,false);
 		nrst.s=flattenStatementBlocks(nrst.s);
-		nrst.s=reachableStatements(nrst.s);
+		nrst.s=reachableStatements(nrst.s,diverging);
 	}else if(!isCertainReturn){
 		if(continuation||returnShape){
 			auto thene=mk!ReturnExp(ce.loc,ce);
@@ -8030,14 +8040,14 @@ private bool literalIs(alias pred)(Expression e){
 	return v&&pred(v.get());
 }
 
-// drops the statements after one that does not complete, also in the branches of conditionals (as `guard` does)
-Expression[] reachableStatements(Expression[] stms){
+// drops the statements after one that does not complete, also in the branches of conditionals (as `guard` does); `diverging`: the copies of statements whose analysis does not complete, e.g., a conditional whose branches abort by an expression of an empty type (the code after it would need the definitions after a failing `assert` in a branch, e.g., `n` in `if c { n:=(2 coerce ⊥); } else { assert(false); n:=3; } s+=n;`)
+Expression[] reachableStatements(Expression[] stms,bool[const(void)*] diverging=null){
 	foreach(i,x;stms){
 		if(auto ite=cast(IteExp)x){
-			ite.then.s=reachableStatements(ite.then.s);
-			if(ite.othw) ite.othw.s=reachableStatements(ite.othw.s);
+			ite.then.s=reachableStatements(ite.then.s,diverging);
+			if(ite.othw) ite.othw.s=reachableStatements(ite.othw.s,diverging);
 		}
-		if(endsWithReturn(x)) return stms[0..i+1];
+		if(endsWithReturn(x)||cast(const(void)*)x in diverging) return stms[0..i+1];
 	}
 	return stms;
 }
