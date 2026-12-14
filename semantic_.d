@@ -8270,12 +8270,10 @@ private bool isLiveTypeDependent(Declaration d,Declaration decl){
 	if(d.mergedInto&&isLiveTypeDependent(d.mergedInto,decl)) return false; // consumed by merging; the merged declaration is checked separately (unless the merge weakens the type, e.g., for the next iteration of a loop)
 	return true;
 }
-static if(language==silq)
 Expression typeVariableDependency(Declaration decl){ // (the value of a type variable through the values of the type variables that it mentions, e.g., `𝔹^n` for `t` after `s:=𝔹^n; t:=s;`, which can consume `s`)
 	auto value=typeVariableValue(decl);
 	return value?unfoldTypeVariables(value):null;
 }
-static if(language==silq)
 bool typeVariableValueUnavailable(Declaration decl,Scope sc){ // (the value of a type variable mentions a version that is no longer available at `sc`, e.g., `t` after `t:=𝔹^n; n+=1;`, whose uses then do not look through it)
 	auto value=typeVariableDependency(decl);
 	return value&&value.freeIdentifiers.any!(id=>id.meaning&&unavailableAt(id.meaning,sc));
@@ -11560,7 +11558,7 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 	}
 	id.id=id.meaning.getId;
 	propErr(id.meaning,id);
-	static if(language==silq) id.opaqueTypeVariable=sc&&typeVariableValueUnavailable(id.meaning,sc);
+	id.opaqueTypeVariable=sc&&typeVariableValueUnavailable(id.meaning,sc);
 	id.type=id.typeFromMeaning;
 	if(!id.type && !id.isSemError()){
 		auto fd=cast(FunctionDef)id.meaning;
@@ -12949,12 +12947,11 @@ Expression expressionSemanticImpl(TypeAnnotationExp tae,ExpSemContext context){
 				sc.error(format("punning type `%s` to `%s` not supported",tae.e.type,tae.type),tae.loc);
 				break;
 		}
-		static if(language==silq) explainOpaqueTypeVariables(sc,tae.e.type,tae.type);
+		explainOpaqueTypeVariables(sc,tae.e.type,tae.type);
 		tae.setSemError();
 	}
 	return tae;
 }
-static if(language==silq)
 void explainOpaqueTypeVariables(Scope sc,Expression[] types...){ // (the uses of type variables that do not look through them, see `typeVariableValueUnavailable` and `definitionValue`)
 	SetX!Declaration done;
 	foreach(type;types) if(type) foreach(id;type.freeIdentifiers){
@@ -14054,7 +14051,6 @@ Expression expressionSemantic(Expression expr,ExpSemContext context){
 }
 
 
-static if(language==silq)
 bool unavailableAt(Declaration decl,Scope sc){ // (a version of a local variable that is consumed, updated or out of scope at `sc`, e.g., the parameter `n` after `m:=move(n)`, which the value of a type variable can mention, see `typeVariableValueUnavailable`)
 	auto vd=cast(VarDecl)decl;
 	if(!vd||vd.isToplevelDeclaration()) return false;
@@ -14815,7 +14811,13 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 Expression typeSemantic(Expression expr, Scope sc, bool allowQNumeric=false)in{assert(!!expr&&!!sc);}do{
 	if(expr.isSemError()) return null;
 	assert(expr.isSemCompleted());
-	if(isType(expr)||(allowQNumeric&&isQNumeric(expr))) return rescope(expr.eval(),sc); // (see `BlockScope.facts`)
+	if(isType(expr)||(allowQNumeric&&isQNumeric(expr))){
+		auto type=expr.eval();
+		// PSI carries the concrete type into translation. An alias whose
+		// dependencies are no longer in scope remains opaque.
+		static if(language==psi) type=unfoldTypeVariables(type);
+		return rescope(type,sc); // (see `BlockScope.facts`)
+	}
 	if(!isType(expr)&&!(allowQNumeric&&isQNumeric(expr))){
 		if(!allowQNumeric&&isQNumeric(expr)){
 			sc.error(format("quantum `%s` cannot be used as a type",expr),expr.loc);

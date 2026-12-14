@@ -1266,6 +1266,19 @@ Expression withoutForwarding(Expression e){ // PSI forwards operator results thr
 	}
 	return e;
 }
+static if(language==psi)
+Expression staticTypeValue(Expression e){ // A local type can be erased only if evaluating its definition cannot fail or draw.
+	if(!isType(e)||isEmpty(e.type)) return null;
+	auto t=withoutForwarding(e);
+	return t.isDeterministic()&&t.isTotal()?t.eval():null;
+}
+Expression withoutIdentityAnnotations(Expression e){ // Keep conversions and checks, even when their result has the same type.
+	while(auto a=cast(TypeAnnotationExp)e){
+		if(a.annotationType!=TypeAnnotationType.annotation||!isEqual(a.e.type,a.type,null)) break;
+		e=a.e;
+	}
+	return e;
+}
 bool hasBinders(Expression e){ // (substitution does not avoid capture)
 	import ast.type:ProductTy;
 	foreach(x;e.subexpressions) if(cast(LambdaExp)x||cast(LetExp)x||cast(FunctionDef)x||cast(ProductTy)x) return true;
@@ -1304,10 +1317,10 @@ Expression definitionValue(Declaration meaning,bool typeVariable,bool determinis
 	auto local=!cast(TopScope)vd.scope_;
 	if(typeVariable?!local||!isTypeTy(vd.vtype):local&&!isQNumeric(vd.vtype)) return null;
 	if(isEmpty(vd.vtype)) return null; // (a variable of an empty type has no value, e.g., `x` after `x:=y coerce ⊥`, although `⊥` is also a type of types)
+	static if(language==psi) if(typeVariable&&deterministic) return staticTypeValue(init);
 	if(deterministic&&!init.isDeterministic()) return null; // (a variable does not stand for a value that each evaluation computes anew, e.g., `t` after `t:=f(x)` for a function `f` that measures, see `lowerNondeterministicType`)
 	return init.eval();
 }
-static if(language==silq)
 Expression typeVariableValue(Declaration decl){ // (the value of a local type variable, which it depends on as on its type, see `isLiveTypeDependent`)
 	auto vd=cast(VarDecl)decl;
 	if(!vd) return null;
@@ -1315,7 +1328,6 @@ Expression typeVariableValue(Declaration decl){ // (the value of a local type va
 	if(!vd.isSemFinal()) return null; // (e.g., being analyzed)
 	return definitionValue(decl,true);
 }
-static if(language==silq)
 Expression unfoldTypeVariable(Expression e){ // (the value of `e` if it is a local type variable, for the structure of the type, through the type variables that it mentions, e.g., `𝔹^n` for `t` after `s:=𝔹; t:=s^n;`, see `typeVariableValue`)
 	auto id=cast(Identifier)e;
 	if(!id) return e;
@@ -1325,8 +1337,6 @@ Expression unfoldTypeVariable(Expression e){ // (the value of `e` if it is a loc
 	if(!v) return e;
 	return unfoldTypeVariables(v);
 }
-else Expression unfoldTypeVariable(Expression e){ return e; }
-static if(language==silq)
 Expression unfoldTypeVariables(Expression e,scope bool delegate(Declaration) which=null){ // (`e` with the values of the local type variables that it mentions, e.g., `𝔹^n` for `t` after `t:=𝔹^n`, see `typeVariableValue`; `which`: only those)
 	import ast.type:freeIdentifiers;
 	if(!e||e.isLeafType()||!e.isSemCompleted()) return e;
@@ -1396,8 +1406,8 @@ class Identifier: Expression{
 			static if(language==silq){
 				r.outerWanted=outerWanted;
 				r.classical=classical;
-				r.opaqueTypeVariable=opaqueTypeVariable;
 			}
+			r.opaqueTypeVariable=opaqueTypeVariable;
 			if(args.mapDecl){
 				auto oldmeaning=r.meaning;
 				r.meaning=args.mapDecl(r.meaning);
@@ -1413,7 +1423,7 @@ class Identifier: Expression{
 			if(args.preserveMeanings&&!args.isBound(meaning)){
 				r.meaning=meaning;
 				r.scope_=scope_; // TODO: make unnecessary
-				static if(language==silq) r.opaqueTypeVariable=opaqueTypeVariable;
+				r.opaqueTypeVariable=opaqueTypeVariable;
 			}
 			static if(language==silq){
 				r.outerWanted=outerWanted;
@@ -1667,7 +1677,6 @@ class Identifier: Expression{
 		auto init=definitionValue(false);
 		return init&&classical?init.getClassical():init;
 	}
-	static if(language==silq)
 	Expression typeVariableValue(){ // (the value of a local type variable, e.g., `𝔹^n` for `t` after `t:=𝔹^n`: the variable keeps it at run time, the analysis looks through it, see `unfoldTypeVariables`)
 		if(opaqueTypeVariable) return null;
 		return definitionValue(true);
@@ -1689,9 +1698,9 @@ class Identifier: Expression{
 	static if(language==silq){
 		bool outerWanted=true; // (use user friendly type of result of adapted reverse result)
 		bool classical=false;
-		bool opaqueTypeVariable=false; // (a use of a local type variable whose value mentions a version that is no longer available, e.g., `t` after `t:=𝔹^n; n+=1;`, see `typeVariableValue`)
 	}
 	else enum classical=false;
+	bool opaqueTypeVariable=false; // (a use of a local type variable whose value mentions a version that is no longer available, e.g., `t` after `t:=𝔹^n; n+=1;`, see `typeVariableValue`)
 	Id id; // (after the flags, which fill the end of `Expression`: an `Identifier` fits into the 128-byte size class of the GC)
 	Declaration meaning;
 	Scope scope_;
