@@ -1975,7 +1975,16 @@ class IndexExp: Expression{ //e[a]
 		if(ne is e && na is a) return this;
 		auto r=new IndexExp(ne,na);
 		r.isArraySyntax=isArraySyntax;
-		static if(language==silq) r.isClassical_=isClassical_;
+		static if(language==silq){
+			r.isClassical_=isClassical_;
+			if(ne.type&&ne.type!=e.type&&!isEmpty(ne.type)){ // (the type of a component of the evaluated aggregate, which can be a subtype of that of `e`, e.g., `!ℕ` for `(vector(1,2:!ℕ):!ℤ[])[0]`, whose annotation evaluates to the vector, as an analysis of the index would give it, see `ast.checker`)
+				import ast.semantic_:indexType;
+				if(auto ty=indexType(ne.type,na)){
+					if(isClassical_) ty=getClassicalTy(ty);
+					if(isSubtype(ty,type)) r.type=ty;
+				}
+			}
+		}
 		return r;
 	}
 
@@ -2713,7 +2722,11 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 			if(auto vec1=cast(VectorExp)ne1){ ok1=true; es1=vec1.e; }
 			if(auto tpl2=cast(TupleExp)ne2){ ok2=true; es2=tpl2.e; }
 			if(auto vec2=cast(VectorExp)ne2){ ok2=true; es2=vec2.e; }
-			if(ok1 && ok2) return new TupleExp(es1 ~ es2);
+			if(ok1 && ok2){
+				auto r=new TupleExp(es1 ~ es2);
+				if(type&&!type.isTupleTy()&&r.e.all!(x=>!!x.type)) r.type=tupleTy(r.e.map!(x=>x.type).array); // (where the concatenation has the type of an array, e.g., `!ℕ[]` for `[0,3]~([1]:!ℕ[])`, the tuple of the components has its own type, as for `(0,3,1):!ℕ[]`, which evaluates to the tuple, see `TypeAnnotationExp.evalImpl`; the code generator reads a tuple by its type)
+				return r;
+			}
 		} else static if(util.among(op, Tok!"+", Tok!"-", Tok!"sub", Tok!"·", Tok!"^", Tok!"=", Tok!"≠", Tok!"<", Tok!"≤", Tok!">", Tok!"≥", Tok!"div", Tok!"%", Tok!"&", Tok!"|", Tok!"⊕", Tok!"∧", Tok!"∨", Tok!"⊻", Tok!"&&", Tok!"||")){
 			static if(util.among(op, Tok!"+", Tok!"-", Tok!"·", Tok!"=", Tok!"≠")) if(type && (isFixedIntTy(e1.type) || isFixedIntTy(e2.type))) {
 				if(auto v1=classicalIntConstant(ne1)) if(auto v2=classicalIntConstant(ne2)){
