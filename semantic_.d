@@ -4250,11 +4250,7 @@ struct DefineLhsContext{
 	Expression initializer;
 }
 Expression definedValue(Expression e){ // (the known value of a variable that `e` defines, a deterministic classical number, in terms of variables without known values, see `knownValueOf`)
-	static if(language==psi) while(auto le=cast(LetExp)e){ // (the checker forwards an operator result through a temporary)
-		auto value=le.forwardedValue();
-		if(!value) return null;
-		e=value;
-	}
+	static if(language==psi) e=withoutForwarding(e);
 	if(!hasKnownValueType(e)||e.getAnnotation()<deterministic||hasBinders(e)) return null;
 	auto r=knownForm(e,null);
 	return r is e?e.eval():r;

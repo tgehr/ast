@@ -1257,6 +1257,15 @@ bool hasKnownValueType(Expression e){ // (a classical integer, see `knownValueOf
 	auto nt=isNumericTy(e.type);
 	return nt!=NumericType.none&&nt<=NumericType.ℤt;
 }
+static if(language==psi)
+Expression withoutForwarding(Expression e){ // PSI forwards operator results through temporaries.
+	while(auto le=cast(LetExp)e){
+		auto value=le.forwardedValue();
+		if(!value) break;
+		e=value;
+	}
+	return e;
+}
 bool hasBinders(Expression e){ // (substitution does not avoid capture)
 	import ast.type:ProductTy;
 	foreach(x;e.subexpressions) if(cast(LambdaExp)x||cast(LetExp)x||cast(FunctionDef)x||cast(ProductTy)x) return true;
@@ -2261,6 +2270,13 @@ class CallExp: Expression{
 	override bool isTotal(){
 		// TODO: get rid of special-casing
 		if(!isSemCompleted()) return false;
+		static if(language==psi) if(isPure()) if(auto id=cast(Identifier)e) if(auto fd=cast(FunctionDef)id.meaning){
+			// Check a nonrecursive alias before substitution. Otherwise an
+			// unused argument could fail, or repeated parameters could make
+			// the totality check expand a nested call exponentially.
+			FunctionDef[] chain;
+			if(auto body_=valueAliasBody(fd,1,chain)) return arg.isTotal()&&body_.isTotal();
+		}
 		auto r=isSemEvaluated()?this:this.eval();
 		return !!isFixedIntTy(r);
 	}
@@ -2303,7 +2319,7 @@ class CallExp: Expression{
 		}
 		import ast.consteval:exactBuiltinCall;
 		if(exactBuiltinCall(this)) return true; // (e.g., `ceil(log₂(5))`, see `evalImpl`)
-		static if(language==silq) if(isSemCompleted()) if(auto u=unfoldValueAlias()) if(u.isSemCompleted()&&u.eval().isConstant()) return true; // (a call of a simple value alias with a constant value, e.g., `f(1)` for `def f(x:!ℕ)⇒x+1;`, see `evalImpl`)
+		if(isSemCompleted()) if(auto u=unfoldValueAlias()) if(u.isSemCompleted()&&u.eval().isConstant()) return true; // (a call of a simple value alias with a constant value, e.g., `f(1)` for `def f(x:!ℕ)⇒x+1;`, see `evalImpl`)
 		return super.isConstant();
 	}
 
@@ -2318,18 +2334,19 @@ class CallExp: Expression{
 		CallExp r;
 		if(ne is e && narg is arg) r=this;
 		else r=new CallExp(ne,narg,isSquare,isClassical_);
-		static if(language==silq) if(auto u=r.unfoldTypeAlias()) return u;
-		static if(language==silq) if(auto u=r.unfoldValueAlias()) if(u.type&&isSubtype(u.type,type)) return u;
+		if(auto u=r.unfoldTypeAlias()) return u;
+		if(auto u=r.unfoldValueAlias()) if(u.type&&isSubtype(u.type,type)) return u;
 		// TODO: partially evaluate arbitrary functions
 		if(type.isClassical() || constLookup) {
 			if(auto sub=r.isDup()) if(isSubtype(sub.type,type)) return sub.eval(); // TODO: ok?
 		}
 		return r;
 	}
-	static if(language==silq) private Expression unfoldTypeAlias(){ // (the type that the call stands for if it calls a simple parameterized type alias, e.g., `⋃[tag:!ℕ]. [!ℕ,!ℚ[]][tag]` for `sum[!ℕ,!ℚ[]]` after `def sum[types:*[]]⇒⋃[tag:!ℕ]. types[tag];`, see `typeAliasBody`)
+	private Expression unfoldTypeAlias(){ // (the type that the call stands for if it calls a simple parameterized type alias, e.g., `⋃[tag:!ℕ]. [!ℕ,!ℚ[]][tag]` for `sum[!ℕ,!ℚ[]]` after `def sum[types:*[]]⇒⋃[tag:!ℕ]. types[tag];`, see `typeAliasBody`)
 		auto id=cast(Identifier)e;
 		auto fd=id?cast(FunctionDef)id.meaning:null;
 		if(!fd||fd.isSquare!=isSquare||!arg.isTotal()) return null; // (the type can mention a parameter more than once, or not at all)
+		static if(language==psi) if(fd.annotation<deterministic||!arg.isDeterministic()) return null;
 		auto body_=typeAliasBody(fd);
 		if(!body_) return null;
 		MapSX!(Id,Expression) subst;
@@ -2341,7 +2358,7 @@ class CallExp: Expression{
 		auto r=body_.substitute(subst);
 		return isClassical_?r.getClassical():r;
 	}
-	static if(language==silq) private Expression unfoldValueAlias(){ // (the value that the call stands for if it applies a simple value alias to all of its arguments, e.g., `i₍₀₎` for `tag[τs][i₍₀₎](x)` after `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`, see `valueAliasBody`)
+	private Expression unfoldValueAlias(){ // (the value that the call stands for if it applies a simple value alias to all of its arguments, e.g., `i₍₀₎` for `tag[τs][i₍₀₎](x)` after `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`, see `valueAliasBody`)
 		CallExp[] calls; // (innermost first)
 		Expression f=this;
 		for(auto ce=cast(CallExp)f;ce;ce=cast(CallExp)f){ calls=ce~calls; f=ce.e; }
@@ -2356,6 +2373,9 @@ class CallExp: Expression{
 		foreach(k,g;chain){
 			auto call=calls[k];
 			if(g.isSquare!=call.isSquare) return null;
+			// A PSI call evaluates each argument once. Substitution can
+			// discard or duplicate it, so it must be pure and total.
+			static if(language==psi) if(g.annotation<deterministic||!call.arg.isDeterministic()||!call.arg.isTotal()) return null;
 			Expression[] args=[call.arg];
 			if(g.isTuple){
 				auto targ=cast(TupleExp)call.arg;
@@ -2364,7 +2384,7 @@ class CallExp: Expression{
 			}
 			foreach(i,p;g.params){
 				if(p.getId in subst) return null; // (a parameter that shadows another one)
-				if(!args[i].isTotal()){ // (the value can mention a parameter more than once, or not at all: with an argument that may abort, only if it evaluates the parameter, so that it aborts where the call does, e.g., `2·(n sub k)` for `twice(n sub k)` after `def twice(x:!ℕ)⇒2*x;`)
+				static if(language==silq) if(!args[i].isTotal()){ // (the value can mention a parameter more than once, or not at all: with an argument that may abort, only if it evaluates the parameter, so that it aborts where the call does, e.g., `2·(n sub k)` for `twice(n sub k)` after `def twice(x:!ℕ)⇒2*x;`)
 					if(!strictValue(body_)||!mentions(body_,p)) return null;
 					partial=true;
 				}
@@ -2385,7 +2405,6 @@ class CallExp: Expression{
 	bool argumentsFirst=false; // (the inferred square-bracket arguments of the function read the witnesses of opened arguments, see `ast.semantic_.openOperand`: the arguments are evaluated before the function)
 }
 
-static if(language==silq)
 Expression typeAliasBody(FunctionDef fd){ // (the type that a call of `fd` stands for, with its parameters, if `fd` is a simple parameterized type alias: its classical parameters determine the type that its body returns, it captures nothing, and the unfolding of the aliases that the type mentions terminates; otherwise `null`)
 	static bool recursive(FunctionDef fd,FunctionDef[] path){
 		if(path.canFind!((a,b)=>a is b)(fd)) return true;
@@ -2399,7 +2418,6 @@ Expression typeAliasBody(FunctionDef fd){ // (the type that a call of `fd` stand
 	foreach(x;body_.freeVars) if(auto g=cast(FunctionDef)x.meaning) if(recursive(g,[fd])) return null;
 	return body_;
 }
-static if(language==silq)
 private Expression typeAliasCandidate(FunctionDef fd){ // (the type that the body of `fd` returns, if its classical parameters determine it and it captures nothing, see `typeAliasBody`)
 	if(!fd.body_||fd.body_.s.length!=1||fd.capturedDecls.length||fd.isSemError()||!fd.body_.isSemCompleted()) return null;
 	if(!fd.params.all!(p=>p.vtype&&p.vtype.isClassical())) return null;
@@ -2408,7 +2426,6 @@ private Expression typeAliasCandidate(FunctionDef fd){ // (the type that the bod
 	return ret.e;
 }
 
-static if(language==silq)
 Expression valueAliasBody(FunctionDef fd,size_t calls,out FunctionDef[] chain){ // (the value that `calls` nested calls of `fd` and of the functions that their results are, `chain`, stand for, with the parameters of those functions, if `fd` is a simple value alias: the parameters determine the deterministic classical integer that the last body returns, the others return the next function, and the unfolding of the aliases that the value mentions terminates, as `fd` is not on a cycle of them; otherwise `null`, e.g., for a partial application)
 	auto body_=valueAliasCandidate(fd,chain);
 	if(!body_||chain.length!=calls) return null;
@@ -2433,17 +2450,14 @@ Expression valueAliasBody(FunctionDef fd,size_t calls,out FunctionDef[] chain){ 
 	if(reaches(body_)) return null;
 	return body_;
 }
-static if(language==silq)
 private bool strictValue(Expression e){ // (evaluating `e` evaluates all of its subexpressions: not, e.g., `x≠0&&y`, `if c then x else y` or `[f(i) for i in 0..n]`, see `unfoldValueAlias`)
 	foreach(x;e.subexpressions) if(cast(IteExp)x||cast(OrElseExp)x||cast(AndThenExp)x||cast(VectorForExp)x) return false;
 	return true;
 }
-static if(language==silq)
 private bool mentions(Expression e,Parameter p){
 	foreach(x;e.freeVars) if(x.meaning&&x.meaning.canonicalSource is p) return true;
 	return false;
 }
-static if(language==silq)
 private bool aliasValueType(Expression type){ // (a classical integer, or a tuple of such values, e.g., `!ℕ×!ℕ×!ℕ^2` for `(1,2,(3,4))`, see `valueAliasCandidate`; not an array, whose value could be a large table that the types would repeat)
 	if(!type||!type.isClassical()) return false;
 	if(auto tt=cast(TupleTy)type) return tt.types.all!aliasValueType;
@@ -2451,7 +2465,6 @@ private bool aliasValueType(Expression type){ // (a classical integer, or a tupl
 	auto nt=isNumericTy(type);
 	return nt!=NumericType.none&&nt<=NumericType.ℤt;
 }
-static if(language==silq)
 private Expression valueAliasCandidate(FunctionDef fd,ref FunctionDef[] chain){ // (the value that the body of `fd` returns through the bodies of the functions that it and they return, `chain`, if it is a deterministic classical integer, or a tuple of such values, that only their parameters determine, e.g., through the lengths of arrays, see `valueAliasBody`)
 	for(;;){
 		if(!fd.body_||fd.body_.s.length!=1||fd.isSemError()||!fd.body_.isSemCompleted()) return null;
@@ -2464,6 +2477,7 @@ private Expression valueAliasCandidate(FunctionDef fd,ref FunctionDef[] chain){ 
 			continue;
 		}
 		auto body_=ret.e;
+		static if(language==psi) body_=withoutForwarding(body_);
 		if(!aliasValueType(body_.type)||!body_.isDeterministic()||hasBinders(body_)) return null;
 		foreach(x;body_.freeVars){
 			if(!x.meaning) return null;
@@ -2589,6 +2603,9 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		}
 	}
 	override bool isTotal(){
+		// Negative powers of zero and fractional powers of negative bases can fail.
+		static if(language==psi&&op==Tok!"^")
+			if(!e2.type||!isSubtype(e2.type,ℕt())&&!isPositive(e1,true)) return false;
 		static if(op==Tok!"sub"||op==Tok!"sub←"){
 			return false;
 		}else{
@@ -2828,7 +2845,7 @@ class FieldExp: Expression{
 	override bool isTotal(){
 		return !f.meaning&&f.name=="length"&&e.isTotal();
 	}
-	static if(language==silq) override bool isConstant(){ // (the length of a constant aggregate, e.g., `a().length` for a simple value alias `a` of a tuple, see `CallExp.isConstant`)
+	override bool isConstant(){ // (the length of a constant aggregate, e.g., `a().length` for a simple value alias `a` of a tuple, see `CallExp.isConstant`)
 		if(f.meaning||f.name!="length"||!isSemCompleted()||!e.isConstant()) return false;
 		auto r=eval();
 		return !cast(FieldExp)r&&r.isConstant(); // (not a length that the evaluation keeps, e.g., of `([0,1]:!ℕ[]) coerce !ℕ^2`, a coercion that can fail)
