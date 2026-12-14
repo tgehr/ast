@@ -1332,6 +1332,8 @@ class ProductTy: Type{
 		import ast.substitute: transitionToType;
 		auto r=transitionToType(cod,target);
 		static if(language==silq) r=lengthsOfArguments(r,subst);
+		else if(isSquare) foreach(name;names) if(auto p=subst.getPtr(name))
+			if(isType(*p)) *p=unfoldTypeVariables(*p);
 		return r.substitute(subst);
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
