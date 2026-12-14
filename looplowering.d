@@ -5186,6 +5186,13 @@ Expression lowerLoop(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags f
 		}
 		if(auto u=state.unreachable){
 			assert(u.analyzed);
+			if(auto fd=u.widenedReturnType?sc.getFunction():null){ // (see `restoreBeforeLoop`)
+				if(auto nret=joinTypes(fd.ret,u.widenedReturnType)) if(nret!=fd.ret){
+					fd.ret=nret;
+					fd.ftype=null;
+					setFtype(fd,true);
+				}
+			}
 			sc.loopContinuation.used=true; // (after analyzing `r`)
 			flags|=u.flags;
 			if(u.error) r.setSemForceError(); // (as for the block)
@@ -5226,6 +5233,7 @@ final class UnreachableCode{
 	bool resetConst;
 	StmFlags flags;
 	bool analyzed=false,error=false;
+	Expression widenedReturnType; // (that the code gave the function, after the analysis of the lowered loop, see `restoreBeforeLoop`)
 	this(Expression[] stms,Declaration[] constForgets,Annotation restriction,bool resetConst,StmFlags flags){
 		this.stms=stms;
 		this.constForgets=constForgets;
@@ -5240,7 +5248,14 @@ private void restoreBeforeLoop(Expression loop,ref FixedPointIterState state,Sco
 	static if(language==silq) if(auto u=state.unreachable) if(!u.analyzed){
 		u.analyzed=true;
 		anchorLoopConstForgets(sc,loop,u.constForgets,state.loopScope,state.forgetScope);
+		auto fd=sc.getFunction();
+		auto ret=fd?fd.ret:null,ftype=fd?fd.ftype:null;
 		u.error=unreachableSemantic(u.stms,loop,sc,u.flags,u.restriction,u.resetConst).isSemError();
+		if(ret&&fd.ret!=ret){ // (the lowered loop has the return type of the analysis of the loop, e.g., for the type of a recursive call: the code after the loop widens it after that, see `lowerLoop`)
+			u.widenedReturnType=fd.ret;
+			fd.ret=ret;
+			fd.ftype=ftype;
+		}
 	}
 	static if(language==silq) if(isEmpty(loop)) if(auto bs=cast(BlockScope)sc) if(bs.isBranch&&!bs.loweredLoopEnd) bs.loweredLoopEnd=new AbortingBranchEnd(bs); // (the lowering passes the variables that the loop carries to a function that does not return and drops the code after it, see `abortingBranchEnd`)
 	sc.restoreStateSnapshot(state.origStateSnapshot);
