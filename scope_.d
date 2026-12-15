@@ -442,6 +442,7 @@ abstract class Scope{
 				}
 				return true;
 			}
+			static if(language==silq) if(fd.erpStage==2) return true; // (the analysis of the function before the rewrite of its early returns checked the definitions of the code, see `ast.looplowering.erpRewrite`: the mentions are of the code that the rewrite adds, e.g., of the type parameter `n` of `f[n:!ℕ](x:𝔹^n)` in the types of the variable for the returned value and of the placeholders for the variables that the returns consume)
 			if(!decl.isSemError()){
 				error(format("redefinition of captured variable \"%s\"",decl.name),decl.name.loc);
 				note("captured here",ids[0].loc);

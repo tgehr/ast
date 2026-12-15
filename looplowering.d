@@ -7519,6 +7519,21 @@ Expression[] erpExplicitExits(Expression[] stms,FunctionDef fd){
 	}
 	return r;
 }
+static if(language==silq)
+private void keepOuterMeanings(Expression type,FunctionDef fd){ // (the copy of a type of the analysis that the rewrite of a function puts into its code keeps the meanings of the variables from outside of the function, see `Identifier.copiedMeaning`, as the types of the analysis do, rather than other variables of the same names in the function, e.g., of the type parameter `n` in the type `𝔹^n` of the placeholder for `x` that an early return consumes in `f[n:!ℕ](x:𝔹^n)` after `n:=1;` in the loop, whose value would have the wrong length)
+	bool outside(Declaration d){
+		if(d.isToplevelDeclaration()||!d.scope_) return false;
+		auto df=d.scope_.getFunction();
+		for(auto f=fd.scope_?fd.scope_.getFunction():null;f;f=f.scope_?f.scope_.getFunction():null) if(df is f) return true;
+		return false;
+	}
+	visitStm(type,(Expression x){
+		auto id=cast(Identifier)x;
+		if(!id||id.meaning||!id.copiedMeaning||!outside(id.copiedMeaning)) return;
+		id.meaning=id.copiedMeaning;
+		id.keepsMeaning=true;
+	});
+}
 Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 	auto R=fd.ret;
 	if(!R) return null;
@@ -7733,7 +7748,11 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 	Expression.CopyArgs cargs;
 	Identifier mk(Id n){ auto r=new Identifier(n); r.loc=loc; return r; }
 	T at(T)(T e){ e.loc=loc; return e; }
-	Expression dummy(Expression ty){ return at(new CallExp(mk(Id.s!"__dummy"),ty.copy(cargs),false,false)); }
+	Expression dummy(Expression ty){
+		auto t=ty.copy(cargs);
+		static if(language==silq) keepOuterMeanings(t,fd);
+		return at(new CallExp(mk(Id.s!"__dummy"),t,false,false));
+	}
 	auto done=freshName(),res=freshName();
 	Expression notDone(){ return at(new UNotExp(mk(done))); }
 	Expression[] pre=[at(new DefineExp(mk(done),at(LiteralExp.makeBoolean(false))))];
