@@ -3488,8 +3488,11 @@ void resolveForgets(CompoundExp body_){ // (see `ForgetExp.uncomputation`)
 	r.statements(flatten(body_.s),null,null);
 }
 }else static if(language==psi){
-// PSI has no implicit uncomputations to discard when evaluating a copy.
-private Expression reevaluationCopy(Expression e){ return e.copy(); }
+Expression reevaluationCopy(Expression e,Expression delegate(Expression) replacement=null){ // (PSI has no implicit uncomputations to discard when it evaluates a copy; `replacement`: of subexpressions)
+	Expression.CopyArgs cargs;
+	if(replacement) cargs.mapExp=(Expression x,ref Expression.CopyArgs args)=>replacement(x);
+	return e.copy(cargs);
+}
 }
 Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope sc,bool unchecked,bool noImplicitDup,bool hoistClassical=false,bool defer=false,Id[] given=null,Id[] alive=null,Id[] copied=null,Id[]* excludedCopied=null,Id[] forgotten=null,NeedOld* needOld=null){
 	statements=mergeCompound(statements);

@@ -238,10 +238,8 @@ abstract class Expression: Node{
 		if(unifyImpl(rhs,subst,meet)) return true;
 		auto l=eval(),r=rhs.eval();
 		if((l !is this||r !is rhs)&&l.unifyImpl(r,subst,meet) || isSubtype(r,l)) return true; // (not the same attempt again: it would double the work at each level of the type)
-		static if(language==silq){
-			auto ur=unfoldTypeVariables(r);
-			if(ur !is r) return unify(ur,subst,meet);
-		}
+		auto ur=unfoldTypeVariables(r);
+		if(ur !is r) return unify(ur,subst,meet);
 		if(sameValues(l,r,subst)) return true;
 		return false;
 	}
@@ -994,7 +992,7 @@ struct EqualityContext{
 		mapL[ma]=mb;
 		mapR[mb]=ma;
 	}
-	static if(language==silq) private static void mergedVersions(Expression stmt,ref Declaration[] acc){ // (variables merged after `if` statements and loops that some path changes; the others are earlier versions, whose canonical sources are compared, e.g., a variable from outside of the statements)
+	private static void mergedVersions(Expression stmt,ref Declaration[] acc){ // (variables merged after `if` statements and loops that some path changes; the others are earlier versions, whose canonical sources are compared, e.g., a variable from outside of the statements)
 		static bool earlier(Declaration d){ return d.mergedFrom.all!(f=>f.canonicalSource is d.canonicalSource); }
 		void merged(Scope sc){
 			if(sc) foreach(m;sc.mergedVars) if(m.mergedInto&&!earlier(m.mergedInto)) acc~=m.mergedInto;
@@ -1019,19 +1017,17 @@ struct EqualityContext{
 			// identifier may not carry a meaning)
 			if(auto fd=cast(FunctionDef)stmt)
 				if(!acc.length||acc[$-1] !is fd) acc~=fd;
-			static if(language==silq){
-				if(auto ae=cast(AAssignExp)stmt) // (an assignment binds new versions of the assigned variables)
-					foreach(r;ae.replacements) if(r.new_) acc~=r.new_;
-				if(auto de=cast(DefineExp)stmt) foreach(w;de.witnesses) acc~=w; // (and the witnesses that it declares, e.g., the length of an array that it opens, see `ast.substitute.statementWitnessesImpl`)
-				if(auto ae=cast(AssignExp)stmt) foreach(w;ae.witnesses) acc~=w;
-				if(auto wi=cast(WithExp)stmt) if(wi.isIndices){ // (the inverse transformation writes back the components, redefining the aggregates)
-					import ast.semantic_:getIdFromComponent;
-					if(wi.itrans) foreach(x;wi.itrans.s)
-						if(auto de=cast(DefineExp)x)
-							if(auto id=getIdFromComponent(de.e1)) if(id.meaning) acc~=id.meaning;
-				}
-				if(merged) mergedVersions(stmt,acc);
+			if(auto ae=cast(AAssignExp)stmt) // (an assignment binds new versions of the assigned variables)
+				foreach(r;ae.replacements) if(r.new_) acc~=r.new_;
+			if(auto de=cast(DefineExp)stmt) foreach(w;de.witnesses) acc~=w; // (and the witnesses that it declares, e.g., the length of an array that it opens, see `ast.substitute.statementWitnessesImpl`)
+			if(auto ae=cast(AssignExp)stmt) foreach(w;ae.witnesses) acc~=w;
+			static if(language==silq) if(auto wi=cast(WithExp)stmt) if(wi.isIndices){ // (the inverse transformation writes back the components, redefining the aggregates)
+				import ast.semantic_:getIdFromComponent;
+				if(wi.itrans) foreach(x;wi.itrans.s)
+					if(auto de=cast(DefineExp)x)
+						if(auto id=getIdFromComponent(de.e1)) if(id.meaning) acc~=id.meaning;
 			}
+			if(merged) mergedVersions(stmt,acc);
 		}
 		bool collectAll(bool merged){
 			da=db=null;
@@ -1049,11 +1045,11 @@ struct EqualityContext{
 			}
 			return da.length==db.length;
 		}
-		if(!collectAll(true)&&(language!=silq||!collectAll(false))) return false; // (the copies declare different merged versions, e.g., where one of them forgets one that nothing uses at its merge: they are paired by the versions that they merge, see `pairedMerges`)
+		if(!collectAll(true)&&!collectAll(false)) return false; // (the copies declare different merged versions, e.g., where one of them forgets one that nothing uses at its merge: they are paired by the versions that they merge, see `pairedMerges`)
 		foreach(i;0..da.length) bind(da[i],db[i]);
 		return true;
 	}
-	static if(language==silq) private bool pairedMerges(Expression sa,Expression sb){ // (the merged versions that `pairBound` binds are equal only if the versions that they merge are, e.g., not for variables from outside of the statements that only one path changes)
+	private bool pairedMerges(Expression sa,Expression sb){ // (the merged versions that `pairBound` binds are equal only if the versions that they merge are, e.g., not for variables from outside of the statements that only one path changes)
 		Declaration[] da,db;
 		mergedVersions(sa,da);
 		mergedVersions(sb,db);
@@ -1072,7 +1068,7 @@ struct EqualityContext{
 		}
 		return true;
 	}
-	static if(language==silq) private void pairedMergeWitnesses(Expression sa,Expression sb){ // (the witnesses that the merges of the copies of a conditional declare are equal if their values in the branches are, see `Scope.mergeWitnesses`, as for the merged versions, see `pairedMerges`)
+	private void pairedMergeWitnesses(Expression sa,Expression sb){ // (the witnesses that the merges of the copies of a conditional declare are equal if their values in the branches are, see `Scope.mergeWitnesses`, as for the merged versions, see `pairedMerges`)
 		auto ia=cast(IteExp)sa,ib=cast(IteExp)sb;
 		if(!ia||!ib) return;
 		static auto witnesses(CompoundExp ce){
@@ -1159,10 +1155,8 @@ struct EqualityContext{
 		foreach(i;0..fa.length){
 			if(!pairBound(fa[i],fb[i])) return false;
 			if(!stmtEquals(fa[i],fb[i])) return false;
-			static if(language==silq){
-				if(!pairedMerges(fa[i],fb[i])) return false;
-				pairedMergeWitnesses(fa[i],fb[i]);
-			}
+			if(!pairedMerges(fa[i],fb[i])) return false;
+			pairedMergeWitnesses(fa[i],fb[i]);
 		}
 		return true;
 	}
@@ -1182,13 +1176,11 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 		if(ea !is a||eb !is b) return ea.isEqualImpl(eb,*ctx);
 	}
 	if(knownValuesEqual(a,b,*ctx)) return true;
-	static if(language==silq){
-		if(!ctx.syntactic&&a.isSemCompleted()&&b.isSemCompleted()&&a.type&&b.type&&(isTypeTy(a.type)||isQNumeric(a))&&(isTypeTy(b.type)||isQNumeric(b))){ // (through the values of type variables, but not for judgmental equality, which distinguishes the variables, see `unfoldTypeVariables`)
-			auto ua=unfoldTypeVariables(a),ub=unfoldTypeVariables(b);
-			if(ua !is a||ub !is b) return isEqual(ua,ub,ctx);
-		}
-		return false;
-	}else return false;
+	if(!ctx.syntactic&&a.isSemCompleted()&&b.isSemCompleted()&&a.type&&b.type&&(isTypeTy(a.type)||isQNumeric(a))&&(isTypeTy(b.type)||isQNumeric(b))){ // (through the values of type variables, but not for judgmental equality, which distinguishes the variables, see `unfoldTypeVariables`)
+		auto ua=unfoldTypeVariables(a),ub=unfoldTypeVariables(b);
+		if(ua !is a||ub !is b) return isEqual(ua,ub,ctx);
+	}
+	return false;
 }
 
 bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (with the values that the definitions of variables determine, e.g., `n+1` and `4` after `n:=3`, see `knownValueOf`)
@@ -1886,7 +1878,7 @@ class IndexExp: Expression{ //e[a]
 		static if(language==silq) r.isClassical_=isClassical_;
 		static if(language==silq) r.moved=moved;
 		r.loc=loc;
-		static if(language==silq) if(type&&ne.type&&na.type){ // (the type of the components of the substituted aggregate, which can be a subtype, e.g., `(1,0)[i]` for a parameter `t:!ℕ^2`)
+		if(type&&ne.type&&na.type){ // (the type of the components of the substituted aggregate, which can be a subtype, e.g., `(1,0)[i]` for a parameter `t:!ℕ^2`)
 			import ast.semantic_:indexType;
 			auto ty=type.substitute(subst,tt);
 			if(auto nty=indexType(ne.type,na)){
@@ -1900,7 +1892,7 @@ class IndexExp: Expression{ //e[a]
 		auto idx=cast(IndexExp)rhs;
 		if(!idx) return false;
 		// TODO: improve
-		static if(language==silq){
+		{
 			Expression[] l,r;
 			if(typeList(e,l)&&typeList(idx.e,r)&&l.length==r.length&&!cast(TupleExp)e!=!cast(TupleExp)idx.e)
 				return iota(l.length).all!(i=>l[i].unify(r[i],subst,meet))&&a.unify(idx.a,subst,meet);
@@ -1910,14 +1902,14 @@ class IndexExp: Expression{ //e[a]
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto idx=cast(IndexExp)rhs;
 		if(!idx||isClassical_!=idx.isClassical_||!isEqual(a,idx.a,&ctx)) return false;
-		static if(language==silq){
+		{
 			Expression[] l,r;
 			if(typeList(e,l)&&typeList(idx.e,r)&&!cast(TupleExp)e!=!cast(TupleExp)idx.e)
 				return l.length==r.length&&iota(l.length).all!(i=>isEqual(l[i],r[i],&ctx));
 		}
 		return isEqual(e,idx.e,&ctx);
 	}
-	static if(language==silq) private static bool typeList(Expression e,out Expression[] types){ // (the types of a tuple or vector of types, whose components are the same types, e.g., `(!ℕ,!ℚ[])[t]` and `[!ℕ,!ℚ[]][t]`, which can be the type of a component of an argument `(!ℕ,!ℚ[])` for a parameter `types:*[]`, whose value is `[!ℕ,!ℚ[]]`)
+	private static bool typeList(Expression e,out Expression[] types){ // (the types of a tuple or vector of types, whose components are the same types, e.g., `(!ℕ,!ℚ[])[t]` and `[!ℕ,!ℚ[]][t]`, which can be the type of a component of an argument `(!ℕ,!ℚ[])` for a parameter `types:*[]`, whose value is `[!ℕ,!ℚ[]]`)
 		if(auto tpl=cast(TupleExp)e) types=tpl.e;
 		else if(auto vec=cast(VectorExp)e) types=vec.e;
 		else return false;
@@ -1965,7 +1957,7 @@ class IndexExp: Expression{ //e[a]
 	override Expression evalImpl(){
 		auto ne=e.eval();
 		auto na=a.eval();
-		static if(language==silq) if(auto vfe=cast(VectorForExp)ne) if(auto r=vfe.elementAt(na)) return r.eval(); // (e.g., `τs[i]→σ` for `[τ→σ for τ in τs][i]`)
+		if(auto vfe=cast(VectorForExp)ne) if(auto r=vfe.elementAt(na)) return r.eval(); // (e.g., `τs[i]→σ` for `[τ→σ for τ in τs][i]`)
 		Expression[] exprs;
 		if(auto tpl=cast(TupleExp)ne) exprs=tpl.e;
 		if(auto vec=cast(VectorExp)ne) exprs=vec.e;
@@ -1985,14 +1977,12 @@ class IndexExp: Expression{ //e[a]
 		if(ne is e && na is a) return this;
 		auto r=new IndexExp(ne,na);
 		r.isArraySyntax=isArraySyntax;
-		static if(language==silq){
-			r.isClassical_=isClassical_;
-			if(ne.type&&ne.type!=e.type&&!isEmpty(ne.type)){ // (the type of a component of the evaluated aggregate, which can be a subtype of that of `e`, e.g., `!ℕ` for `(vector(1,2:!ℕ):!ℤ[])[0]`, whose annotation evaluates to the vector, as an analysis of the index would give it, see `ast.checker`)
-				import ast.semantic_:indexType;
-				if(auto ty=indexType(ne.type,na)){
-					if(isClassical_) ty=getClassicalTy(ty);
-					if(isSubtype(ty,type)) r.type=ty;
-				}
+		static if(language==silq) r.isClassical_=isClassical_;
+		if(ne.type&&ne.type!=e.type&&!isEmpty(ne.type)){ // (the type of a component of the evaluated aggregate, which can be a subtype of that of `e`, e.g., `!ℕ` for `(vector(1,2:!ℕ):!ℤ[])[0]`, whose annotation evaluates to the vector, as an analysis of the index would give it, see `ast.checker`)
+			import ast.semantic_:indexType;
+			if(auto ty=indexType(ne.type,na)){
+				if(isClassical_) ty=getClassicalTy(ty);
+				if(isSubtype(ty,type)) r.type=ty;
 			}
 		}
 		return r;
@@ -2551,9 +2541,9 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		bool openedArray; // (the definition that this one is a copy of opened an array, see `ast.semantic_.openedAsArray`)
 		static if(op==Tok!":=") bool[] carriedWitnesses; // (the witnesses of `witnessNames` that are variables of the program that a lowered loop carries, not `const` temporaries)
 	}
+	static if(op==Tok!":=") bool decay; // (a decay, see `ast.semantic_.decayTypeMentions`)
+	static if(op==Tok!":=") Id decayOf; // (of a decay: the variable whose update it is for, whose value before the update its witness is, see `ast.semantic_.decayDependents`)
 	static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
-		static if(op==Tok!":=") bool decay; // (a decay, see `ast.semantic_.decayTypeMentions`)
-		static if(op==Tok!":=") Id decayOf; // (of a decay: the variable whose update it is for, whose value before the update its witness is, see `ast.semantic_.decayDependents`)
 		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
 		static if(op==Tok!":=") bool loopVariable; // (it defines the variable of a `for` loop from the parameter of the function of the loop of `--remove-loops`, see `ast.semantic_.loopVariableFact`)
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
@@ -2593,11 +2583,10 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 					else r.e1=constant(r.e1);
 				}
 			}
+			static if(op==Tok!":="){ r.decay=decay; r.decayOf=decayOf; }
 			static if(language==silq) static if(op==Tok!":="){
 				r.constLocal=constLocal;
 				r.loopVariable=loopVariable;
-				r.decay=decay;
-				r.decayOf=decayOf;
 				r.carriedWitnesses=carriedWitnesses;
 				r.exitWitnesses=exitWitnesses;
 				r.exitWitnessesCarried=exitWitnessesCarried;
@@ -2790,8 +2779,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		} else static if(op == Tok!"~") {
 			auto r = new BinaryExp!op(ne1, ne2);
 			import ast.semantic_:concatType;
-			static if(language==silq) auto rtype=concatType(unfoldTypeVariables(ne1.type),unfoldTypeVariables(ne2.type));
-			else auto rtype=concatType(ne1.type,ne2.type);
+			auto rtype=concatType(unfoldTypeVariables(ne1.type),unfoldTypeVariables(ne2.type));
 			if(rtype && isSubtype(rtype, type)) r.type = rtype; // (the type of the evaluated operands, which an analysis of the result gives, e.g., `!ℕ[]` for `[0]~a` from `([0]:!ℤ[])~a` with `a:!ℕ[]`: a coercion of it does not depend on whether it is analyzed again, see `TypeAnnotationExp.evalImpl`)
 			return r;
 		} else {
@@ -2871,7 +2859,7 @@ class FieldExp: Expression{
 				return vt.num; // (as `ast.semantic_.expressionSemanticImpl(FieldExp)`, e.g., `dup(a).length` is `n` for `a:!ℕ^n`)
 			}
 		}
-		static if(language==silq) if(!f.meaning&&f.name=="length") if(auto oe=cast(OpenExp)ne) if(auto vt=cast(VectorTy)oe.type) return vt.num; // (which mentions the witnesses)
+		if(!f.meaning&&f.name=="length") if(auto oe=cast(OpenExp)ne) if(auto vt=cast(VectorTy)oe.type) return vt.num; // (which mentions the witnesses)
 		if(ne is e) return this;
 		return new FieldExp(ne,f);
 	}
@@ -2886,11 +2874,9 @@ class IteExp: Expression{
 	override IteExp copyImpl(CopyArgs args){
 		auto r=new IteExp(cond.copy(args),then.copy(args),othw?othw.copy(args):null);
 		if(args.preserveSemantic) r.condForget=condForget?condForget.copy(args):null;
-		static if(language==silq){
-			r.mergeWitnessNames=mergeWitnessNames;
-			r.mergeWitnessVars=mergeWitnessVars;
-			r.neverTaken=neverTaken;
-		}
+		r.mergeWitnessNames=mergeWitnessNames;
+		r.mergeWitnessVars=mergeWitnessVars;
+		r.neverTaken=neverTaken;
 		return r;
 	}
 	override string toString(){
@@ -2914,7 +2900,7 @@ class IteExp: Expression{
 		assert(!!nthen && !!nothw==!!othw);
 		if(ncond is cond&&nthen is then&&nothw is othw) return this;
 		auto r=mk!IteExp(loc,ncond,nthen,nothw);
-		static if(language==silq) r.neverTaken=neverTaken;
+		r.neverTaken=neverTaken;
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -2976,7 +2962,7 @@ class IteExp: Expression{
 		if(ncond is cond && nthen is then && nothw is othw) return this;
 		auto r=new IteExp(ncond,nthen,nothw);
 		r.type=type;
-		static if(language==silq) r.neverTaken=neverTaken;
+		r.neverTaken=neverTaken;
 		return r;
 	}
 	// semantic information
@@ -2986,9 +2972,9 @@ class IteExp: Expression{
 		super.setConstLookup(constLookup);
 	}
 	Expression condForget=null; // manual re-derivation of the condition
-	static if(language==silq) byte neverTaken=-1; // (the branch that a literal condition never takes, as written: 1 for `then`, 2 for `othw`, 0 for neither; decided by the first analysis and kept by copies, also where a substitution makes the condition constant, see `ast.semantic_.statementSemanticImpl(IteExp)`)
-	static if(language==silq) Id[] mergeWitnessNames; // (of the witnesses of its merge, which the analysis of a copy reuses, see `ast.scope_.Scope.mergeWitnesses`)
-	static if(language==silq) Id[] mergeWitnessVars; // (the merged variables of those witnesses, by which a copy reuses them)
+	byte neverTaken=-1; // (the branch that a literal condition never takes, as written: 1 for `then`, 2 for `othw`, 0 for neither; decided by the first analysis and kept by copies, also where a substitution makes the condition constant, see `ast.semantic_.statementSemanticImpl(IteExp)`)
+	Id[] mergeWitnessNames; // (of the witnesses of its merge, which the analysis of a copy reuses, see `ast.scope_.Scope.mergeWitnesses`)
+	Id[] mergeWitnessVars; // (the merged variables of those witnesses, by which a copy reuses them)
 	static if(language==silq) Expression[] uncomputation; // (as `ForgetExp.uncomputation`, for variables that both branches forget, which the reversal recomputes before the reversed statement, see `ast.reverse.resolveForgets`)
 }
 
@@ -3635,7 +3621,7 @@ class LetExp: Expression{
 	Expression e;
 	bool analyzed=false; // (a copy of an analyzed `let` expression renames its variables whose names are taken where it is analyzed again)
 	bool reanalyzing=false; // (a substituted copy of it is being analyzed again, see `ast.substitute.rescopeLet`)
-	static if(language==silq) private static void scopeOpenings(Expression x,scope void delegate(OpenExp) dg){ // (the openings that declare witnesses where `x` is, see `evalImpl`, not those within nested `let` expressions and functions, whose blocks bind them)
+	private static void scopeOpenings(Expression x,scope void delegate(OpenExp) dg){ // (the openings that declare witnesses where `x` is, see `evalImpl`, not those within nested `let` expressions and functions, whose blocks bind them)
 		if(cast(LetExp)x||cast(LambdaExp)x||cast(FunctionDef)x) return;
 		if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnesses.length) dg(oe);
 		foreach(c;x.components) scopeOpenings(c,dg);
@@ -3847,7 +3833,7 @@ class LetExp: Expression{
 		if(fwd||rfwd) return isEqual(fwd?fwd:this,rfwd?rfwd:rhs,&ctx); // (e.g., `let { t:=n+m; } in t` and `n+m`, as for a temporary of a lowering)
 		if(!r) return false;
 		if(!ctx.stmtsEquals(s.s,r.s.s)) return false;
-		static if(language==silq) if(s.blscope_&&r.s.blscope_){ // (the versions of the block that no statement declares, which each analysis declares anew, e.g., after a conditional whose branches both abort, `if false { x:=n; } else { x:=(n,)[1]; }`, also where the result mentions them within a nested expression, e.g., `let { a:=dup(x); } in a`)
+		if(s.blscope_&&r.s.blscope_){ // (the versions of the block that no statement declares, which each analysis declares anew, e.g., after a conditional whose branches both abort, `if false { x:=n; } else { x:=(n,)[1]; }`, also where the result mentions them within a nested expression, e.g., `let { a:=dup(x); } in a`)
 			MapX!(Id,Declaration) ownA,ownB;
 			foreach(id;e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is s.blscope_&&!ctx.isBound(d)) ownA[d.getId]=d; // (also of its splits, e.g., into the block of the result)
 			foreach(id;r.e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is r.s.blscope_&&!ctx.isBound(d)) ownB[d.getId]=d;
@@ -3893,7 +3879,7 @@ class LetExp: Expression{
 		}
 		MapSX!(Id,Expression) cur;
 		SetX!Id forgotten; // (variables from outside that the statements forget)
-		static if(language==silq) SetX!Id opened; // (the variables of the definitions that open values, and the witnesses that they declare, which are not the values of expressions, e.g., of `z:=lengths(m)` with a union type, see `OpenExp`: what depends on them keeps the `let` expression)
+		SetX!Id opened; // (the variables of the definitions that open values, and the witnesses that they declare, which are not the values of expressions, e.g., of `z:=lengths(m)` with a union type, see `OpenExp`: what depends on them keeps the `let` expression)
 		bool isLetDecl(Declaration d){
 			if(d in letDecls) return true;
 			if(d.splitFrom&&isLetDecl(d.splitFrom)) return true;
@@ -3903,7 +3889,7 @@ class LetExp: Expression{
 			bool ok=true;
 			x.freeVarsImpl((id){
 				if(id.id in cur&&!(id.meaning&&isLetDecl(id.meaning))){ ok=false; return 1; }
-				static if(language==silq) if(id.id in opened){ ok=false; return 1; }
+				if(id.id in opened){ ok=false; return 1; }
 				return 0;
 			});
 			return ok;
@@ -3975,7 +3961,7 @@ class LetExp: Expression{
 					if(de.e2.getAnnotation()<pure_) return false;
 					if(!de.e2.isSemCompleted()||de.e2.isSemError()) return false;
 					if(!refersToLet(de.e2)||!substitutable(de.e2)) return false;
-					static if(language==silq){
+					{
 						bool opens=de.witnesses.length!=0;
 						scopeOpenings(de.e2,(OpenExp oe){
 							opens=true;
@@ -4058,7 +4044,7 @@ class LetExp: Expression{
 			return true;
 		}
 		if(!run(s.s)||!refersToLet(e)||!substitutable(e)) return this;
-		static if(language==silq){ // (see `opened`)
+		{ // (see `opened`)
 			bool opens=false;
 			scopeOpenings(e,(OpenExp oe){ opens=true; });
 			if(opens) return this;
@@ -4198,7 +4184,6 @@ class VectorForExp: Expression{
 		}else if(stmts.length!=1||fe.pattern) return null;
 		return (cast(ReturnExp)stmts[$-1]).e;
 	}
-	static if(language==silq)
 	Expression elementAt(Expression index){ // (the element at `index` of the analyzed comprehension over a container: its element expression for the element of the container, e.g., `τs[i]→σ` for `[τ→σ for τ in τs][i]`, see `IndexExp.evalImpl`; `null` otherwise, e.g., over a range or with an element pattern)
 		if(!fd||fe.pattern||!isSemCompleted()||!index.isSemCompleted()) return null;
 		auto cnt=fe.aggr.isContainer();
@@ -4323,7 +4308,6 @@ class VectorForExp: Expression{
 		if(auto r=dg(fe.bdy.s[0])) return r;
 		return fe.aggr.componentsImpl(dg);
 	}
-	static if(language==silq)
 	private Expression evalElements(){ // (the vector of the elements of the analyzed comprehension over a vector literal, e.g., `[!ℕ→σ,!𝔹→σ]` for `[τ→σ for τ in [!ℕ,!𝔹]]`, see `elementAt`; `null` otherwise)
 		if(fe.pattern||!isSemCompleted()) return null;
 		auto cnt=fe.aggr.isContainer();
@@ -4347,7 +4331,7 @@ class VectorForExp: Expression{
 		return v;
 	}
 	override Expression evalImpl(){
-		static if(language==silq) if(fd) if(auto r=evalElements()) return r;
+		if(fd) if(auto r=evalElements()) return r;
 		if(fd) return this;
 		auto naggr=fe.aggr.eval();
 		auto ns=fe.bdy.s[0].eval();

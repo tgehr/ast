@@ -170,7 +170,7 @@ bool isSubtype(Expression lhs,Expression rhs,EqualityContext* ctx=null){
 }
 private bool isSubtypeUncached(Expression lhs,Expression rhs,EqualityContext* ctx){
 	if(isSubtypeShallow(lhs,rhs,ctx)) return true;
-	static if(language==silq) if(lhs&&rhs){ // (through the values of type variables, see `unfoldTypeVariables`)
+	if(lhs&&rhs){ // (through the values of type variables, see `unfoldTypeVariables`)
 		auto ul=unfoldTypeVariables(lhs),ur=unfoldTypeVariables(rhs);
 		if(ul !is lhs||ur !is rhs) return isSubtypeShallow(ul,ur,ctx);
 	}
@@ -203,7 +203,7 @@ Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext*
 	if(isEmpty(rhs)) return meet?rhs:lhs;
 	auto result = l.combineTypesImpl(r,meet,here);
 	if(!result&&cast(UnionTy)r&&!cast(UnionTy)l) result=r.combineTypesImpl(l,meet,here); // (see `UnionTy.combineTypesImpl`)
-	static if(language==silq) if(!result){ // (through the values of type variables, see `unfoldTypeVariables`)
+	if(!result){ // (through the values of type variables, see `unfoldTypeVariables`)
 		if(isSubtype(l,r,here)) return meet?lhs:rhs;
 		if(isSubtype(r,l,here)) return meet?rhs:lhs;
 		auto ul=unfoldTypeVariables(l),ur=unfoldTypeVariables(r);
@@ -513,7 +513,7 @@ class TupleTy: Type,ITupleTy{
 			return all!(i=>isSubtype(ltup.types[i],rtup[i],ctx))(iota(ltup.types.length));
 		auto rarr=cast(ArrayTy)r;
 		if(rarr) return all!(i=>isSubtype(ltup.types[i],rarr.next,ctx))(iota(ltup.types.length));
-		static if(language==silq) if(auto rvec=cast(VectorTy)r) if(!rtup&&isEqual(LiteralExp.makeInteger(ltup.types.length),rvec.num,ctx)) // (e.g., `!𝔹^n` after `n:=3`)
+		if(auto rvec=cast(VectorTy)r) if(!rtup&&isEqual(LiteralExp.makeInteger(ltup.types.length),rvec.num,ctx)) // (e.g., `!𝔹^n` after `n:=3`)
 			return all!(i=>isSubtype(ltup.types[i],rvec.next,ctx))(iota(ltup.types.length));
 		return false;
 	}
@@ -1105,7 +1105,7 @@ class ProductTy: Type{
 	}
 	Id[] freshNames(Expression block){
 		Expression[] mentions=[block];
-		static if(language==silq) foreach(e;only(isType(block)?block:null,block.type)) if(e){ // (and the values of the type variables that it mentions, through which the unification looks, e.g., `n` for an argument of type `t` after `t:=uint[n]`, see `unfoldTypeVariables`)
+		foreach(e;only(isType(block)?block:null,block.type)) if(e){ // (and the values of the type variables that it mentions, through which the unification looks, e.g., `n` for an argument of type `t` after `t:=uint[n]`, see `unfoldTypeVariables`)
 			auto u=unfoldTypeVariables(e);
 			if(u !is e) mentions~=u;
 		}
@@ -1331,8 +1331,8 @@ class ProductTy: Type{
 		// type used at the call site; transition it to the type context first
 		import ast.substitute: transitionToType;
 		auto r=transitionToType(cod,target);
-		static if(language==silq) r=lengthsOfArguments(r,subst);
-		else if(isSquare) foreach(name;names) if(auto p=subst.getPtr(name))
+		r=lengthsOfArguments(r,subst);
+		static if(language==psi) if(isSquare) foreach(name;names) if(auto p=subst.getPtr(name))
 			if(isType(*p)) *p=unfoldTypeVariables(*p);
 		return r.substitute(subst);
 	}
@@ -2120,7 +2120,6 @@ private Expression packWitness(Expression type,scope bool delegate(Declaration) 
 	auto r=unionOf(name,dom,type.substitute(last.getId,varTy(name,dom)));
 	return isSubtype(type,r)?r:type; // (otherwise, the conversions into the union would not find the witness, e.g., for `!𝔹^dup(t)[dup(i)]`)
 }
-static if(language==silq)
 bool lengthOnly(Expression cod,Id name){ // (`cod` reads only the length of the parameter `name`, e.g., `!𝔹^x.length`, and contains no code, whose substitution would analyze it again, e.g., a `let` expression)
 	size_t uses=0,lengths=0;
 	foreach(id;cod.freeIdentifiers) if(id.id==name) uses++;
@@ -2130,7 +2129,6 @@ bool lengthOnly(Expression cod,Id name){ // (`cod` reads only the length of the 
 	}
 	return uses==lengths;
 }
-static if(language==silq)
 Expression lengthsOfArguments(Expression cod,MapSX!(Id,Expression) subst){ // (the lengths that the types of the arguments give, also for an argument that the evaluation of a type could not repeat, e.g., `!𝔹^n` for `!𝔹^x.length` and `measure(q)` with `q:𝔹^n`: the call evaluates it, see `FieldExp.evalImpl`)
 	MapSX!(Id,Expression) markers;
 	bool any=false;
@@ -2155,10 +2153,8 @@ Expression eliminateVariables(Expression type,scope bool delegate(Declaration) e
 		return false;
 	}
 	if(!mentions(type)) return type;
-	static if(language==silq){ // (an eliminated type variable stands for its value, see `typeVariableValue`)
-		auto u=unfoldTypeVariables(type,eliminated);
-		if(u !is type) return eliminateVariables(u,eliminated,packed);
-	}
+	auto u=unfoldTypeVariables(type,eliminated); // (an eliminated type variable stands for its value, see `typeVariableValue`)
+	if(u !is type) return eliminateVariables(u,eliminated,packed);
 	auto p=packWitness(type,eliminated,packed); // (the values of the type for the values of the witness)
 	if(p !is type) return eliminateVariables(p,eliminated,packed);
 	if(auto ut=cast(UnionTy)type){

@@ -50,8 +50,7 @@ class ImplosionCoercion: Conversion{
 bool isNoOpConversion(Expression from,Expression to)in{
 	assert(isType(from)&&isType(to));
 }do{
-	static if(language==silq) return isEqual(from,to,null); // (judgmental equality, e.g., `!uint[n]` and `!uint[3]` after `n:=3`)
-	else return from==to;
+	return isEqual(from,to,null); // (judgmental equality, e.g., `!uint[n]` and `!uint[3]` after `n:=3`)
 }
 
 class NoOpConversion: Conversion{
@@ -879,7 +878,7 @@ class ParameterizedSubtypeConversion: Conversion{
 
 Ret!witness typeExplicitConversion(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null){ // (`stated`: the type of the value that the program states, see `statedType`)
 	if(auto r=typeExplicitConversionImpl!witness(from,to,annotationType,stated)) return r;
-	static if(language==silq) if(from&&to){ // (through the values of type variables, see `unfoldTypeVariables`)
+	if(from&&to){ // (through the values of type variables, see `unfoldTypeVariables`)
 		auto ufrom=unfoldTypeVariables(from),uto=unfoldTypeVariables(to);
 		if(ufrom !is from||uto !is to) return typeExplicitConversionImpl!witness(ufrom,uto,annotationType,stated);
 	}

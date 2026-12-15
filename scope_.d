@@ -3420,24 +3420,24 @@ abstract class Scope{
 		auto numErrors=handler.nerrors;
 		SetX!Declaration goneConstLocals; // (the types of the merged variables do not mention them)
 		SetX!Declaration goneLocals; // (the other classical locals of the branches that the merge does not keep, which unions keep in the types of the merged variables, as the `const` ones, see `packs`)
+		static Declaration originOf(Declaration d){
+			for(;;){
+				if(d.splitFrom) d=d.splitFrom;
+				else if(d.mergedFrom.length&&d.mergedFrom.all!(m=>m.canonicalSource is d.mergedFrom[0].canonicalSource)) d=d.mergedFrom[0]; // (a version that a loop merges, e.g., in a loop with a `return`)
+				else break;
+			}
+			return d;
+		}
+		foreach(sc;scopes){
+			keys.forEach(sc.rnsymtab.dup,(Declaration d){
+				if(cast(DeadDecl)d||d.isSemError()||isConstLocal(d)||cast(Parameter)d||!isPackable(d)||sc.rnsymtab.get(d.getId,null) !is d) return;
+				auto o=originOf(d);
+				if(!o.scope_||!o.scope_.isNestedIn(sc)) return;
+				if(scopes.all!((t){ auto td=t.rnsymtab.get(d.getId,null); return td&&!cast(DeadDecl)td; })) return; // (merged)
+				for(auto x=d;x;x=x.splitFrom) goneLocals.insert(x);
+			});
+		}
 		static if(language==silq){
-			static Declaration originOf(Declaration d){
-				for(;;){
-					if(d.splitFrom) d=d.splitFrom;
-					else if(d.mergedFrom.length&&d.mergedFrom.all!(m=>m.canonicalSource is d.mergedFrom[0].canonicalSource)) d=d.mergedFrom[0]; // (a version that a loop merges, e.g., in a loop with a `return`)
-					else break;
-				}
-				return d;
-			}
-			foreach(sc;scopes){
-				keys.forEach(sc.rnsymtab.dup,(Declaration d){
-					if(cast(DeadDecl)d||d.isSemError()||isConstLocal(d)||cast(Parameter)d||!isPackable(d)||sc.rnsymtab.get(d.getId,null) !is d) return;
-					auto o=originOf(d);
-					if(!o.scope_||!o.scope_.isNestedIn(sc)) return;
-					if(scopes.all!((t){ auto td=t.rnsymtab.get(d.getId,null); return td&&!cast(DeadDecl)td; })) return; // (merged)
-					for(auto x=d;x;x=x.splitFrom) goneLocals.insert(x);
-				});
-			}
 			foreach(sc;scopes){
 				if(auto bsc=cast(BlockScope)sc) if(bsc.keepConstLocals) continue;
 				keys.forEach(sc.rnsymtab.dup,(Declaration d){
@@ -3514,16 +3514,16 @@ abstract class Scope{
 				foreach(id;type.freeIdentifiers) if(id.meaning&&id.meaning in goneConstLocals) return id.meaning;
 			return null;
 		}
-		static if(language==silq) auto unfolded=scopes.map!((NestedScope sc){ // (the scopes nested in this one that contain those of the merge: the exit of a `do`-`while` loop is nested in the scope of the body, whose locals are not visible after the loop either, e.g., `w` for `with { const w:=uint[n]; } do { t:=w; } x:=6:t;` in the body, see `mergeLoopExit`)
+		auto unfolded=scopes.map!((NestedScope sc){ // (the scopes nested in this one that contain those of the merge: the exit of a `do`-`while` loop is nested in the scope of the body, whose locals are not visible after the loop either, e.g., `w` for `with { const w:=uint[n]; } do { t:=w; } x:=6:t;` in the body, see `mergeLoopExit`)
 			Scope s=sc;
 			while(s.parentScope()&&s.parentScope() !is this) s=s.parentScope();
 			return s.parentScope() is this?s:cast(Scope)sc;
 		}).array;
 		Expression unfoldBranchTypeVariables(Expression type){ // (the type variables of the branches stand for their values, which their merged versions do not keep, see `typeVariableValue`)
-			static if(language==silq) if(type) return unfoldTypeVariables(type,(Declaration d)=>d.scope_&&unfolded.any!(sc=>d.scope_.isNestedIn(sc)));
+			if(type) return unfoldTypeVariables(type,(Declaration d)=>d.scope_&&unfolded.any!(sc=>d.scope_.isNestedIn(sc)));
 			return type;
 		}
-		foreach(sc;scopes) if(auto bs=cast(BlockScope)sc){ bs.eagerMerges=null; bs.keptValues=SetX!Id.init; bs.keptAfterAbort=false; static if(language==silq) bs.mergeWitnesses=null; } // (of an earlier analysis)
+		foreach(sc;scopes) if(auto bs=cast(BlockScope)sc){ bs.eagerMerges=null; bs.keptValues=SetX!Id.init; bs.keptAfterAbort=false; bs.mergeWitnesses=null; } // (of an earlier analysis)
 		foreach(sc;mergingScopes) if(auto bs=cast(BlockScope)sc) bs.keptContinued=false;
 		static if(language==silq) if(!isLoop&&scopes.all!(s=>LastUse.isBranch(s))){ // (see `BlockScope.keptValues`)
 			SetX!Id keptValues;
@@ -3575,7 +3575,7 @@ abstract class Scope{
 			});
 			if(candidates.length) eagerIds=eagerMergeOrder(this,scopes,candidates);
 		}
-		static if(language==silq) bool packs(Expression type){ // (`type` mentions a local of a branch whose values a union keeps, e.g., the witness of a union, see `isPackable`)
+		bool packs(Expression type){ // (`type` mentions a local of a branch whose values a union keeps, e.g., the witness of a union, see `isPackable`)
 			if(type) foreach(id;type.freeIdentifiers) if(id.meaning&&(id.meaning in goneConstLocals&&isPackable(id.meaning)||id.meaning in goneLocals)) return true;
 			return false;
 		}
@@ -3584,13 +3584,13 @@ abstract class Scope{
 			bool gone(Declaration d){ return d in goneConstLocals||d in goneLocals; }
 			return goneConstLocals.length||goneLocals.length?eliminateVariables(type,&gone,&gone):type;
 		}
-		static if(language==silq) MapSX!(Id,Expression) commonTypes; // (of the variables whose versions have different types that are the same under the facts of the branches, see `ast.semantic_.commonBranchType`)
-		static if(language==silq) MapSX!(Id,Expression) knownTypes; // (of the other variables whose versions have different types that are the same by the known values of the variables that they mention, e.g., of locals of the branches, which the merge does not keep, see `ast.semantic_.knownBranchType`)
-		static if(language==silq) bool mergedVersion(Declaration d){ // (the version of a branch of a variable that the merge merges, not a local of a branch; not a type variable, which stands for its value, see `unfoldBranchTypeVariables`)
+		MapSX!(Id,Expression) commonTypes; // (of the variables whose versions have different types that are the same under the facts of the branches, see `ast.semantic_.commonBranchType`)
+		MapSX!(Id,Expression) knownTypes; // (of the other variables whose versions have different types that are the same by the known values of the variables that they mention, e.g., of locals of the branches, which the merge does not keep, see `ast.semantic_.knownBranchType`)
+		bool mergedVersion(Declaration d){ // (the version of a branch of a variable that the merge merges, not a local of a branch; not a type variable, which stands for its value, see `unfoldBranchTypeVariables`)
 			if(!d.name||d in goneLocals||d in goneConstLocals||typeVariableValue(d)) return false;
 			return scopes.any!(s=>s.rnsymtab.get(d.getId,null) is d)&&scopes.all!((s){ auto sd=s.rnsymtab.get(d.getId,null); return sd&&!cast(DeadDecl)sd&&!isConstLocal(sd); });
 		}
-		static if(language==silq) if(scopes.length==2){
+		if(scopes.length==2){
 			import ast.semantic_:commonBranchType,knownBranchType,typeForDecl;
 			auto facts=scopes.any!(s=>s.visibleEqualities().length);
 			keys.forEach(scopes[0].rnsymtab.dup,(Declaration d0){
@@ -3611,35 +3611,30 @@ abstract class Scope{
 				else if(auto k=knownBranchType(types,branches,this,(Declaration d)=>d in goneLocals||d in goneConstLocals,&mergedVersion)) knownTypes[id]=k;
 			});
 		}
-		static if(language==silq){ // (the locals of the branches that the types of several merged variables mention become `const` locals of this scope, witnesses whose values each branch gives, so that the merge keeps the relations between the variables, e.g., the same length of `x:!ℕ^n` and `y:!ℕ^n` for a local `n` of a branch; also the lengths of vectors that differ between the branches, e.g., of `x:!ℕ^2` and `y:!ℕ^2` in one branch and `x:!ℕ^3` and `y:!ℕ^3` in the other)
-			MapSX!(Id,Expression) jointTypes;
-			VarDecl[] jointWitnesses;
-			if(!isLoop&&!quantumControl&&scopes.length<=2&&scopes.all!(sc=>LastUse.isBranch(sc)&&cast(BlockScope)sc))
-				jointTypes=mergeWitnesses(scopes,keys,&packs,&visibleType,&unfoldBranchTypeVariables,(Id id)=>!!(id in eagerIds)||!!(id in commonTypes)||!!(id in knownTypes),jointWitnesses);
-		}
-		static if(language==silq){
-			SetX!Id mergedIds; // (the variables merged so far, see `mergedLater`)
-			auto byMentions=!isLoop&&scopes.all!(s=>LastUse.isBranch(s)); // (not the iterations of a loop, whose analysis compares the types of its states, which would mention the versions of its merges, see `ScopeState`)
-		}
+		// (the locals of the branches that the types of several merged variables mention become `const` locals of this scope, witnesses whose values each branch gives, so that the merge keeps the relations between the variables, e.g., the same length of `x:!ℕ^n` and `y:!ℕ^n` for a local `n` of a branch; also the lengths of vectors that differ between the branches, e.g., of `x:!ℕ^2` and `y:!ℕ^2` in one branch and `x:!ℕ^3` and `y:!ℕ^3` in the other)
+		MapSX!(Id,Expression) jointTypes;
+		VarDecl[] jointWitnesses;
+		if(!isLoop&&!quantumControl&&scopes.length<=2&&scopes.all!(sc=>LastUse.isBranch(sc)&&cast(BlockScope)sc))
+			jointTypes=mergeWitnesses(scopes,keys,&packs,&visibleType,&unfoldBranchTypeVariables,(Id id)=>!!(id in eagerIds)||!!(id in commonTypes)||!!(id in knownTypes),jointWitnesses);
+		SetX!Id mergedIds; // (the variables merged so far, see `mergedLater`)
+		auto byMentions=!isLoop&&scopes.all!(s=>LastUse.isBranch(s)); // (not the iterations of a loop, whose analysis compares the types of its states, which would mention the versions of its merges, see `ScopeState`)
 		bool mergedLater(Declaration psym){ // (the types of the versions of `psym` in the branches mention versions of other variables that are merged as well, but after it, whose merged versions the type of its merged version mentions instead, see `mergeTypeSubst`, which only joins the types where those are merged first, e.g., `v` for `if c { forget(v); n+=1; v:=vector(n,1:!𝔹); } else { forget(v); n+=2; v:=vector(n,1:!𝔹); }`, which has the type `!𝔹^n` after the conditional, not `!𝔹[]`)
-			static if(language==silq){
-				import ast.semantic_: typeForDecl;
-				if(!byMentions) return false;
-				foreach(sc;scopes){
-					auto d=sc.rnsymtab.get(psym.getId,null);
-					auto type=d&&!cast(DeadDecl)d?typeForDecl(d):null;
-					if(type) foreach(id;type.freeIdentifiers){
-						auto m=id.meaning;
-						if(!m||!m.name||m.getId==psym.getId||m.getId in mergedIds||!keys.has(m.getId)) continue;
-						auto versions=scopes.map!(s=>s.rnsymtab.get(m.getId,null));
-						if(versions.any!(v=>v is m)&&versions.all!(v=>v&&!cast(DeadDecl)v)&&versions.any!(v=>v !is versions.front)) return true;
-					}
+			import ast.semantic_: typeForDecl;
+			if(!byMentions) return false;
+			foreach(sc;scopes){
+				auto d=sc.rnsymtab.get(psym.getId,null);
+				auto type=d&&!cast(DeadDecl)d?typeForDecl(d):null;
+				if(type) foreach(id;type.freeIdentifiers){
+					auto m=id.meaning;
+					if(!m||!m.name||m.getId==psym.getId||m.getId in mergedIds||!keys.has(m.getId)) continue;
+					auto versions=scopes.map!(s=>s.rnsymtab.get(m.getId,null));
+					if(versions.any!(v=>v is m)&&versions.all!(v=>v&&!cast(DeadDecl)v)&&versions.any!(v=>v !is versions.front)) return true;
 				}
 			}
 			return false;
 		}
 		void mergeSym(Declaration psym){
-			static if(language==silq) mergedIds.insert(psym.getId);
+			mergedIds.insert(psym.getId);
 			auto sym=psym;
 			import ast.semantic_: typeForDecl;
 			bool symExists=true,needMerge=sym.scope_ is scopes[0];
@@ -3713,32 +3708,30 @@ abstract class Scope{
 						auto ot=typeForDecl(osym),st=typeForDecl(sym);
 						if(!ot) ot=st;
 						if(!st) st=ot;
-						static if(language==silq) auto uot=unfoldBranchTypeVariables(ot),ust=unfoldBranchTypeVariables(st);
+						auto uot=unfoldBranchTypeVariables(ot),ust=unfoldBranchTypeVariables(st);
 						if(mergeTypeSubst.length){ // compare types after, not before, merging the variables they mention
 							if(ot) ot=ot.substitute(mergeTypeSubst);
 							if(st) st=st.substitute(mergeTypeSubst);
-							static if(language==silq){
-								if(uot) uot=uot.substitute(mergeTypeSubst);
-								if(ust) ust=ust.substitute(mergeTypeSubst);
-							}
+							if(uot) uot=uot.substitute(mergeTypeSubst);
+							if(ust) ust=ust.substitute(mergeTypeSubst);
 						}
-						static if(language==silq) if(uot&&ust&&(uot !is ot||ust !is st)&&joinTypes(uot,ust)){ // (the type variables of the branches stand for their values if that joins the types, e.g., `x:w` after `w:=𝔹^3` in one branch and `w:=𝔹^n` in the other, whose merged version does not keep a value, see `typeVariableValue`; otherwise, the merged version keeps them apart, e.g., `a:T` after `T:=!𝔹` in one branch and `T:=!ℚ` in the other)
+						if(uot&&ust&&(uot !is ot||ust !is st)&&joinTypes(uot,ust)){ // (the type variables of the branches stand for their values if that joins the types, e.g., `x:w` after `w:=𝔹^3` in one branch and `w:=𝔹^n` in the other, whose merged version does not keep a value, see `typeVariableValue`; otherwise, the merged version keeps them apart, e.g., `a:T` after `T:=!𝔹` in one branch and `T:=!ℚ` in the other)
 							ot=uot;
 							st=ust;
 						}
 						bool trivialSplit=sym.canonicalSource is osym.canonicalSource;
 						if(ot&&st){
-							static if(language==silq) if(auto kt=knownTypes.get(sym.getId,null)) ot=st=mergeTypeSubst.length?kt.substitute(mergeTypeSubst):kt; // (promoted as the types of the versions, with the merged versions of the variables that they mention, see `mergedVersion`)
+							if(auto kt=knownTypes.get(sym.getId,null)) ot=st=mergeTypeSubst.length?kt.substitute(mergeTypeSubst):kt; // (promoted as the types of the versions, with the merged versions of the variables that they mention, see `mergedVersion`)
 							if(quantumControl&&!trivialSplit){ // automatically promote to quantum if possible
 								if(auto qt=ot.getQuantum)
 									ot=qt;
 								if(isEmpty(ot)) if(auto qt=st.getQuantum) st=qt; // (e.g., the version after an erroneous assignment)
 							}
-							static if(language==silq) if(auto ct=commonTypes.get(sym.getId,null)) ot=st=ct;
+							if(auto ct=commonTypes.get(sym.getId,null)) ot=st=ct;
 							auto nt=ot&&st?joinTypes(ot,st):null;
-							static if(language==silq) if((goneConstLocals.length||goneLocals.length)&&(packs(ot)||packs(st))) // (the join of the types without the locals of the branches keeps the relations between their components, which the locals are packed into unions for, see `ast.type.eliminateVariables`)
+							if((goneConstLocals.length||goneLocals.length)&&(packs(ot)||packs(st))) // (the join of the types without the locals of the branches keeps the relations between their components, which the locals are packed into unions for, see `ast.type.eliminateVariables`)
 								if(auto vot=visibleType(ot)) if(auto vst=visibleType(st)) if(auto vnt=joinTypes(vot,vst)) nt=vnt;
-							static if(language==silq) if(auto jt=jointTypes.get(sym.getId,null)) nt=jt;
+							if(auto jt=jointTypes.get(sym.getId,null)) nt=jt;
 							if(!nt||quantumControl&&!trivialSplit&&nt.hasClassicalComponent()){
 								splitSym(), sc.split(osym,null);
 								if(sym.isSemCompleted()&&osym.isSemCompleted()){
@@ -3761,8 +3754,7 @@ abstract class Scope{
 					}
 				}
 			}
-			static if(language==silq) auto jointType=jointTypes.get(sym.getId,null);
-			else enum jointType=null;
+			auto jointType=jointTypes.get(sym.getId,null);
 			if(symExists&&needMerge&&sym.scope_ is scopes[0]&&!jointType){
 				auto type=typeForDecl(sym);
 				if(auto gone=goneMention(type)) if(!visibleType(type)){ // (not merged, as for incompatible types on different paths)
@@ -4040,14 +4032,13 @@ abstract class Scope{
 		consumedLogged=null;
 		if(keys.all||!leftLogged) declProps.retireAll=true;
 		else if(declProps.tracked) foreach(id;keys.changed~changedHere) if(auto o=oldTable.get(id,null)) if(rnsymtab.get(id,null) !is o) leftTable~=o; // (see `afterStatement`)
-		static if(language==silq) foreach(w;jointWitnesses){
+		foreach(w;jointWitnesses){
 			import ast.semantic_:varDeclSemantic;
 			varDeclSemantic(w,this);
-			if(!w.isSemError()&&!dependencyTracked(w)) addDefaultDependency(w); // (as in `ast.semantic_.declareWitness`)
+			static if(language==silq) if(!w.isSemError()&&!dependencyTracked(w)) addDefaultDependency(w); // (as in `ast.semantic_.declareWitness`)
 		}
 		return errors;
 	}
-	static if(language==silq)
 	private MapSX!(Id,Expression) mergeWitnesses(NestedScope[] scopes,MergeKeys keys,scope bool delegate(Expression) packs,scope Expression delegate(Expression) visibleType,scope Expression delegate(Expression) unfold,scope bool delegate(Id) eager,out VarDecl[] witnesses){ // (the members of the joined union of the types of the merged variables that mention the locals of the branches, for its witnesses, `const` locals of this scope: the values of the witnesses in each branch are its `mergeWitnesses`; not for the variables that are merged before the others, see `eagerIds`; also the lengths of vectors that differ between the branches, see `vectors`)
 		import ast.semantic_:typeForDecl,witnessName,witnessUse,temporaryIdentifier;
 		MapSX!(Id,Expression) r;
@@ -5566,10 +5557,10 @@ class BlockScope: NestedScope{
 	Q!(LastUse,size_t)[] uncomputations; // (in the branch and its nested scopes, with the numbers of the events of the code after the conditional at them, see `checkBranchOrder` and `LastUse.noteBranchEvent`)
 	Declaration[] eagerMerges; // (merged versions of variables whose versions in the branch have no known dependency, which values merged after them depend on instead, see `Scope.merge`)
 	static if(language==silq) Q!(Declaration,Expression,Expression)[] entryConversions; // (of a loop body: the variables from outside whose types the loop weakens at its start, with their types before the loop and in it, which the interpreter converts before the first iteration, see `ast.semantic_.recordLoopEntryConversions`)
-	static if(language==silq) Q!(VarDecl,Expression)[] mergeWitnesses; // (the `const` locals that the merge declares in the enclosing scope for the locals of the branches that the types of the merged variables mention, with their values in this branch, see `Scope.merge`)
-	static if(language==silq) Id[] mergeWitnessNames; // (the names of those of the analysis that this one is a copy of, see `ast.semantic_.mergeBranches`)
-	static if(language==silq) Id[] mergeWitnessVars; // (the merged variables of those witnesses, see `Scope.mergeWitnesses`)
-	static if(language==silq) Id[] mergeWitnessOf; // (the merged variables of the `mergeWitnesses`)
+	Q!(VarDecl,Expression)[] mergeWitnesses; // (the `const` locals that the merge declares in the enclosing scope for the locals of the branches that the types of the merged variables mention, with their values in this branch, see `Scope.merge`)
+	Id[] mergeWitnessNames; // (the names of those of the analysis that this one is a copy of, see `ast.semantic_.mergeBranches`)
+	Id[] mergeWitnessVars; // (the merged variables of those witnesses, see `Scope.mergeWitnesses`)
+	Id[] mergeWitnessOf; // (the merged variables of the `mergeWitnesses`)
 	SetX!Id keptValues; // (the variables whose versions the merge of this branch merges although they all keep the value from before the conditional: a `return` on another path consumed it, which gives the branches new versions, e.g., `a` for `if k { } else { if l { return a; } }`; the merged versions do not depend on each other all the same, see `unknownAfterMerge` in `Scope.merge`)
 	bool keptAfterAbort=false; // (no branch returns: an abort on some path consumed them, whose conditional the code after it continues, e.g., `a` for `if k { } else { if l { x:=(a,b); assert(false); } }`, see `ast.semantic_.statementSemanticImpl(IteExp)`)
 	Q!(Declaration,LastUse,size_t)[] outerConsumptions; // (of versions of variables of the enclosing scope, with the same numbers)
