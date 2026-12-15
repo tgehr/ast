@@ -564,6 +564,7 @@ class FunctionDef: FixedPointDeclaration{
 	// inference mode
 	bool finalPassDone=false;
 	SetX!Id loweredConstIds; // for nested loop lowering
+	SetX!Id loweredOwnIds; // (of the function of a lowered loop: the variables that it defines from its parameters, which the code in it does not capture from outside, see `CapturingScope.lookupImpl`)
 	bool keepLoops=false;
 	int erpStage=0; // early-return elimination: 1: analyzing with loops kept, 2: rewritten
 	int errorsBeforeBody=-1; // (the number of errors reported before the analysis of the body, see `ast.looplowering.ContinuationRestart`)

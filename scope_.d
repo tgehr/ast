@@ -5462,6 +5462,7 @@ class CapturingScope(T): NestedScope{
 	}
 	override Declaration lookupImpl(Identifier ident,bool rnsym,bool lookupImports,Lookup kind,Scope origin,DeadDecl[]* failures){
 		if(auto decl=lookupHereFrom(ident,rnsym,origin,failures)) return decl;
+		static if(language==silq&&is(T==FunctionDef)) if(!rnsym&&decl.lowersLoop&&ident.id in decl.loweredOwnIds) return null; // (the function of a lowered loop has its own versions of the variables of the loop: the variable from outside is not available after the function consumed its version, as without the lowering, e.g., `x` in `forget(x); y:=dup(x);` in the code after the loop that the function takes; a lookup of a renamed identifier is for a given declaration, e.g., a type parameter that a variable of the loop shadows, which the type of another one mentions)
 		if(auto pdecl=parent.lookupImpl(ident,rnsym,lookupImports,kind,origin,failures)){
 			if(typeofOperand){
 				if(kind==Lookup.probing) return pdecl; // tentative lookup: no side effects

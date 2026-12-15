@@ -6041,6 +6041,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	}
 	auto fd=new FunctionDef(fdn,params,true,rret,fbdy);
 	foreach(p;constParams) if(p[3]) fd.loweredConstIds.insert(p[0]);
+	foreach(p;allParams) fd.loweredOwnIds.insert(p[1].name.id);
 	fd.attributes[Id.s!"silq-loop"] = LiteralExp.makeString(lowerf(T.stringof[0..$-"Exp".length]));
 	fd.annotation=pure_;
 	visitStm(loop.bdy,(Expression x){ if(auto ce=cast(CallExp)x) if(auto ft=cast(FunTy)ce.e.type) fd.weakenAnnotation(ft.annotation,ce); });
