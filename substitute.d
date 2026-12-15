@@ -1383,6 +1383,7 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			nd.scope_=mapScopeOfDecl(d.scope_);
 			nd.vtype=vd.vtype?(vd.vtype.isSemEvaluated()?shareTy(vd.vtype):rescopeCopy(useSubstitute(vd.vtype,bctx))):null;
 			nd.dtype=vd.dtype?(vd.dtype.isSemEvaluated()?shareTy(vd.dtype):rescopeCopy(useSubstitute(vd.dtype,bctx))):null;
+			if(auto kv=knownValueOf(vd)) nd.knownValue=kv.isSemEvaluated()?shareTy(kv):rescopeCopy(useSubstitute(kv,bctx)); // (the known value of the version, with the twins of the variables that it mentions: the canonical source of a twin is the original declaration, whose scope is not related to the scopes of the twins, see `knownValueOf`)
 			return nd;
 		}
 		if(auto pe=bctx.subst.getPtr(d.getId)){
