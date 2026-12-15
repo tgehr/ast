@@ -1383,10 +1383,13 @@ class Identifier: Expression{
 	}
 	override Identifier copyImpl(CopyArgs args){
 		Identifier r;
+		static if(language==silq) bool keeps=keepsMeaning&&!args.preserveSemantic&&!args.isBound(meaning);
+		else enum keeps=false;
 		bool resetName(){
 			if(!meaning||!meaning.name||!meaning.name.name.length) return false;
 			if(args.preserveSemantic) return false;
 			if(args.preserveMeanings&&!args.isBound(meaning)) return false; // (a bound meaning is looked up again by name)
+			if(keeps) return false;
 			return true;
 		}
 		if(resetName())
@@ -1412,10 +1415,14 @@ class Identifier: Expression{
 			}
 			if(args.mapScope) r.scope_=args.mapScope(r.scope_);
 		}else{
-			if(args.preserveMeanings&&!args.isBound(meaning)){
+			if(args.preserveMeanings&&!args.isBound(meaning)||keeps){
 				r.meaning=meaning;
 				r.scope_=scope_; // TODO: make unnecessary
 				r.opaqueTypeVariable=opaqueTypeVariable;
+			}
+			static if(language==silq){
+				r.keepsMeaning=keeps;
+				if(!r.meaning) r.copiedMeaning=meaning?meaning:copiedMeaning;
 			}
 			static if(language==silq){
 				r.outerWanted=outerWanted;
@@ -1435,6 +1442,8 @@ class Identifier: Expression{
 	bool isTemporary=false; // introduced by the compiler for an intermediate value
 	static if(language==silq) bool loopArgument=false; // (moved to the function of a loop of `--remove-loops`: the analysis of the loop checked its accesses of the components that the conditions around it read, see `Scope.consume`)
 	static if(language==silq) bool componentCapture=false; // (the aggregate of a component that a closure accesses while other components of it are being replaced: the closure captures it, see `ast.semantic_.captureComponentAggregate`)
+	static if(language==silq) Declaration copiedMeaning; // (of the analyzed identifier of which this one is a copy without the meaning, see `copyImpl`, e.g., for the copies that the lowerings of loops analyze, which keep it where the name denotes another variable there, see `ast.looplowering.restoreShadowedMeanings`)
+	static if(language==silq) bool keepsMeaning=false; // (the copies of the identifier keep its meaning, e.g., of one whose meaning `ast.looplowering.restoreShadowedMeanings` restored, also in the copies for the analyses of the function of the loop again)
 	override string toString(){
 		if(auto initializer=temporaryInitializer()) return _brk(initializer);
 		static if(language==silq) return _brk((moved?"move(":"")~(classical?"!":"")~name~(moved?")":""));

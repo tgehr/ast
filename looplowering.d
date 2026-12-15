@@ -263,6 +263,78 @@ private bool whileStopsEarly(Expression e){ // (a `while` loop in `e`)
 	});
 	return r;
 }
+static if(language==silq)
+private void restoreShadowedMeanings(T)(Expression e,T loop,ref FixedPointIterState state,Scope sc,SetX!Declaration paramSources=SetX!Declaration.init){ // (the copies of the analyzed code and types of `loop` that `e` analyzes, see `Identifier.copiedMeaning`, keep the meanings of their identifiers that are variables from before the loop, which the function of the lowered loop does not take as parameters, whose names denote other variables at the loop or which the code of the loop declares, e.g., of the type parameter `n` in the type argument `dup[𝔹^n](x)` that the analysis inferred for `dup(x)` with `x:𝔹^n` after `n:=1;`; outside of the function of a lowered loop, where `e` analyzes the copies in place of the loop, also those that the function in which the loop is captures, e.g., `n` in `f[n:!ℕ](x:𝔹^n)`, which are not mentions of the code, see `Scope.checkCaptureRedefinition`; the others are looked up by their names, as in the code of the loop)
+	SetX!Id loopNames; // (an over-approximation of the names that the code of the loop declares)
+	static if(is(T==ForExp)) loopNames.insert(loop.var.id);
+	void declared(Expression z){ // (the variables that the left-hand side `z` of a definition declares, not the ones that it only reads, e.g., `f` in `f(x):=y`, whose meaning, a variable that the function of the loop captures, is looked up)
+		if(auto id=cast(Identifier)z){ loopNames.insert(id.id); loopNames.insert(varName(id)); }
+		else if(auto tae=cast(TypeAnnotationExp)z) declared(tae.e);
+		else if(auto ce=cast(CallExp)z) declared(ce.arg);
+		else if(auto tpl=cast(TupleExp)z) foreach(c;tpl.e) declared(c);
+		else if(auto vec=cast(VectorExp)z) foreach(c;vec.e) declared(c);
+		else if(auto cat=cast(CatExp)z){ declared(cat.e1); declared(cat.e2); }
+		else visitStm(z,(Expression w){ if(auto id=cast(Identifier)w){ loopNames.insert(id.id); loopNames.insert(varName(id)); } });
+	}
+	void collect(Expression x){
+		visitStm(x,(Expression y){
+			if(auto de=cast(DefineExp)y) declared(de.e1);
+			if(auto fe=cast(ForExp)y) loopNames.insert(fe.var.id);
+		});
+	}
+	collect(loop.bdy);
+	static if(is(T==WhileExp)||is(T==DoWhileExp)) collect(loop.cond);
+	static if(is(T==DoWhileExp)) collect(loop.reset);
+	Declaration atLoop(Id id,bool rnsym){ // (the variable of the name or the renamed identifier `id` before the loop)
+		auto r=state.origStateSnapshot.entry(id,rnsym);
+		if(!r) if(auto psc=sc.parentScope()) r=psc.lookup(mk!Identifier(loop.loc,id),rnsym,true,Lookup.probing,null);
+		return r&&!cast(DeadDecl)r?r:null;
+	}
+	auto efd=sc.getFunction();
+	bool keepsImpl(Declaration d,bool inLoopFunction){
+		if(!d.name||d.isToplevelDeclaration()) return false;
+		if(inLoopFunction&&d.canonicalSource in paramSources) return false; // (a variable of the loop, which the function takes as a parameter of its name)
+		if(atLoop(d.getId,true) !is d) return false; // (not a variable before the loop, e.g., one of its body, which the analysis of the copy declares again, or a version of a variable of the loop of another analysis, e.g., of an enclosing loop)
+		if(!inLoopFunction&&efd&&d.scope_&&d.scope_.getFunction() !is efd) return true;
+		if(d.name.id in loopNames) return true;
+		auto cur=atLoop(d.name.id,false);
+		return !cur||cur.canonicalSource !is d.canonicalSource;
+	}
+	bool[const(void)*][2] known;
+	bool keeps(Declaration d,bool inLoopFunction){
+		if(auto k=cast(const(void)*)d in known[inLoopFunction]) return *k;
+		return known[inLoopFunction][cast(const(void)*)d]=keepsImpl(d,inLoopFunction);
+	}
+	void visit(Expression x,bool inLoopFunction){
+		if(!x) return;
+		if(auto id=cast(Identifier)x){
+			if(!id.meaning&&id.copiedMeaning&&keeps(id.copiedMeaning,inLoopFunction)){
+				id.meaning=id.copiedMeaning;
+				id.keepsMeaning=true;
+			}
+			return;
+		}
+		if(auto fd=cast(FunctionDef)x){
+			inLoopFunction|=fd.lowersLoop;
+			foreach(p;fd.params) visit(p.dtype,inLoopFunction);
+			visit(fd.rret,inLoopFunction);
+			visit(fd.body_,inLoopFunction);
+			return;
+		}
+		if(auto fe=cast(ForExp)x){
+			if(auto r=fe.aggr.isRange){
+				visit(r.left,inLoopFunction);
+				visit(r.step,inLoopFunction);
+				visit(r.right,inLoopFunction);
+			}else if(auto c=fe.aggr.isContainer) visit(c.e,inLoopFunction);
+			visit(fe.bdy,inLoopFunction);
+			return;
+		}
+		foreach(c;x.components) visit(c,inLoopFunction);
+	}
+	visit(e,false);
+}
+
 Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFlags flags){
 	static if(is(T==ForExp)){
 		auto range=loop.aggr.isRange;
@@ -2576,6 +2648,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	auto cont=hasQuantumReturn&&!isEmpty(loop)?sc.loopContinuation.take(loop,true):null; // (not after a loop that does not exit normally, see `lowerLoop`)
 	stmts~=cont;
 	auto split=mk!CompoundExp(loc,stmts);
+	static if(language==silq) restoreShadowedMeanings(split,loop,state,sc);
 	auto before=sc.rnsymtab.dup;
 	scope(success) linkLoweredVariables(sc,before);
 	restoreBeforeLoop(loop,state,sc);
@@ -4477,6 +4550,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		stmts~=define(mkId(r[0]),value.copy(rargs));
 	}
 	auto lowered=mk!CompoundExp(loc,stmts);
+	static if(language==silq) restoreShadowedMeanings(lowered,loop,state,sc);
 	auto before=sc.rnsymtab.dup;
 	scope(success) linkLoweredVariables(sc,before);
 	restoreBeforeLoop(loop,state,sc);
@@ -5155,6 +5229,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 		Expression.CopyArgs dargs;
 		lowered=at(new CompoundExp([cast(Expression)at(new IteExp(runs.copy(dargs),lowered,null))]));
 	}
+	static if(language==silq) restoreShadowedMeanings(lowered,loop,state,sc);
 	auto before=sc.rnsymtab.dup;
 	scope(success) linkLoweredVariables(sc,before);
 	restoreBeforeLoop(loop,state,sc);
@@ -5864,6 +5939,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			stmts=[cast(Expression)numDef]~stmts;
 		}
 		auto lowered=mk!CompoundExp(loop.loc,stmts);
+		static if(language==silq){
+			SetX!Declaration paramSources;
+			foreach(p;allParams) if(p[1]) paramSources.insert(p[1].canonicalSource);
+			restoreShadowedMeanings(lowered,loop,state,sc,paramSources);
+		}
 		auto before=sc.rnsymtab.dup;
 		scope(success) linkLoweredVariables(sc,before);
 		restoreBeforeLoop(loop,state,sc);
