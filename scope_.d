@@ -420,7 +420,10 @@ abstract class Scope{
 		if(!fd||!decl.name||!fd.fscope_||cast(Parameter)decl) return true;
 		if(Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes) return true;
 		bool inBody(Identifier id){
-			return fd.body_&&fd.body_.blscope_&&id.scope_&&id.scope_.isNestedIn(fd.body_.blscope_);
+			if(!fd.body_||!fd.body_.blscope_||!id.scope_||!id.scope_.isNestedIn(fd.body_.blscope_)) return false;
+			for(auto f=id.scope_.getFunction();f&&f !is fd;f=f.scope_?f.scope_.getFunction():null) // (not the mentions of the functions of lowered loops in the body: of the types of their parameters, of the type arguments that the analysis inferred in the code that they analyze again, of their recursive calls, and of that code, whose mentions the analysis of the loop itself counts, e.g., `n` for `x:𝔹^n` in `repeat 2 { y:=dup(x); forget(y); }` before `n:=1;` in `f[n:!ℕ](x:𝔹^n)`, which the normal mode accepts)
+				if(f.lowersLoop) return false;
+			return true;
 		}
 		foreach(capture,allIds;fd.captures){
 			if(!capture.name||capture.name.id!=decl.name.id) continue;
