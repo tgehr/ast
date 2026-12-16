@@ -2414,16 +2414,31 @@ class CallExp: Expression{
 }
 
 Expression typeAliasBody(FunctionDef fd){ // (the type that a call of `fd` stands for, with its parameters, if `fd` is a simple parameterized type alias: its classical parameters determine the type that its body returns, it captures nothing, and the unfolding of the aliases that the type mentions terminates; otherwise `null`)
+	static FunctionDef[] mentioned(Expression e){ // (the functions that `e` mentions, also through the values of top-level variables, e.g., `foo` for `__afoo()` after `__afoo:=foo;`, as for `valueAliasBody`)
+		FunctionDef[] r;
+		Declaration[] seen;
+		void rec(Expression e){
+			foreach(x;e.freeVars){
+				auto d=x.meaning;
+				if(!d||seen.canFind!((a,b)=>a is b)(d)) continue;
+				seen~=d;
+				if(auto g=cast(FunctionDef)d) r~=g;
+				else if(auto vd=cast(VarDecl)d) if(vd.isToplevelDeclaration()&&vd.initializer&&vd.initializer.isSemCompleted()) rec(vd.initializer);
+			}
+		}
+		rec(e);
+		return r;
+	}
 	static bool recursive(FunctionDef fd,FunctionDef[] path){
 		if(path.canFind!((a,b)=>a is b)(fd)) return true;
 		auto body_=typeAliasCandidate(fd);
 		if(!body_) return false;
-		foreach(x;body_.freeVars) if(auto g=cast(FunctionDef)x.meaning) if(recursive(g,path~fd)) return true;
+		foreach(g;mentioned(body_)) if(recursive(g,path~fd)) return true;
 		return false;
 	}
 	auto body_=typeAliasCandidate(fd);
 	if(!body_) return null;
-	foreach(x;body_.freeVars) if(auto g=cast(FunctionDef)x.meaning) if(recursive(g,[fd])) return null;
+	foreach(g;mentioned(body_)) if(recursive(g,[fd])) return null;
 	return body_;
 }
 private Expression typeAliasCandidate(FunctionDef fd){ // (the type that the body of `fd` returns, if its classical parameters determine it and it captures nothing, see `typeAliasBody`)
