@@ -339,7 +339,7 @@ bool annotationMismatch(FunctionDef fd){ // (once the types that the value of th
 	if(!fd.isSemError()){ // (e.g., the value of the annotation is smaller with a smaller return type)
 		fd.scope_.error("unable to determine return type for function",fd.loc);
 		fd.scope_.note(format("the return type annotation evaluates to `%s` for the return type `%s`",fd.annotationValue,inferred),fd.rret.loc);
-		fd.setSemError();
+		fd.setSemForceError(); // (the analysis completed)
 	}
 	return true;
 }
