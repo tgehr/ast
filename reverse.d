@@ -1481,6 +1481,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 			sc.error(format("reversal of change of classical parameter `%s` that is not returned not supported yet",n),s.empty?fd.loc:s.front.loc);
 			enforce(0,text("errors while reversing function"));
 		}
+		if(sc.handler.nerrors!=nerrors) enforce(0,text("errors while reversing function")); // (the reversal of a statement is not supported: the analysis of the reversed function would only report the uses of what it then does not define, e.g., `v` for `y:=(λ()⇒move(v))();`)
 		static if(language==silq) auto copies=copiesOf(rev,copied.map!(n=>cast(Id[2])[n,n]).array,excludedCopied,fd.loc,result.fscope_); // (an excluded one is reversed in place from the version that the reversal receives)
 		else Expression[] copies=[];
 		body_.s=mergeCompound((constUnpack?[constUnpack]:[])~copies~rev.s)~[argRet];
@@ -4156,6 +4157,13 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		auto res=e.copy();
 		res.setSemError();
 		return res;
+	}
+	static if(language==silq) if(!cast(FunctionDef)e) foreach(x;e.subexpressions) if(auto le=cast(LambdaExp)x){ // (as for a local function, see below, e.g., `y:=(λ()⇒move(v))();`)
+		auto captureAnnotation=le.fd.ftype?le.fd.ftype.captureAnnotation:le.fd.getCaptureAnnotation();
+		if(captureAnnotation>CaptureAnnotation.const_){
+			sc.error("reversal of `moved` quantum variable capturing not supported yet",le.loc);
+			return error();
+		}
 	}
 	if(auto ce=cast(CallExp)e){
 		if(string prim=isPrimitiveCall(ce)){
