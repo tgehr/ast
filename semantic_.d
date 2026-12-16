@@ -11471,6 +11471,12 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 		id.implicitDup=!id.constLookup&&(id.meaning.isConst||!id.byRef&&(id.implicitDup||sc.canForget(id.meaning,true))); // TODO: last-use analysis
 		static if(language==silq) if(id.moved) id.implicitDup=false;
 	}
+	static if(language==silq) bool consumedCapture(){ // (a consumed variable from outside of the function, which the lookup by its renamed identifier finds)
+		auto meaning=id.meaning,fun=sc.getFunction();
+		if(!meaning.scope_||meaning.isToplevelDeclaration()||!fun||!fun.fscope_||meaning.scope_.isNestedIn(fun.fscope_)) return false;
+		auto probe=mk!Identifier(id.loc,meaning.getId);
+		return sc.lookup(probe,true,false,Lookup.probing,null) is meaning;
+	}
 	bool inOwnParameterTypes(){ // (the type of the function is not known yet)
 		auto fd=cast(FunctionDef)id.meaning;
 		if(!fd||!fd.declaringParameters) return false;
@@ -11536,7 +11542,18 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 		}
 		setConstResult(id,context);
 		setImplicitDup();
-		if(sc) sc.recordAccess(id,id.meaning);
+		static if(language==silq) bool captured=sc&&!id.constLookup&&!id.implicitDup&&consumedCapture();
+		else enum captured=false;
+		if(captured){ // (as by a lookup, which captures it, e.g., `go` of `move(go)` in a function nested in `go`, whose copy keeps the meaning, see `LetExp.copyImpl`)
+			id.id=id.meaning.getId;
+			DeadDecl[] failures;
+			auto meaning=sc.lookup(id,true,false,Lookup.consuming,&failures);
+			if(!meaning){
+				undefinedIdentifierError(id,failures,sc);
+				return id;
+			}
+			id.meaning=meaning;
+		}else if(sc) sc.recordAccess(id,id.meaning);
 		static if(language==silq) if(sc&&context.inType) sc.captureTypeDependencies(id); // (e.g., a copy of a type that keeps its meaning in a lowered loop, see `loopParams`)
 	}
 	id.id=id.meaning.getId;

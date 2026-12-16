@@ -1282,7 +1282,6 @@ FunctionDef substituteFunctionDefImpl(FunctionDef fd,ref BlockSubst ctx,bool bin
 		}
 	}
 	rescopeTwin(r,fd,bctx);
-	computeCapturesFromBody(r);
 	ctx.changed=true;
 	return r;
 }
@@ -1730,6 +1729,7 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			}
 		}
 	}
+	if(r) computeCapturesFromBody(r); // (first: the recursive references of the nested functions capture its captures)
 	foreach_reverse(nfd;nestedTwins) computeCapturesFromBody(nfd);
 	// give twin scopes their own last-use state (hqir re-analyzes lowered
 	// fragments against them)
@@ -1843,16 +1843,33 @@ void computeCapturesFromBody(FunctionDef fd){
 	fd.captures=typeof(fd.captures).init;
 	if(!fd.body_) return;
 	bool local(Declaration d){ return d&&d.scope_&&fd.fscope_&&d.scope_.isNestedIn(fd.fscope_); }
-	functionDefFreeVarsImpl(fd,(id){
-		if(id.lazyCapture) return 0;
-		auto m=id.meaning;
-		if(m is fd||m&&m.isSplitFrom(fd)) return 0;
+	void capture(Declaration m,Identifier id){
 		while(local(m)&&(m.splitFrom||m.mergedFrom.length)) m=m.splitFrom?m.splitFrom:m.mergedFrom[0]; // (a version of a captured variable within the function, e.g., in a twin)
-		if(local(m)) return 0;
+		if(local(m)) return;
 		if(m&&m.scope_&&m.scope_.getFunction()){
 			if(m !in fd.captures) fd.capturedDecls~=m;
 			fd.captures[m]~=id;
 		}
+	}
+	functionDefFreeVarsImpl(fd,(id){
+		auto m=id.meaning;
+		if(m is fd||m&&m.isSplitFrom(fd)) return 0;
+		static if(language==silq) if(auto mfd=cast(FunctionDef)m) if(mfd.fscope_&&fd.fscope_&&fd.fscope_.isNestedIn(mfd.fscope_)){ // (a recursive reference from a nested function, e.g., in a twin: as in the original, see `Scope.addCapture`, the nested function captures what the enclosing one captures, from which the reference makes its closure)
+			id.lazyCapture=true;
+			foreach(d;mfd.capturedDecls){
+				auto recapture=new Identifier(d.getId);
+				recapture.loc=id.loc;
+				recapture.meaning=d;
+				recapture.scope_=id.scope_;
+				recapture.constLookup=true;
+				recapture.type=recapture.typeFromMeaning;
+				if(recapture.type&&recapture.type.isSemEvaluated()) recapture.setSemCompleted();
+				capture(d,recapture);
+			}
+			return 0;
+		}
+		if(id.lazyCapture) return 0;
+		capture(m,id);
 		return 0;
 	});
 }
