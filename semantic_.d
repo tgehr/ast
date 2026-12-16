@@ -10975,6 +10975,10 @@ void walkIdentifiers(Expression x,scope void delegate(Identifier) dg,bool renami
 	}
 	if(auto fe=cast(ForExp)x){ walkIdentifiers(fe.var,dg,renaming,skip); walkIdentifiers(fe.pattern,dg,renaming,skip); }
 	if(auto we=cast(WithExp)x) walkIdentifiers(we.itrans,dg,renaming,skip);
+	if(auto le=cast(LetExp)x){ // (also the definition and the result of a `let` expression that forwards a value, which are not its components, e.g., `j` in `let { j:=e; } in j`)
+		walkIdentifiers(le.s,dg,renaming,skip);
+		return walkIdentifiers(le.e,dg,renaming,skip);
+	}
 	foreach(c;x.components) walkIdentifiers(c,dg,renaming,skip);
 }
 
