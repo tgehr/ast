@@ -3863,8 +3863,12 @@ class LetExp: Expression{
 		if(!ctx.stmtsEquals(s.s,r.s.s)) return false;
 		if(s.blscope_&&r.s.blscope_){ // (the versions of the block that no statement declares, which each analysis declares anew, e.g., after a conditional whose branches both abort, `if false { x:=n; } else { x:=(n,)[1]; }`, also where the result mentions them within a nested expression, e.g., `let { a:=dup(x); } in a`)
 			Declaration[] ownA,ownB;
-			foreach(id;e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is s.blscope_&&!ctx.isBound(d)&&!ownA.canFind(d)) ownA~=d; // (also of its splits, e.g., into the block of the result)
-			foreach(id;r.e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is r.s.blscope_&&!ctx.isBound(d)&&!ownB.canFind(d)) ownB~=d;
+			static bool ofBlock(Declaration m,Scope bls){ // (also a split, e.g., into the block of the result; also a version of the block whose canonical source is not, e.g., in a copy of the type of a call for a `const` definition)
+				for(;m;m=m.splitFrom) if(m.scope_ is bls) return true;
+				return false;
+			}
+			foreach(id;e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if((d.scope_ is s.blscope_||ofBlock(id.meaning,s.blscope_))&&!ctx.isBound(d)&&!ownA.canFind(d)) ownA~=d;
+			foreach(id;r.e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if((d.scope_ is r.s.blscope_||ofBlock(id.meaning,r.s.blscope_))&&!ctx.isBound(d)&&!ownB.canFind(d)) ownB~=d;
 			void pair(Id delegate(Declaration) key){ // (the ones whose keys are unique on both sides)
 				SetX!Id ambiguous;
 				MapX!(Id,Declaration) keyed(Declaration[] own){
