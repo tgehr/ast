@@ -3645,6 +3645,8 @@ class LetExp: Expression{
 	Expression e;
 	bool analyzed=false; // (a copy of an analyzed `let` expression renames its variables whose names are taken where it is analyzed again)
 	bool reanalyzing=false; // (a substituted copy of it is being analyzed again, see `ast.substitute.rescopeLet`)
+	LetExp original_; // (of a copy, also of a substituted one: the `let` expression of the source, see `ast.semantic_.generalLetExpSemantic`)
+	@property LetExp original(){ return original_?original_:this; }
 	private static void scopeOpenings(Expression x,scope void delegate(OpenExp) dg){ // (the openings that declare witnesses where `x` is, see `evalImpl`, not those within nested `let` expressions and functions, whose blocks bind them)
 		if(cast(LetExp)x||cast(LambdaExp)x||cast(FunctionDef)x) return;
 		if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnesses.length) dg(oe);
@@ -3766,6 +3768,7 @@ class LetExp: Expression{
 		}
 		auto r=new LetExp(ns,ne);
 		r.analyzed=analyzed;
+		r.original_=original;
 		return r;
 	}
 	Expression isForward(bool allowForgets=false){
@@ -3835,6 +3838,7 @@ class LetExp: Expression{
 		auto ne=substituteLValue(e,ctx);
 		if(ns is s&&ne is e&&!ctx.changed) return this;
 		auto r=mk!LetExp(loc,ns,ne);
+		r.original_=original;
 		return r;
 	}
 	Expression forwardedValue(){ // (the value of `let { v:=e; } in v`, also of an analyzed one, which declares `v` in its block)
@@ -4109,6 +4113,7 @@ class LetExp: Expression{
 			auto ne=e.eval().getClassical();
 			if(!ne) return null;
 			auto r=mk!LetExp(loc,s,ne);
+			r.original_=original;
 			r.type=getClassicalTy(type);
 			r.setSemEvaluated();
 			return r;

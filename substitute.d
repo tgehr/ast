@@ -115,6 +115,7 @@ Expression ttTransitionLet(LetExp le,MapSX!(Id,Expression) subst,TypeTransition*
 	auto ns=substituteBlockCompound(le.s,ctx);
 	auto ne=substituteLValue(le.e,ctx);
 	auto r=mk!LetExp(le.loc,ns,ne);
+	r.original_=le.original;
 	if(le.isSemError()) r.sstate=SemState.error;
 	else if(le.isSemCompleted()){
 		r.type=le.type?le.type.substitute(subst,tt):null;
@@ -800,6 +801,7 @@ private Expression substLhs(LetExp le,ref BlockSubst ctx){
 	if(nctx.changed) ctx.changed=true;
 	if(ns is le.s&&ne is le.e) return le;
 	auto r=new LetExp(ns,ne);
+	r.original_=le.original;
 	return finishStatement(r,le,ctx);
 }
 private Expression substLhs(T)(T e,ref BlockSubst ctx) if(isOneOf!(T,genericLhsTypes)){

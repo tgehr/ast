@@ -11046,12 +11046,22 @@ Expression expressionSemanticImpl(LetExp le,ExpSemContext context){
 Expression generalLetExpSemantic(LetExp le,ExpSemContext context){
 	auto sc=context.sc, inType=context.inType;
 	StmFlags flags;
+	for(Scope s=sc;s;s=s.parentScope()){ // (a copy of a `let` expression that its own analysis reaches again, e.g., through the inferred type argument of the `dup` of `const w:=k[1];` in `def k[m:!ℕ](x:!𝔹^(let { const w:=k[1]; } in m))⇒x;`, whose type contains it)
+		auto bs=cast(BlockScope)s;
+		if(!bs||!bs.letExp||bs.letExp.original !is le.original) continue;
+		sc.error("type depends on itself",le.loc);
+		le.setSemError();
+		return le;
+	}
 	if(!le.s.blscope_){
 		static if(language==silq) auto restriction_=inType?Annotation.qfree:Annotation.none; // (like function calls within types)
 		else auto restriction_=inType?Annotation.pure_:Annotation.none;
 		le.s.blscope_=new BlockScope(sc,restriction_,RestrictionCause(inType?le:null));
 	}
 	le.s.blscope_.isLetBody=true;
+	auto lbs=le.s.blscope_;
+	lbs.letExp=le;
+	scope(exit) lbs.letExp=null; // (only while it is analyzed)
 	static if(language==silq) le.s.blscope_.typeBoundary=inType?context.typeRoot:null;
 	static if(language==silq){
 		Scope.OuterConstRead[] outerConstReads;

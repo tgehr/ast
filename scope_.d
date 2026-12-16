@@ -5554,6 +5554,7 @@ class BlockScope: NestedScope{
 	bool isLoopBody=false;
 	bool isLoopEntry=false; // (merged with the loop body for the state at the start of an iteration: its forgets happen before the loop)
 	bool isLetBody=false;
+	LetExp letExp; // (of a let body: its `let` expression while it is analyzed, see `ast.semantic_.generalLetExpSemantic`)
 	bool isLoopReset=false; // (of a `do`-`while` loop)
 	bool isDoWhileBody=false;
 	bool isDoWhileExit=false; // (the scope of the exit of a `do`-`while` loop, see `statementSemanticImpl(DoWhileExp)`)
