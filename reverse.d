@@ -2459,14 +2459,23 @@ Expression projection(Expression s,Scope sc,Id[] drop=null,Id[] inner=null,Id[] 
 	Expression res;
 	if(headers(s).any!readsDropped) return null;
 	if(auto ite=cast(IteExp)s){
-		if(!ite.cond.type||!ite.cond.type.isClassical()) return null;
-		CompoundExp branch(CompoundExp b){ // (it may read the variables in `drop` that only the other branch changes, e.g., `k` for `if c { k+=1; } else { u+=k; }`)
-			auto changes=changedNames(b);
-			return classicalPart(b,sc,drop.filter!(n=>changes.canFind(n)||usesUp(n,b.s)).array,inner,null,skip,after);
+		if(!ite.cond.type) return null;
+		if(!ite.cond.type.isClassical()){ // (only a branch that aborts on every path changes classical variables of enclosing blocks under quantum control, and it aborts the conditional whatever the condition, as both branches run: the classical part is the one of the first such branch, which aborts as well, e.g., `{ k+=1; assert(false); }` for `if x { k+=1; assert(false); }`)
+			if(classicalEscapingNames(ite).length) return null;
+			auto aborting=only(ite.then,ite.othw).find!(b=>b&&definitelyReturns(b));
+			if(aborting.empty) return null;
+			auto bdy=part(aborting.front);
+			if(!bdy||!definitelyReturns(bdy)) return null;
+			res=bdy;
+		}else{
+			CompoundExp branch(CompoundExp b){ // (it may read the variables in `drop` that only the other branch changes, e.g., `k` for `if c { k+=1; } else { u+=k; }`)
+				auto changes=changedNames(b);
+				return classicalPart(b,sc,drop.filter!(n=>changes.canFind(n)||usesUp(n,b.s)).array,inner,null,skip,after);
+			}
+			auto then=branch(ite.then),othw=ite.othw?branch(ite.othw):null;
+			if(!then||ite.othw&&!othw) return null;
+			res=new IteExp(ite.cond.copy(),then,othw);
 		}
-		auto then=branch(ite.then),othw=ite.othw?branch(ite.othw):null;
-		if(!then||ite.othw&&!othw) return null;
-		res=new IteExp(ite.cond.copy(),then,othw);
 	}else if(auto fe=cast(ForExp)s){
 		auto bdy=part(fe.bdy);
 		if(!bdy||carriedLost(fe.bdy,bdy)) return null;
