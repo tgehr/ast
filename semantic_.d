@@ -5347,6 +5347,11 @@ Expression defineLhsSemanticImpl(IteExp ite,DefineLhsContext context){ // TODO: 
 		ite.setSemError();
 		return ite;
 	}
+	if(!ite.othw){ // (before the scope of the branch, which would stay nested)
+		sc.error("missing else for if expression",ite.loc);
+		ite.setSemError();
+		return ite;
+	}
 	static if(language==silq){
 		auto quantumControl=ite.cond.type&&!ite.cond.type.isClassical();
 		auto restriction_=quantumControl?Annotation.mfree:Annotation.none;
@@ -5366,11 +5371,6 @@ Expression defineLhsSemanticImpl(IteExp ite,DefineLhsContext context){ // TODO: 
 		ite.othw.blscope_.facts=quantumControl?null:branchFacts(ite,false,sc);
 	}
 	ite.then=branchBlockSemanticLhs(ite.then, context, quantumControl);
-	if(!ite.othw){
-		sc.error("missing else for if expression",ite.loc);
-		ite.setSemError();
-		return ite;
-	}
 	ite.othw=branchBlockSemanticLhs(ite.othw, context, quantumControl);
 	propErr(ite.then,ite);
 	propErr(ite.othw,ite);
@@ -10847,6 +10847,12 @@ Expression expressionSemanticImpl(IteExp ite,ExpSemContext context){
 		ite.setSemError();
 		return ite;
 	}
+	if(!ite.othw){ // (before the scope of the branch, which would stay nested: for the error recovery, its expression is analyzed in this scope, e.g., for what it consumes)
+		sc.error("missing else for if expression",ite.loc);
+		ite.then.s[0]=expressionSemantic(ite.then.s[0],context);
+		ite.setSemError();
+		return ite;
+	}
 	static if(language==silq){
 		auto quantumControl=ite.cond.type&&!ite.cond.type.isClassical();
 		auto restriction_=quantumControl?Annotation.mfree:Annotation.none;
@@ -10870,11 +10876,6 @@ Expression expressionSemanticImpl(IteExp ite,ExpSemContext context){
 		auto entryReads=crepls.map!(crepl=>q(crepl.read,crepl.constRead)).array;
 	}
 	ite.then=branchBlockSemantic(ite.then, context, quantumControl);
-	if(!ite.othw){
-		sc.error("missing else for if expression",ite.loc);
-		ite.setSemError();
-		return ite;
-	}
 	static if(language==silq){
 		auto thenReads=crepls.map!(crepl=>q(crepl.read,crepl.constRead)).array;
 		foreach(i,crepl;crepls) crepl.read=entryReads[i][0], crepl.constRead=entryReads[i][1];
