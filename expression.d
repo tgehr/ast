@@ -3858,10 +3858,29 @@ class LetExp: Expression{
 		if(!r) return false;
 		if(!ctx.stmtsEquals(s.s,r.s.s)) return false;
 		if(s.blscope_&&r.s.blscope_){ // (the versions of the block that no statement declares, which each analysis declares anew, e.g., after a conditional whose branches both abort, `if false { x:=n; } else { x:=(n,)[1]; }`, also where the result mentions them within a nested expression, e.g., `let { a:=dup(x); } in a`)
-			MapX!(Id,Declaration) ownA,ownB;
-			foreach(id;e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is s.blscope_&&!ctx.isBound(d)) ownA[d.getId]=d; // (also of its splits, e.g., into the block of the result)
-			foreach(id;r.e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is r.s.blscope_&&!ctx.isBound(d)) ownB[d.getId]=d;
-			foreach(k,a;ownA) if(auto b=ownB.get(k,null)) ctx.bind(a,b);
+			Declaration[] ownA,ownB;
+			foreach(id;e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is s.blscope_&&!ctx.isBound(d)&&!ownA.canFind(d)) ownA~=d; // (also of its splits, e.g., into the block of the result)
+			foreach(id;r.e.freeIdentifiers) if(id.meaning) if(auto d=id.meaning.canonicalSource) if(d.scope_ is r.s.blscope_&&!ctx.isBound(d)&&!ownB.canFind(d)) ownB~=d;
+			void pair(Id delegate(Declaration) key){ // (the ones whose keys are unique on both sides)
+				SetX!Id ambiguous;
+				MapX!(Id,Declaration) keyed(Declaration[] own){
+					MapX!(Id,Declaration) m;
+					foreach(d;own) if(!ctx.isBound(d)){
+						auto k=key(d);
+						if(k in m) ambiguous.insert(k);
+						else m[k]=d;
+					}
+					return m;
+				}
+				auto keyedA=keyed(ownA),keyedB=keyed(ownB);
+				foreach(k,a;keyedA) if(k !in ambiguous) if(auto b=keyedB.get(k,null)) ctx.bind(a,b);
+			}
+			pair(d=>d.getId);
+			pair((Declaration d){ // (by their names without the primes that renamings add, which depend on the analysis, e.g., `x'` and `x''`)
+				auto n=d.getId.str;
+				while(n.length>1&&n[$-1]=='\'') n=n[0..$-1];
+				return Id.intern(n);
+			});
 		}
 		return isEqual(e,r.e,&ctx);
 	}
