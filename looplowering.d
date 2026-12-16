@@ -3977,7 +3977,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			return r;
 		}
 		static if(isDoWhile){
-			Expression[] mkDoWhileLoop(CompoundExp b,CompoundExp rst,Id[] outputs){ // (the reset runs `num` times)
+			Expression[] mkDoWhileLoop(CompoundExp b,CompoundExp rst,Id[] outputs,Id[] witnesses){ // (the reset runs `num` times; `witnesses`: those that the body declares where they are available after the loop)
 				Id[Id] exitNames; // (the other definitions of the body that are available after the loop get fresh names)
 				foreach(d;loop.exitScope.mergedVars) if(d.mergedInto&&d.mergedInto.name&&definedInLoop(d)){
 					auto v=d.mergedInto.name.id;
@@ -3988,6 +3988,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					}
 					exitNames[v]=freshName();
 				}
+				static if(language==silq) foreach(w;witnesses) if(w !in carriedNames&&!outputs.canFind(w)&&w !in exitNames) exitNames[w]=freshWitnessName(w); // (also those that the original loop declares only within a nested block, e.g., `n₍₄₎` for `do{ if true { v:=x coerce 𝔹[]; } else { v:=x coerce 𝔹[]; } x:=v coerce 𝔹×𝔹; }while …;`, as the recomputations run that branch instead of the conditional, see `diverging`: each of them declares it after its loop)
 				foreach(v;sorted(bodyDefs)) if(v !in carriedNames&&!outputs.canFind(v)&&v !in exitNames&&v !in loopVarNames) exitNames[v]=freshName(); // (also those that are not available after the loop, e.g., `x` for `x:=vector(m+j,1:𝔹); t:=dup(x); w:=measure(x);`: the main loop defines it as well, and the definition in the body of the recomputation, which is nested, cannot redefine it)
 				auto c=freshName();
 				rst.s=inc(c)~rst.s;
@@ -4373,6 +4374,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					case K.ite:{
 						auto ite=cast(IteExp)n.e;
 						if(auto dv=diverging(n)){
+							static if(language==silq) if(auto bs=cast(BlockScope)(dv==1?ite.othw:ite.then).blscope_) foreach(mw;bs.mergeWitnesses) if(auto id=cast(Identifier)mw[1]) if(id.meaning&&id.meaning.name&&isUnionWitness(id.meaning)) names[id.meaning.name.id]=mw[0].getId; // (the witnesses of the branch get the names of those that the merge declares for them, which the code after the conditional mentions, e.g., `n₍₆₎` for `n₍₄₎` in `do{ if true { v:=bits(m+j) as 𝔹[]; } else { … } y:=dup(v); … }`, where `y:=dup[𝔹^n₍₆₎](v)`)
 							r~=emitS(dv==1?n.b:n.a,names);
 							break;
 						}
@@ -4482,13 +4484,14 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		static if(isDoWhile){
 			Id[Id] after;
 			auto sbdy=emitS(body_,renames[si],&after);
+			auto bodyWitnesses=sorted(declaredWitnesses); // (not those of the reset, which do not run after the last iteration)
 			auto srst=emitS(reset_,after);
 			if(sbdy.length||srst.length){
 				srst~=stateTypes();
 				foreach(c;counters) stmts~=define(mkId(c),zero());
 				auto b=block(sbdy),rs=block(srst);
 				b.loc=loop.bdy.loc;
-				stmts~=mkDoWhileLoop(b,rs,classExits[sl.cls]);
+				stmts~=mkDoWhileLoop(b,rs,classExits[sl.cls],bodyWitnesses);
 			}
 		}else{
 			auto sbdy=emitS(body_,renames[si]);
@@ -6310,9 +6313,9 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 					continue;
 				}
 				static if(language==silq) foreach(x;value.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnessNames.length&&oe.witnessNames.all!(w=>exitLocals.any!(e=>e[0].id==w))) oe.declares=false; // (the call declares the witnesses of the values that the definition opens in the last iteration, with which the replay opens them, see `ast.semantic_.openWithKnownWitnesses`)
-				static if(language==silq) if(auto de=r[2]) if(de.witnesses.length&&de.witnesses.all!(w=>exitLocals.any!(e=>e[0].id==w.getId))){ // (as the value of a definition that opens it, e.g., `x:=bits(m+j) as 𝔹[]`, whose witness the other replays mention, e.g., `y:=dup[𝔹^n₍₃₃₎](x)`)
+				static if(language==silq) if(auto de=r[2]) if(auto ws=de.witnesses.map!(w=>mergedWitness(loop.bdy,de,w)).array) if(ws.all!(w=>exitLocals.any!(e=>e[0].id==w.getId))){ // (as the value of a definition that opens it, e.g., `x:=bits(m+j) as 𝔹[]`, whose witness the other replays mention, e.g., `y:=dup[𝔹^n₍₃₃₎](x)`; for a definition in a branch whose other branch diverges, see `ExitDefinitions.continuing`, the witness that the merge declares for its witness, e.g., `n₍₆₎` for `n₍₄₎` in `if true { v:=bits(m+j) as 𝔹[]; } else { … }`)
 					auto oe=mk!OpenExp(value.loc,value);
-					oe.witnessNames=de.witnesses.map!(w=>w.getId).array;
+					oe.witnessNames=ws.map!(w=>w.getId).array;
 					oe.openedArray=!!cast(ArrayTy)de.opened[de.witnesses.length-1];
 					oe.declares=false;
 					value=oe;
@@ -8141,6 +8144,34 @@ Expression erpJoinPoint(Expression s,Expression[] rest,ERPVar[] vars,out Express
 	auto ret=mk!ReturnExp(s.loc,call);
 	tail=[ret];
 	return fd;
+}
+static if(language==silq)
+Declaration mergedWitness(IteExp ite,Declaration w){ // (the witness that the merge of `ite` declares for the witness `w` of one of its branches, which has the value of `w` there, e.g., `n₍₆₎` for `n₍₄₎` in `if true { v:=x coerce 𝔹[]; } else { v:=x coerce 𝔹[]; }`, see `ast.scope_.Scope.mergeWitnesses`, or `null`)
+	foreach(b;only(ite.then,ite.othw)) if(b) if(auto bs=cast(BlockScope)b.blscope_)
+		foreach(mw;bs.mergeWitnesses) if(auto id=cast(Identifier)mw[1]) if(id.meaning is w) return mw[0];
+	return null;
+}
+static if(language==silq)
+Declaration mergedWitness(Expression root,Expression stm,Declaration w){ // (the witness that the merges of the conditionals in `root` around the statement `stm` declare for its witness `w`, or `w`)
+	IteExp[] path;
+	bool find(Expression e){
+		if(e is stm) return true;
+		if(auto ite=cast(IteExp)e){
+			path~=ite;
+			if(find(ite.then)||ite.othw&&find(ite.othw)) return true;
+			path=path[0..$-1];
+			return false;
+		}
+		if(auto ce=cast(CompoundExp)e) return ce.s.any!find;
+		return false;
+	}
+	if(!find(root)) return w;
+	foreach_reverse(ite;path){
+		auto mw=mergedWitness(ite,w);
+		if(!mw) break;
+		w=mw;
+	}
+	return w;
 }
 // syntactic check whether a statement always ends in a `return` (or does not complete otherwise, e.g., `assert(false)`)
 bool endsWithReturn(Expression e){
