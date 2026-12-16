@@ -3679,7 +3679,11 @@ abstract class Scope{
 				//dependencies.replace(sym,var); // reverse-inherit dependencies
 				pushUp(nestedControlDependency,sym); // TODO: needed?
 				auto dep=getDependency(sym);
-				dep.joinWith(nestedControlDependency);
+				static if(language==silq){
+					auto bs0=cast(BlockScope)scopes[0];
+					auto kept=quantumControl&&scopes.length==1&&bs0&&passesThrough(bs0)&&sym.getId in bs0.keptValues; // (the only branch that reaches the merge keeps the version from before the conditional, which the code generator does not split, see `passesThrough`: it does not depend on the condition, e.g., `j` for `if x { y:=X(y); } else { j-=2; assert(false); }`)
+				}else enum kept=false;
+				if(!kept) dep.joinWith(nestedControlDependency);
 				addDependency(var,dep);
 				if(scopes.length==1&&!loweredReturns&&!uncontinued||sym.getId in eagerIds) continueDependencies(sym,var); // (the only branch that reaches the merge, e.g., `o` in `o:=dup(x); if n>0 { assert(false); } forget(o);`, or values computed from it depend on the merged version, see `eagerIds`)
 				else if(keptContinuation(scopes[0],sym,dependencies)) continueDependencies(sym,var);
