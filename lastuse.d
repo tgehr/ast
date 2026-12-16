@@ -1405,13 +1405,14 @@ final class LastUse{
 				foreach(i,nsc;nestedScopes){
 					auto cdecl=versionIn(decl,nestedScopes[i]);
 					//imported!"util.io".writeln("MERGED FROM: ",nsc.lastUses.here(cdecl)," ",decl.mergedFrom," ",nsc.lastUses.lastUses," ",nsc.lastUses.here(decl));
-					assert(nsc.lastUses.canForget(cdecl,false,false));
+					auto forgettable=nsc.lastUses.canForget(cdecl,false,false);
+					assert(forgettable||nsc.handler.nerrors); // (error recovery: the versions of a merge of branches with errors, e.g., one whose implicit `dup` in a branch the consumption of the merged version cancels, see `consume`, after the branch failed to consume another variable)
 					auto declBefore=decl;
 					if(!use){
 						if(auto lu=nsc.lastUses.get(cdecl,true))
 							use=lu.use;
 					}
-					nsc.lastUses.forget(cdecl,false);
+					if(forgettable) nsc.lastUses.forget(cdecl,false);
 					//imported!"util.io".writeln("AFTER FORGET: ",declBefore," ",decl," ",declBefore is decl," ",decl.splitInto);
 					if(nsc.mergedVars.any!(d=>d.mergedInto is decl))
 						nsc.mergedVars=nsc.mergedVars.filter!(d=>d.mergedInto !is decl).array; // TODO: make more efficient
