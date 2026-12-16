@@ -6457,6 +6457,17 @@ private void copyChangedCaptures(CompoundExp orig,CompoundExp cpy,ref SetX!Id ca
 		if(auto tae=cast(TypeAnnotationExp)lhs) return targets(tae.e,dg);
 		if(auto id=cast(Identifier)componentRoot(lhs)) dg(id);
 	}
+	static void visitDeep(Expression e,Id v,scope void delegate(Expression) dg){ // (as `visitStm`, also in the nested functions that do not have a parameter called `v`: in their parameter types, return types and bodies)
+		visitStm(e,(Expression x){
+			dg(x);
+			FunctionDef fd=cast(FunctionDef)x;
+			if(auto le=cast(LambdaExp)x) fd=le.fd;
+			if(!fd||fd.params.any!(p=>p.name&&p.name.id==v)) return;
+			foreach(p;fd.params) if(p.dtype) visitDeep(p.dtype,v,dg);
+			if(fd.rret) visitDeep(fd.rret,v,dg);
+			if(fd.body_) visitDeep(fd.body_,v,dg);
+		});
+	}
 	static bool changes(Expression e,Id v){
 		bool r=false;
 		void target(Identifier id){ if(id.id==v) r=true; }
@@ -6466,11 +6477,10 @@ private void copyChangedCaptures(CompoundExp orig,CompoundExp cpy,ref SetX!Id ca
 			else if(auto fe=cast(ForgetExp)x) targets(fe.var,&target);
 			else if(auto id=cast(Identifier)x) if(id.moved) target(id);
 		});
-		return r;
-	}
-	static bool containsFunction(Expression e){
-		bool r=false;
-		visitStm(e,(Expression x){ if(cast(LambdaExp)x||cast(FunctionDef)x) r=true; });
+		if(!r) visitDeep(e,v,(Expression x){ // (also a nested function that consumes it, e.g., `λ()⇒move(m)`, also where its copy is made from the definition, which is not analyzed)
+			if(auto ce=cast(CallExp)x) if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") visitStm(ce.arg,(Expression y){ if(auto id=cast(Identifier)y) target(id); });
+			if(auto id=cast(Identifier)x) if(id.moved) target(id);
+		});
 		return r;
 	}
 	static CompoundExp[] blocks(Expression e){ // (in the same order for a statement and its copy)
@@ -6492,15 +6502,18 @@ private void copyChangedCaptures(CompoundExp orig,CompoundExp cpy,ref SetX!Id ca
 		foreach(i;0..c.s.length){
 			if(!vars.any!(v=>changes(c.s[i],v))) continue;
 			auto rest=c.s[i..$];
-			if(o.s[i..$].any!(s=>definitelyReturns(s))&&!rest.any!(s=>containsReturn(s)||containsFunction(s))){ // (the rest of the block aborts)
+			if(o.s[i..$].any!(s=>definitelyReturns(s))&&!rest.any!(s=>containsReturn(s))){ // (the rest of the block aborts)
 				Expression[] defs;
 				foreach(v;vars){
 					if(!rest.any!(s=>changes(s,v))) continue;
 					auto nv=freshName();
-					foreach(s;rest) visitStm(s,(Expression x){ if(auto id=cast(Identifier)x) if(id.id==v) id.id=nv; });
+					foreach(s;rest) visitDeep(s,v,(Expression x){ if(auto id=cast(Identifier)x) if(id.id==v) id.id=nv; }); // (also in nested functions, e.g., `g:=λ()⇒dup(m);` after `m+=2;`)
 					auto loc=c.s[i].loc;
 					defs~=mk!DefineExp(loc,mk!Identifier(loc,nv),mk!CallExp(loc,mk!Identifier(loc,Id.s!"dup"),mk!Identifier(loc,v),false,false));
 				}
+				LambdaExp[] lambdas;
+				foreach(s;rest) visitDeep(s,Id.init,(Expression x){ if(auto le=cast(LambdaExp)x) lambdas~=le; });
+				foreach_reverse(le;lambdas) le.orig=le.fd.copy(); // (its copies are made from `orig`, see `LambdaExp.copyImpl`; the nested ones first, as the copy of a definition copies its lambdas from theirs)
 				c.s=c.s[0..i]~defs~rest;
 				return;
 			}
