@@ -3021,6 +3021,7 @@ Declaration[] discardedLoopForgetCandidates(Scope sc){
 	return result;
 }
 Expression anchorLoopConstForgets(Scope sc,Expression loopExp,scope Declaration[] candidates,BlockScope loopScope=null,BlockScope forgetScope=null,bool lowered=false,Q!(BlockScope,BlockScope)[] earlier=null){
+	if(lowered&&sc.inUnreachableCode()) return loopExp; // (code that does not run does not forget its variables, see `Scope.inUnreachableCode`: the forgets would be in the code, e.g., in a `let` expression whose value a type has as well, see `lowersLoops`)
 	CompoundExp wrapper=null;
 	SetX!Id consumedByError; // (error recovery: the variables that erroneous expressions in the loop consume and that it does not define again without errors are not anchored and are erroneous after it, e.g., `x` in `repeat 1 { g(x); }` for an undefined `g`, also where it defines them again with errors, e.g., `x` in `repeat 3 { x:=tqx(x); }`)
 	if(loopExp.isSemError()){
@@ -3179,9 +3180,11 @@ bool lowersLoops(Scope sc){ // (`--remove-loops` lowers the loops at `sc`, or th
 	if(auto fd=sc.getFunction()) if(fd.keepLoops) return false;
 	for(auto s=sc;s;s=s.parentScope()) if(s.droppedCodeAnalysis) return false; // (code that the lowering drops, e.g., a loop with a quantum-controlled `return` at its end, which has no continuation there, see `unreachableSemantic`)
 	static if(language==silq) for(auto s=sc;s;s=s.parentScope()) if(s.copiedLengthAnalysis) return false; // (see `lengthWithoutUse`)
-	static if(language==silq) auto inType=!!sc.letTypeBoundary();
-	else enum inType=false;
-	if(sc.inUnreachableCode()&&!inType) return false; // (code that does not run, which the code generator drops; not a `let` expression of a type, whose values the code generator computes where the type is used, e.g., in the return type of a function that only the code after an abort determines)
+	static if(language==silq){
+		bool inLet=false;
+		for(auto bs=cast(BlockScope)sc;bs&&!inLet;bs=cast(BlockScope)bs.parent) inLet=bs.isLetBody||!!bs.typeBoundary;
+	}else enum inLet=false;
+	if(sc.inUnreachableCode()&&!inLet) return false; // (code that does not run, which the code generator drops; not a `let` expression, whose value can be part of types, which the code generator computes where they are used, e.g., in the return type of a function that only the code after an abort determines, or the length of a vector after a statement of the `let` that aborts)
 	return true;
 }
 // Run the final ("mode-(b)") loop iteration with `loopFinalPass` set, together
