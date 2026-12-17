@@ -11566,7 +11566,7 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 		id.implicitDup=!id.constLookup&&(id.meaning.isConst||!id.byRef&&(id.implicitDup||sc.canForget(id.meaning,true))); // TODO: last-use analysis
 		static if(language==silq) if(id.moved) id.implicitDup=false;
 	}
-	static if(language==silq) bool consumedCapture(){ // (a consumed variable from outside of the function, which the lookup by its renamed identifier finds)
+	static if(language==silq) bool outerCapture(){ // (a variable from outside of the function, which the lookup by its renamed identifier finds)
 		auto meaning=id.meaning,fun=sc.getFunction();
 		if(!meaning.scope_||meaning.isToplevelDeclaration()||!fun||!fun.fscope_||meaning.scope_.isNestedIn(fun.fscope_)) return false;
 		auto probe=mk!Identifier(id.loc,meaning.getId);
@@ -11637,12 +11637,12 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 		}
 		setConstResult(id,context);
 		setImplicitDup();
-		static if(language==silq) bool captured=sc&&!id.constLookup&&!id.implicitDup&&consumedCapture();
+		static if(language==silq) bool captured=sc&&(!id.constLookup&&!id.implicitDup||id.keepsMeaning)&&outerCapture(); // (consumed, or a meaning that a copy keeps, see `ast.looplowering.restoreShadowedMeanings`, e.g., `n` of `f(const n:!ℕ)` in the code after a loop in a function that `f` defines, which the lowering of the loop puts into the function of the loop)
 		else enum captured=false;
 		if(captured){ // (as by a lookup, which captures it, e.g., `go` of `move(go)` in a function nested in `go`, whose copy keeps the meaning, see `LetExp.copyImpl`)
 			id.id=id.meaning.getId;
 			DeadDecl[] failures;
-			auto meaning=sc.lookup(id,true,false,Lookup.consuming,&failures);
+			auto meaning=sc.lookup(id,true,false,id.constLookup?Lookup.constant:id.implicitDup?Lookup.probingWithCapture:Lookup.consuming,&failures);
 			if(!meaning){
 				undefinedIdentifierError(id,failures,sc);
 				return id;
