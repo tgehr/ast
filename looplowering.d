@@ -295,6 +295,7 @@ private void restoreShadowedMeanings(T)(Expression e,T loop,ref FixedPointIterSt
 		if(!d.name||d.isToplevelDeclaration()) return false;
 		if(inLoopFunction&&d.canonicalSource in paramSources) return false; // (a variable of the loop, which the function takes as a parameter of its name)
 		if(atLoop(d.getId,true) !is d) return false; // (not a variable before the loop, e.g., one of its body, which the analysis of the copy declares again, or a version of a variable of the loop of another analysis, e.g., of an enclosing loop)
+		for(auto pf=efd;pf;pf=pf.scope_?pf.scope_.getFunction():null) if(pf.lowersLoop&&d.canonicalSource in pf.loweredSources) return false; // (a variable that the function of an enclosing lowered loop takes as a parameter: its name denotes the version of that function, as in the code of the function, e.g., `d` after the `for` loop in `def f(const d:!ℕ){ do{ if d<1 { for i in 0..2 { if d<2 { return d; } } return d+2; } }while false; return 3; }`)
 		if(!inLoopFunction&&efd&&d.scope_&&d.scope_.getFunction() !is efd) return true;
 		if(d.name.id in loopNames) return true;
 		auto cur=atLoop(d.name.id,false);
@@ -6125,6 +6126,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	auto fd=new FunctionDef(fdn,params,true,rret,fbdy);
 	foreach(p;constParams) if(p[3]) fd.loweredConstIds.insert(p[0]);
 	foreach(p;allParams) fd.loweredOwnIds.insert(p[1].name.id);
+	static if(language==silq) foreach(p;allParams) if(p[1]) fd.loweredSources.insert(p[1].canonicalSource);
 	fd.attributes[Id.s!"silq-loop"] = LiteralExp.makeString(lowerf(T.stringof[0..$-"Exp".length]));
 	fd.annotation=pure_;
 	visitStm(loop.bdy,(Expression x){ if(auto ce=cast(CallExp)x) if(auto ft=cast(FunTy)ce.e.type) fd.weakenAnnotation(ft.annotation,ce); });

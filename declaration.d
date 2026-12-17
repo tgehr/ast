@@ -394,6 +394,7 @@ class FunctionDef: FixedPointDeclaration{
 		annotation=fd.annotation;
 		inferAnnotation=fd.inferAnnotation;
 		static if(language==silq) lowersLoop=fd.lowersLoop;
+		static if(language==silq) loweredSources=fd.loweredSources;
 		static if(language==silq) loweredFor=fd.loweredFor;
 		elementOf=fd.elementOf;
 		annotationLoc=fd.annotationLoc;
@@ -565,6 +566,7 @@ class FunctionDef: FixedPointDeclaration{
 	bool finalPassDone=false;
 	SetX!Id loweredConstIds; // for nested loop lowering
 	SetX!Id loweredOwnIds; // (of the function of a lowered loop: the variables that it defines from its parameters, which the code in it does not capture from outside, see `CapturingScope.lookupImpl`)
+	static if(language==silq) SetX!Declaration loweredSources; // (of the function of a lowered loop: the canonical sources of the variables of the loop that it takes as parameters, see `ast.looplowering.restoreShadowedMeanings`)
 	bool keepLoops=false;
 	int erpStage=0; // early-return elimination: 1: analyzing with loops kept, 2: rewritten
 	int errorsBeforeBody=-1; // (the number of errors reported before the analysis of the body, see `ast.looplowering.ContinuationRestart`)
