@@ -322,6 +322,11 @@ private void restoreShadowedMeanings(T)(Expression e,T loop,ref FixedPointIterSt
 			visit(fd.body_,inLoopFunction);
 			return;
 		}
+		if(auto le=cast(LambdaExp)x){ // (its components are only its captures: a copy of an analyzed lambda, e.g., in the value of a definition that the code after a `do`-`while` loop computes again, has the type arguments that the analysis inferred, e.g., `dup[𝔹^n](x)`, see `liftedExitDefinitions`; also the definition that the analysis copies again, e.g., for a lambda nested in another one)
+			visit(le.fd,inLoopFunction);
+			if(le.orig !is le.fd) visit(le.orig,inLoopFunction);
+			return;
+		}
 		if(auto fe=cast(ForExp)x){
 			if(auto r=fe.aggr.isRange){
 				visit(r.left,inLoopFunction);
