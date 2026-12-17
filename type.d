@@ -1995,7 +1995,7 @@ class VariadicTy: Type{
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		if(auto r=cast(VariadicTy)rhs)
-			return isEqual(next,r.next,&ctx)&&isClassical_==r.isClassical;
+			return isEqual(next,r.next,&ctx)&&isClassical(this)==isClassical(r); // (the classicality of the types, as for subtyping: not the annotation of one of them, e.g., `∏[!𝔹^n for n in ns]` is classical)
 		return false;
 	}
 	override bool isSubtypeImpl(Expression r,EqualityContext* ctx){
