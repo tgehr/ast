@@ -4515,7 +4515,7 @@ abstract class Scope{
 					r[0]~=q(id,decl,typeCopy(type),false); // separate const parameter
 					continue;
 				}
-				bool canForget=type.isClassical()||dependencies.canForget(decl);
+				bool canForget=type.isClassical()||dependencies.tracked(decl)&&dependencies.canForget(decl); // (not a variable that the function captures only in the loop, after this state, e.g., `x` in `f:=(){ for i in 0..2 { x:=X(x); assert(false); } return x; };`, whose body does not continue the loop)
 				bool isConstParamDecl=false;
 				if(canForget&&!type.isClassical())
 					isConstParamDecl=mustBeConstFromDummies?decl.getId in mustBeConst:true;
