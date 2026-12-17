@@ -10229,7 +10229,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 				static if(language==silq && isRhs){
 					if((isType(ce)||isQNumeric(ce))&&ce.isClassical_)
 						ce.type=getClassicalTy(ce.type);
-					if(ce.e.type.isClassical()&&ce.arg.type.isClassical()&&ft.annotation>=Annotation.qfree){
+					if(ce.e.type.isClassical()&&ce.arg.type.isClassical()&&ft.annotation>=Annotation.qfree&&!callsLoopFunction(ce)){
 						if(auto classical=ce.type.getClassical())
 							ce.type=classical;
 					}
@@ -11943,6 +11943,12 @@ void captureComponentAggregate(Identifier cid,Scope sc){ // (the aggregate of co
 	DeadDecl[] failures;
 	auto meaning=lookupMeaning(cid,Lookup.constant,sc,true,&failures);
 	if(!meaning) cid.setSemError();
+}
+static if(language==silq)
+bool callsLoopFunction(CallExp ce){ // (of a loop that `--remove-loops` lowers: the result has the types of the variables of the loop without the lowering, not classical ones as for other `qfree` functions with classical arguments, e.g., `uint[4]` for `y` after `repeat 2 { y+=v as uint[4]; }` with `y:!uint[4]`)
+	auto id=cast(Identifier)unwrap(ce.e);
+	auto fd=id?cast(FunctionDef)id.meaning:null;
+	return fd&&fd.lowersLoop;
 }
 static if(language==silq)
 void captureComponent(Expression e,Identifier cid,Scope sc,InType inType){ // (`e`, an index or a slice in a closure, accesses a component of the aggregate of `cid` while other components of it are being replaced, from which it is disjoint, and the closures around it up to the function of the aggregate capture the aggregate, see `captureComponentAggregate`: their contexts hold the value of that component, or of a slice of the aggregate that contains it, instead, if the analysis determines one that the function of the aggregate can compute where it defines the outermost of them, see `componentRegion`; otherwise the aggregate)
