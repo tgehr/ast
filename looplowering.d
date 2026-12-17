@@ -7966,13 +7966,24 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 	if(erpDiverging.get(erpKey(loop),false)) post~=at(new AssertExp(at(LiteralExp.makeBoolean(false)))); // (unreachable)
 	return pre~nloop~post;
 }
-// Drops the statements that follow a statement that aborts without returning in the blocks of `loop`: they do not run, so
-// their returns need no exits, as the analysis of the original does not reach them either, e.g., `if k { return (x,)[1]; }`
-// after `assert(false);`, which does not consume `x` (see `erpAfterStatement`).
+// Replaces the returns in the statements that follow a statement that aborts without returning in the blocks of `loop` by
+// aborts: they do not run, so they need no exits, as the analysis of the original does not reach them either, e.g.,
+// `if k { return (x,)[1]; }` after `assert(false);`, which does not consume `x` (see `erpAfterStatement`); the other
+// statements stay, as the code after the blocks reads their definitions, e.g., `z` of `z:=vector(1,0:𝔹);` after
+// `assert(false);` in `if c { return 0; } else { assert(false); z:=vector(1,0:𝔹); } measure(z);`.
 void erpDropUnreachable(Expression loop){
+	static Expression abort(Expression ret){
+		auto r=new AssertExp(LiteralExp.makeBoolean(false));
+		r.loc=r.e.loc=ret.loc;
+		return r;
+	}
+	static void abortReturns(ref Expression stm){
+		if(cast(ReturnExp)stm){ stm=abort(stm); return; }
+		visitStm(stm,(Expression x){ if(auto ce=cast(CompoundExp)x) foreach(ref t;ce.s) if(cast(ReturnExp)t) t=abort(t); });
+	}
 	visitStm(loop,(Expression x){
 		if(auto ce=cast(CompoundExp)x) foreach(i,s;ce.s) if(erpDiverging.get(erpKey(s),false)&&!containsReturn(s)){
-			ce.s=ce.s[0..i+1];
+			foreach(ref t;ce.s[i+1..$]) abortReturns(t);
 			break;
 		}
 	});
