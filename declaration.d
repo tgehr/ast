@@ -302,6 +302,18 @@ string notConsumedMessage(Declaration d){ // (a parameter could also be `const`)
 	return format("%s `%s` is not consumed (perhaps return it)",d.kind,d.getName);
 }
 
+static if(language==silq)
+class ComponentCaptureDecl: VarDecl{ // (the value of a component of an aggregate that a closure accesses while other components of the aggregate are being replaced, or of a slice that contains it: the contexts of the closures around the access, up to the function of the aggregate, hold it instead of the aggregate, see `ast.semantic_.captureComponent`)
+	Declaration aggregate; // (the version of the aggregate, which the analysis treats as captured)
+	Expression access; // (the component or the slice, in the function of the aggregate, which computes it when it creates the outermost closure)
+	this(Identifier name,Declaration aggregate,Expression access){
+		super(name);
+		this.aggregate=aggregate;
+		this.access=access;
+		this.isConst_=true;
+	}
+}
+
 class Parameter: VarDecl{
 	this(bool isConst, Identifier name, Expression type){
 		super(name); this.dtype=type;
@@ -497,6 +509,8 @@ class FunctionDef: FixedPointDeclaration{
 		bool captureReanalysis=false;
 		Scope typeBoundary=null; // (of a closure within a type: the scope in which the analysis of the type started)
 		bool readsReplacedComponent=false; // (its source reads the component from the aggregate, see `LambdaExp.copyImpl`)
+		ComponentCaptureDecl[] componentCaptures; // (of the components that it and the closures nested in it access, see `ast.semantic_.captureComponent`)
+		Declaration[] wholeAggregates; // (of component captures, which its context holds entirely all the same, as it or a closure nested in it accesses a component of them without one, see `ast.semantic_.heldComponents`)
 		Declaration[] typeofMentions; // (the variables of enclosing scopes that `typeof` operands in the function mention without capturing them, e.g., `b` in `λ(x:typeof(X(b)))qfree⇒x`, see `ast.reverse.reverseFunction`)
 	}
 	void addCapture(Declaration meaning,Identifier id)in{

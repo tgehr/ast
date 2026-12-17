@@ -1859,6 +1859,10 @@ class IndexExp: Expression{ //e[a]
 	else enum isClassical_=true;
 	static if(language==silq) bool moved=false; // (by `move`, which consumes it rather than `dup`ing it, see `moveSemantic`)
 	static if(language==silq) Expression throughSlices; // (the component that an access through slices accesses, as the analysis compares them: that access, within the bounds of whose slices it is, e.g., `x[0..2][i]` for `x[0+i]`, see `ast.semantic_.componentThroughSlices`)
+	static if(language==silq){
+		ComponentCaptureDecl componentCapture; // (a closure whose context holds it reads the value of this lookup from it instead of from the aggregate, or the component `componentIndex` of it, see `ast.semantic_.captureComponent`)
+		Expression componentIndex;
+	}
 	this(Expression exp, Expression arg){e=exp; a=arg;}
 	override IndexExp copyImpl(CopyArgs args){
 		auto r=new IndexExp(e.copy(args),a.copy(args));
@@ -1866,6 +1870,7 @@ class IndexExp: Expression{ //e[a]
 		static if(language==silq) r.isClassical_=isClassical_;
 		static if(language==silq) r.moved=moved;
 		static if(language==silq) r.throughSlices=throughSlices;
+		static if(language==silq) if(componentCapture){ r.componentCapture=componentCapture; r.componentIndex=componentIndex?componentIndex.copy(args):null; }
 		return r;
 	}
 	mixin PrecedenceToString;
@@ -2018,11 +2023,13 @@ class SliceExp: Expression{
 	Expression l,r;
 	static if(language==silq) bool moved=false; // (by `move`, see `moveSemantic`)
 	static if(language==silq) Expression throughSlices; // (see `IndexExp.throughSlices`)
+	static if(language==silq) ComponentCaptureDecl componentCapture; // (see `IndexExp.componentCapture`)
 	this(Expression exp, Expression left,Expression right){e=exp; l=left; r=right; }
 	override SliceExp copyImpl(CopyArgs args){
 		auto res=new SliceExp(e.copy(args),l.copy(args),r.copy(args));
 		static if(language==silq) res.moved=moved;
 		static if(language==silq) res.throughSlices=throughSlices;
+		static if(language==silq) res.componentCapture=componentCapture;
 		return res;
 	}
 	mixin PrecedenceToString;

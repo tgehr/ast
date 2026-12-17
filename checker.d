@@ -922,6 +922,11 @@ class Checker {
 	}
 
 	void implExpr(ast_exp.SliceExp e) {
+		if(auto comp = e.componentCapture) if(holdsComponent(comp)) { // (read from the context, see `ast.semantic_.captureComponent`)
+			getVar(comp, true, "component capture", e);
+			assert(e.type == typeForDecl(comp), format("component capture type mismatch: %s has type %s, captured as %s at %s", e, e.type, typeForDecl(comp), e.loc));
+			return;
+		}
 		bool isLifted = e.constLookup;
 		expectConst(e.l, "slice-left-index");
 		expectConst(e.r, "slice-right-index");
@@ -932,6 +937,17 @@ class Checker {
 	}
 
 	void implExpr(ast_exp.IndexExp e) {
+		if(auto comp = e.componentCapture) if(holdsComponent(comp)) { // (as for a slice)
+			getVar(comp, true, "component capture", e);
+			auto expected = typeForDecl(comp);
+			if(auto i = e.componentIndex) {
+				expectConst(i, "index");
+				visExpr(i);
+				expected = ast_sem.indexType(expected, i);
+			}
+			assert(e.type == expected, format("component capture type mismatch: %s has type %s, captured as %s at %s", e, e.type, expected, e.loc));
+			return;
+		}
 		bool isLifted = e.constLookup;
 		expectConst(e.a, "index");
 		assert(e.e.constLookup || !ast_ty.hasQuantumComponent(e.e.type), "TODO: non-lifted indexing"); // (as for slicing)
@@ -945,6 +961,13 @@ class Checker {
 	void getFunc(ast_decl.FunctionDef fd, ast_decl.Declaration[] capturedDecls, bool isBorrow, ast_exp.Expression causeExpr) {
 		assert(fd.sstate == ast_exp.SemState.completed);
 		foreach(i, decl; capturedDecls) {
+			if(auto comps = ast_sem.heldComponents(fd, fd.capturedDecls[i])) { // (the context holds them instead, see `ast.semantic_.captureComponent`)
+				foreach(comp; comps) {
+					if(holdsComponent(comp)) getVar(comp, true, "component capture", causeExpr);
+					else visExpr(comp.access); // (computed by the function of the aggregate)
+				}
+				continue;
+			}
 			auto ty = typeForDecl(decl);
 			bool keep = isBorrow || !fd.isConsumedCapture(fd.capturedDecls[i]);
 			if(inType) decl = currentSplit(decl); // (e.g., a closure in the return type of a function, substituted at a call)
@@ -1435,6 +1458,12 @@ class Checker {
 		visExpr(e.e);
 	}
 
+	bool holdsComponent(ast_decl.ComponentCaptureDecl comp) { // (as in hqir.d)
+		for(auto cur = this; cur; cur = cur.parent)
+			if(auto p = cur.vars.getPtr(comp.getId)) return *p is comp;
+		return false;
+	}
+
 	void defineVar(ast_decl.Declaration d, string causeType, ast_exp.Expression causeExpr) {
 		auto id = d.getId;
 		assert(!strictScope || d.scope_ is nscope, format("ERROR: Variable %s defined in wrong scope: %s on %s << %s >>", id.str, causeType, causeExpr.loc, causeExpr));
@@ -1578,8 +1607,8 @@ void checkFunction(ast_decl.FunctionDef fd) {
 	assert(fd.sstate == ast_exp.SemState.completed);
 	auto sc = new Checker(fd.fscope_, null);
 
-	foreach(decl; fd.capturedDecls) {
-		if(!fd.isConsumedCapture(decl)) sc.strictScope = false;
+	foreach(decl; ast_sem.contextDecls(fd)) { // (with the component captures that the context holds instead of their aggregates, see `ast.semantic_.captureComponent`)
+		if(cast(ast_decl.ComponentCaptureDecl) decl || !fd.isConsumedCapture(decl)) sc.strictScope = false;
 		sc.defineVar(sc.nscope.getSplit(decl), "capture", decl.name);
 		sc.strictScope = true;
 	}
