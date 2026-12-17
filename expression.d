@@ -1636,7 +1636,7 @@ class Identifier: Expression{
 		return typeFromMeaning(meaning);
 	}
 	final @property Expression valueType(){ // (without the view of the length of an array, which does not change the value, see `ast.semantic_.arrayLengthView`)
-		static if(language==silq) if(meaning&&cast(VectorTy)type) if(auto t=typeFromMeaning) if(cast(ArrayTy)t) return t;
+		if(meaning&&cast(VectorTy)type) if(auto t=typeFromMeaning) if(cast(ArrayTy)t) return t;
 		return type;
 	}
 
@@ -2567,13 +2567,13 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	}
 	static if(op==Tok!":=") bool decay; // (a decay, see `ast.semantic_.decayTypeMentions`)
 	static if(op==Tok!":=") Id decayOf; // (of a decay: the variable whose update it is for, whose value before the update its witness is, see `ast.semantic_.decayDependents`)
+	static if(op==Tok!":=") bool exitOpening; // (it opens an array after a loop whose exit facts mention its length, see `ast.semantic_.openExitArrays`: the fact that the witness is the length of the array relates the witness to those facts, see `ast.semantic_.openingFact`)
 	static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
 		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
 		static if(op==Tok!":=") bool loopVariable; // (it defines the variable of a `for` loop from the parameter of the function of the loop of `--remove-loops`, see `ast.semantic_.loopVariableFact`)
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
 		static if(op==Tok!":=") bool[] exitWitnessesCarried; // (the variables of `exitWitnesses` that the loop carries)
 		static if(op==Tok!":=") Expression[] exitTypes; // (the types in the body of the loop of the components of the left-hand side that mention `exitWitnesses`)
-		static if(op==Tok!":=") bool exitOpening; // (it opens an array after a loop whose exit facts mention its length, see `ast.semantic_.openExitArrays`: the fact that the witness is the length of the array relates the witness to those facts, see `ast.semantic_.openingFact`)
 		static if(op==Tok!"←") bool loopExit; // (of the values that the function of a lowered loop returns for the variables that it passes as `const`, whose new versions stand for those after the loop, see `ast.looplowering.linkLoweredVariables`)
 	}
 	static if(op==Tok!"→"){
@@ -2607,7 +2607,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 					else r.e1=constant(r.e1);
 				}
 			}
-			static if(op==Tok!":="){ r.decay=decay; r.decayOf=decayOf; }
+			static if(op==Tok!":="){ r.decay=decay; r.decayOf=decayOf; r.exitOpening=exitOpening; }
 			static if(language==silq) static if(op==Tok!":="){
 				r.constLocal=constLocal;
 				r.loopVariable=loopVariable;
@@ -2615,7 +2615,6 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 				r.exitWitnesses=exitWitnesses;
 				r.exitWitnessesCarried=exitWitnessesCarried;
 				r.exitTypes=exitTypes;
-				r.exitOpening=exitOpening;
 			}
 			static if(language==silq) static if(op==Tok!"←") r.loopExit=loopExit;
 			return r;
@@ -3361,7 +3360,7 @@ class WhileExp: Expression{
 	Expression cond;
 	CompoundExp bdy;
 	bool noSplit=false;
-	static if(language==silq) bool exitOpened=false; // (its analysis follows it with definitions that open the arrays whose lengths its exit facts mention, see `ast.semantic_.openExitArrays`, which a copy of the analyzed code has as well)
+	bool exitOpened=false; // (its analysis follows it with definitions that open the arrays whose lengths its exit facts mention, see `ast.semantic_.openExitArrays`, which a copy of the analyzed code has as well)
 	this(Expression cond,CompoundExp bdy){
 		this.cond=cond;
 		this.bdy=bdy;
@@ -3369,7 +3368,7 @@ class WhileExp: Expression{
 	override WhileExp copyImpl(CopyArgs args){
 		auto r=new WhileExp(cond.copy(args),bdy.copy(args));
 		r.noSplit=noSplit;
-		static if(language==silq) r.exitOpened=exitOpened;
+		r.exitOpened=exitOpened;
 		return r;
 	}
 	override string toString(){ return _brk("while "~cond.toString()~bdy.toString()); }

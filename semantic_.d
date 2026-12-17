@@ -1344,7 +1344,6 @@ Expression openedAsArray(Expression rhs,bool openedArray,ExpSemContext context){
 	auto tae=mk!TypeAnnotationExp(rhs.loc,rhs,arrayTy(vt.next),TypeAnnotationType.annotation);
 	return expressionSemantic(tae,context);
 }
-static if(language==silq)
 private void openingFact(DefineExp be,Scope sc){ // (the witness of the length of an array that a definition after a loop opens is its length, e.g., `n₍₁₎=x.length` for the version of `x` after `while x.length≠n { … }`, which relates it to the facts after the loop, see `openExitArrays`, also in a copy of the analyzed code, whose facts after the loop mention the version that it opens)
 	auto bs=cast(BlockScope)sc;
 	auto rhs=cast(Identifier)be.e2;
@@ -1372,7 +1371,6 @@ private void decayWitnessValue(DefineExp be){ // (the witness of a decay has the
 		return;
 	}
 }
-static if(language==silq)
 Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFacts,Scope sc,ref StmFlags flags,bool resetConst){ // (the variables that are arrays after the loop and whose lengths the facts after it mention are opened by definitions `x:=x`, see `opensArray`, so that the facts relate the witnesses of their lengths to other values, e.g., `n₍₁₎=n` for `x:𝔹^n₍₁₎` after `while x.length≠n { x~=[H(0)]; }`, see `openingFact`; not again for a copy of the analyzed code, which has those definitions, see `WhileExp.exitOpened`)
 	if(loop.exitOpened||!exitFacts.facts.length||result.isSemError()||definitelyReturns(result)) return result;
 	Declaration[] opened;
@@ -1404,8 +1402,7 @@ Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFact
 }
 bool opensArray(Expression lhs,Scope sc){ // (a local variable that a definition or an assignment of an array gives the type of a vector whose length is a witness, as for a value of `⋃[n:!ℕ]. τ^n`, see `declareWitnesses`)
 	auto id=cast(Identifier)lhs;
-	// PSI arrays remain dynamically sized. Only an explicit union binds witnesses.
-	return language==silq&&id&&!id.implicitDup&&sc.getFunction();
+	return id&&!id.implicitDup&&sc.getFunction();
 }
 Id witnessName(Id name){ // (unspeakable, see `isUnionWitness`)
 	auto k=freshNameCount();
@@ -1669,7 +1666,6 @@ private bool openWithKnownWitnesses(OpenExp oe,Scope sc){ // (the witnesses of a
 	}
 	return open(p.witnesses,uses);
 }
-static if(language==silq)
 bool writesVariable(Expression body_,Id name){ // (whether the statements assign, define, update, forget or move a variable of the name, also in nested scopes)
 	bool named(Expression x){
 		for(;;){
@@ -1704,20 +1700,17 @@ bool writesVariable(Expression body_,Id name){ // (whether the statements assign
 	}
 	return false;
 }
-static if(language==silq)
 bool viewsArrayLength(Parameter p){ // (a classical array parameter `x:τ[]` that is not opened, see `openParameters`, and therefore `const` in the body: `const`, or one that the type of the function mentions or that the body does not change; its uses have the type `τ^x.length`: its length is a witness that needs no name, see `arrayLengthView`)
 	if(!p||!p.name||p.name.id==Id.s!"_"||!p.vtype||!cast(ArrayTy)p.vtype||!p.vtype.isClassical()||p.witnessNames.length||!p.scope_) return false;
 	auto fd=p.scope_.getFunction();
 	return fd&&fd.body_&&Id.s!"silq-loop" !in fd.attributes&&Id.s!"silq-join" !in fd.attributes; // (not the functions that the loop lowering generates, whose parameters keep their types, see `openParameters`)
 }
-static if(language==silq)
 Expression arrayLength(Identifier id,Scope sc,Location loc){ // (`x.length` for a use `id` of `x`, without the view of its type, as in a type, see `arrayLengthView`)
 	auto raw=mk!Identifier(loc,id.id);
 	raw.meaning=id.meaning;
 	auto len=mk!FieldExp(loc,raw,new Identifier(Id.s!"length"));
 	return expressionSemantic(len,expSemContext(sc,ConstResult.yes,InType.yes));
 }
-static if(language==silq)
 Expression arrayLengthView(Identifier id,Scope sc){ // (the type `τ^x.length` of a use of a parameter `x:τ[]` whose uses view its length, see `viewsArrayLength`)
 	auto at=cast(ArrayTy)id.type;
 	if(!at||!id.meaning||id.byRef||!viewsArrayLength(cast(Parameter)id.meaning.canonicalSource)) return null;
@@ -1725,7 +1718,6 @@ Expression arrayLengthView(Identifier id,Scope sc){ // (the type `τ^x.length` o
 	if(len.isSemError()) return null;
 	return vectorTy(at.next,len.eval());
 }
-static if(language==silq)
 bool isArrayLengthView(Expression e){ // (a use whose type views the length of the array that it reads, see `arrayLengthView`)
 	auto id=cast(Identifier)e;
 	return id&&id.meaning&&cast(VectorTy)id.type&&cast(ArrayTy)typeForDecl(id.meaning);
@@ -1740,12 +1732,11 @@ void openParameters(FunctionDef fd,FunctionScope fsc){ // (the parameters of uni
 	foreach(p;fd.params){
 		if(!p.name||p.name.id==Id.s!"_") continue;
 		auto ut=lowered?null:cast(UnionTy)p.vtype;
-		static if(language==silq) bool array=!lowered&&!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&(!p.vtype.isClassical()||writesVariable(fd.body_,p.name.id)); // (not one that the type of the function mentions, which is `const`)
-		else enum array=false;
+		bool array=!lowered&&!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&(!p.vtype.isClassical()||writesVariable(fd.body_,p.name.id)); // (not one that the type of the function mentions, which is `const`)
 		bool constArray=!ut&&p.isConst&&cast(ArrayTy)p.vtype&&!p.vtype.isClassical(); // (a `const` quantum array, whose uses read the witness of its length, as for a `const` parameter of a union type, see `openWithKnownWitnesses`, and which is that length, see `parameterLengthFacts`; a classical one views its length instead, see `viewsArrayLength`; also in the functions of the loops of `--remove-loops`, as in the loops)
 		if(!ut&&!array&&!constArray){
 			if(lowered) continue;
-			static if(language==silq) if(!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&p.vtype.isClassical()) typeConstBlockDecl(p,fd,fd.scope_); // (its last use does not move it, as its uses view its length)
+			static if(language==silq) if(!ut&&!p.isConst&&!p.typeConstBlocker&&cast(ArrayTy)p.vtype&&p.vtype.isClassical()) typeConstBlockDecl(p,fd,fd.scope_); // (its last use does not move it, as its uses view its length; in PSI, uses do not move variables, and a `return` in a loop forgets it, e.g., `haystack` in `for i in [0..3) { if haystack[i]==needle { return i; } }`)
 			continue;
 		}
 		if(!p.witnessNames.length){
@@ -3516,7 +3507,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		result=lowerLoop(we,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is we,state.earlierScopes);
-	static if(language==silq) result=openExitArrays(we,result,exitFacts,sc,flags,resetConst);
+	result=openExitArrays(we,result,exitFacts,sc,flags,resetConst);
 	exitFacts.add(we,result,sc);
 	return result;
 }
@@ -7282,7 +7273,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 	bool attemptLowering=sc.allowsLinear;
 	void updateLhs(){
 		if(be.e2.type){
-			static if(language==silq) be.e2=openedAsArray(be.e2,be.openedArray,context);
+			be.e2=openedAsArray(be.e2,be.openedArray,context);
 			if(!be.e2.isSemError()) be.e2=openPatternComponents(be.e1,be.e2,context.nestConsumed);
 			auto initializer=be.e2;
 			if(initializer.isSemCompleted()&&initializer.isConstant())
@@ -7291,7 +7282,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 			if(!be.e2.isSemError()&&(cast(UnionTy)lhsType||cast(ArrayTy)lhsType)&&!(cast(Identifier)be.e1&&(cast(Identifier)be.e1).byRef)){ // (not a variable that stands for a component, which keeps its type, e.g., during the update of the component, see `buildIndexReplacements`)
 				static if(language==silq) if(be.exitWitnesses.length&&!be.witnessNames.length) bindExitWitnesses(be,lhsType);
 				lhsType=openUnions(be.e1,be.e2,be.witnesses,be.opened,be.witnessNames,lhsType,sc,be.carriedWitnesses);
-				static if(language==silq) if(be.exitOpening) openingFact(be,sc);
+				if(be.exitOpening) openingFact(be,sc);
 				if(be.decay) decayWitnessValue(be);
 				if(lhsType !is be.e2.type) initializer=null;
 			}
@@ -8836,6 +8827,89 @@ LetExp patternForgetLet(Expression b,Identifier[] vars){
 }
 }
 
+static if(language==psi)
+Expression destructuringAssignment(AssignExp ae,Scope sc,ref StmFlags flags){ // (a left-hand side with the patterns of definitions that assignments do not destructure themselves, concatenations and `_`, e.g., `[a,b]~c = e`: a definition of the pattern with temporaries in place of the targets destructures the value, and an assignment of the temporaries then updates all targets at once, e.g., `[t₁,t₂]~t₃ := e; (a,b,c) = (t₁,t₂,t₃);`)
+	static bool destructures(Expression e){
+		if(cast(CatExp)e||cast(WildcardExp)e) return true;
+		if(auto tpl=cast(TupleExp)e) return tpl.e.any!destructures;
+		if(auto vec=cast(VectorExp)e) return vec.e.any!destructures;
+		if(auto tae=cast(TypeAnnotationExp)e) return destructures(tae.e);
+		return false;
+	}
+	if(!destructures(ae.e1)) return null;
+	Expression[] targets,temporaries;
+	Expression pattern(Expression e){
+		if(cast(WildcardExp)e) return e.copy();
+		if(cast(Identifier)e||cast(IndexExp)e||cast(FieldExp)e){
+			auto tmp=temporaryIdentifier(e.loc);
+			targets~=e;
+			temporaries~=tmp.copy();
+			return tmp;
+		}
+		Expression[] components(Expression[] es){
+			Expression[] r;
+			foreach(c;es){
+				auto p=pattern(c);
+				if(!p) return null;
+				r~=p;
+			}
+			return r;
+		}
+		if(auto tpl=cast(TupleExp)e){
+			auto cs=components(tpl.e);
+			return cs.length==tpl.e.length?mk!TupleExp(tpl.loc,cs):null;
+		}
+		if(auto vec=cast(VectorExp)e){
+			auto cs=components(vec.e);
+			return cs.length==vec.e.length?mk!VectorExp(vec.loc,cs):null;
+		}
+		if(auto cat=cast(CatExp)e){
+			auto e1=pattern(cat.e1),e2=e1?pattern(cat.e2):null;
+			return e2?mk!CatExp(cat.loc,e1,e2):null;
+		}
+		if(auto tae=cast(TypeAnnotationExp)e){
+			auto p=pattern(tae.e);
+			return p?mk!TypeAnnotationExp(tae.loc,p,tae.t.copy(),tae.annotationType):null;
+		}
+		return null; // (not a target, as the assignment reports, see `checkLhs`)
+	}
+	auto lhs=pattern(ae.e1);
+	if(!lhs) return null;
+	bool known(Expression e){ // (the lengths of the parts of each concatenation, as a definition needs them, see `defineLhsSemanticImpl(CatExp)`)
+		import ast.reverse: knownLength;
+		bool r=true;
+		if(auto cat=cast(CatExp)e){
+			if(!knownLength(cat.e1,true)&&!knownLength(cat.e2,true)){
+				sc.error(format("cannot assign to concatenation whose parts have unknown lengths: `%s`",cat),cat.loc);
+				r=false;
+			}
+			r&=known(cat.e1);
+			r&=known(cat.e2);
+		}else if(auto tpl=cast(TupleExp)e){
+			foreach(c;tpl.e) r&=known(c);
+		}else if(auto vec=cast(VectorExp)e){
+			foreach(c;vec.e) r&=known(c);
+		}else if(auto tae=cast(TypeAnnotationExp)e) r=known(tae.e);
+		return r;
+	}
+	if(!known(ae.e1)){
+		ae.e2=expressionSemantic(ae.e2,expSemContext(sc,ConstResult.no,InType.no)); // (its own errors)
+		ae.setSemError();
+		return ae;
+	}
+	auto de=mk!DefineExp(ae.loc,lhs,ae.e2);
+	Expression[] stms=[statementSemantic(de,sc,flags)];
+	if(targets.length&&!stms[0].isSemError()){
+		auto e1=targets.length==1?targets[0]:mk!TupleExp(ae.e1.loc,targets);
+		auto e2=temporaries.length==1?temporaries[0]:mk!TupleExp(ae.e2.loc,temporaries);
+		stms~=statementSemantic(mk!AssignExp(ae.loc,e1,e2),sc,flags);
+	}
+	auto ce=mk!CompoundExp(ae.loc,stms);
+	ce.type=unit;
+	foreach(st;stms) propErr(st,ce);
+	if(!ce.isSemError()) ce.setSemCompleted();
+	return ce;
+}
 Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 	auto context=expSemContext(sc,ConstResult.yes,InType.no);
 	static if(language==silq){
@@ -8845,6 +8919,9 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 	}
 	static if(language==psi){ // e.g., `(a,(b,c))[1] = e` assigns `e` to `(b,c)`
 		Expression selectTupleComponents(Expression lhs){
+			// [x,y] and (x,y) both destructure a product. Normalize the
+			// pattern before marking its components as assignment targets.
+			if(auto vec=cast(VectorExp)lhs) lhs=mk!TupleExp(vec.loc,vec.e);
 			if(auto idx=cast(IndexExp)lhs){
 				auto e=selectTupleComponents(idx.e);
 				if(auto tpl=cast(TupleExp)e){
@@ -8857,10 +8934,13 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 				}
 			}else if(auto tpl=cast(TupleExp)lhs){
 				foreach(ref e;tpl.e) e=selectTupleComponents(e);
+			}else if(auto ann=cast(TypeAnnotationExp)lhs){
+				ann.e=selectTupleComponents(ann.e);
 			}
 			return lhs;
 		}
 		ae.e1=selectTupleComponents(ae.e1);
+		if(auto r=destructuringAssignment(ae,sc,flags)) return r;
 	}
 	static if(language==silq)
 	if(sc.allowsLinear&&hasPatternLhs(ae.e1)){ // TODO: handle via `with` instead?
@@ -9121,7 +9201,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 			checkCompat(tae.e,type); // TODO: ok?
 		}else assert(ae.isSemError());
 	}
-	static if(language==silq) if(!ae.isSemError()) ae.e2=openedAsArray(ae.e2,ae.openedArray,expSemContext(sc,ConstResult.no,InType.no));
+	if(!ae.isSemError()) ae.e2=openedAsArray(ae.e2,ae.openedArray,expSemContext(sc,ConstResult.no,InType.no));
 	auto rhsType=ae.e2.type;
 	if(!ae.isSemError()&&(cast(UnionTy)rhsType||cast(ArrayTy)rhsType)) rhsType=openUnions(ae.e1,ae.e2,ae.witnesses,ae.opened,ae.witnessNames,rhsType,sc); // (a strong update, as a definition)
 	if(rhsType) checkCompat(ae.e1,rhsType);
@@ -10168,7 +10248,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					aty=tt&&i<tt.length?tt[i]:null;
 				}
 				dependent=dependsOnValue(ft.cod,ft.names[i],aty); // (e.g., not on `measure(q)` for `!𝔹^x.length` with `q:𝔹^n`)
-				static if(language==silq) if(dependent&&!whole&&cast(ArrayTy)aty&&!(aty.isClassical()&&exp.isQfree())&&lengthOnly(ft.cod,ft.names[i])){ // (only on the length of the array, which it opens, as for a generic parameter, see `openArguments`)
+				if(dependent&&!whole&&cast(ArrayTy)aty&&!(aty.isClassical()&&exp.getAnnotation()>=pure_)&&lengthOnly(ft.cod,ft.names[i])){ // (only on the length of the array, which it opens, as for a generic parameter, see `openArguments`)
 					exp=openOperand(exp,acontext,true);
 					dependent=dependsOnValue(ft.cod,ft.names[i],exp.type);
 				}
@@ -10428,7 +10508,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			OpenExp[] variables; // (the arguments that are opened variables)
 			Expression open(Expression a,Expression paramTy,bool isConst){
 				if(!a.type||cast(UnionTy)paramTy) return a;
-				auto arrays=language==silq&&!!cast(VectorTy)paramTy;
+				auto arrays=!!cast(VectorTy)paramTy;
 				if(auto id=cast(Identifier)a) if(id.meaning&&(id.constLookup||id.implicitDup)&&!consumes(arg)) foreach(oe;variables){ // (another use of the same variable has the same witnesses, e.g., `xs` in `add(xs,xs)`)
 					auto oid=cast(Identifier)oe.e;
 					if(oid.meaning.canonicalSource !is id.meaning.canonicalSource||oe.e.type!=a.type) continue;
@@ -11609,7 +11689,7 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 			sc.captureTypeDependencies(init);
 		}
 	}
-	static if(language==silq) if(sc&&!context.inType&&id.type&&!id.isSemError()) if(auto view=arrayLengthView(id,sc)) id.type=view;
+	if(sc&&!context.inType&&id.type&&!id.isSemError()) if(auto view=arrayLengthView(id,sc)) id.type=view;
 	if(!isType(id)){
 		if(auto dsc=isInDataScope(id.meaning.scope_)){
 			if(auto decl=sc.getDatDecl()){
@@ -11703,7 +11783,7 @@ Expression expressionSemanticImpl(FieldExp fe,ExpSemContext context){
 			auto ety=unfoldTypeVariable(fe.e.type); // (the structure of the value of a type variable)
 			if(auto vt=cast(VectorTy)ety){
 				if(vt.num.freeIdentifiers.any!(id=>cast(VarDecl)id.meaning&&(cast(VarDecl)id.meaning).mergeWitness)) return r; // (the copies of the analyzed code declare the witness of a merge only where they merge the value, e.g., `y` before `s+=y.length` in a loop body that the removal of loops copies: the evaluation folds the length, see `FieldExp.evalImpl`)
-				static if(language==silq) if(isArrayLengthView(fe.e)) return arrayLength(cast(Identifier)fe.e,sc,fe.loc);
+				if(isArrayLengthView(fe.e)) return arrayLength(cast(Identifier)fe.e,sc,fe.loc);
 				Expression.CopyArgs cargs={ preserveMeanings: true };
 				auto len=vt.num.copy(cargs);
 				len.loc=fe.loc;
