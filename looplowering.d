@@ -3927,6 +3927,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	Identifier mkId(Id n){ return setLoc(new Identifier(n)); }
 	Expression annot(Expression e,Expression t){ return setLoc(new TypeAnnotationExp(e,t,TypeAnnotationType.annotation)); }
 	Expression define(Expression l,Expression r){ return setLoc(new DefineExp(l,r)); }
+	Expression defineUnion(Id v,Expression r){ return define(setLoc(new TupleExp([cast(Expression)mkId(v)])),setLoc(new TupleExp([r]))); } // (a definition of a tuple, which does not open a union, as for the other variables whose types mention variables that the loop changes below: the variable keeps the type of the loop state, rather than that of a vector whose length mentions a witness, whose join with the type of a member is an array)
 	Expression dupOf(Expression e){ return setLoc(new CallExp(mkId(Id.s!"dup"),e,false,false)); }
 	Expression forgetOf(Id n,Expression v=null){ return setLoc(new ForgetExp(mkId(n),v)); }
 	Expression zero(){ return annot(setLoc(LiteralExp.makeInteger(0)),ℕt(true)); }
@@ -4006,7 +4007,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		if(!type||!ptype||type==ptype||!mentions(type,true)) continue;
 		auto use=mkId(v);
 		use.moved=true;
-		stmts~=define(mkId(v),annot(use,p[2].copy()));
+		stmts~=defineUnion(v,annot(use,p[2].copy()));
 	}
 	static if(language==silq) foreach(decl;state.origStateSnapshot.declarations().sort!((a,b)=>a.getId.str<b.getId.str)){ // (the other variables whose types mention variables that the loop changes get the types of the loop state, by a definition of a tuple, which does not open a union, as for the variables that a lowered loop does not mention, see `lowerLoopImpl`: the main loop may not mention them, e.g., `z` for `z:=vector(t[0],0:𝔹)` where the loop only reads it in a nested loop that the main loop drops, so that `t[1]=5` would not decay its type)
 		if(!decl.name) continue;
@@ -4024,6 +4025,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	auto liftedOrder=sorted(liftedNames).filter!(v=>v in mLive).array;
 	foreach(v;liftedOrder){
 		copyOf[v]=freshName();
+		auto p=liftedParams[v];
+		static if(language==silq) if(p[2]&&p[2].subexpressions.any!(x=>!!cast(UnionTy)x)&&!mentions(p[2],true)){ stmts~=defineUnion(copyOf[v],annot(dupOf(mkId(v)),p[2].copy())); continue; } // (the copy has the type of the loop state as well)
 		stmts~=define(mkId(copyOf[v]),dupOf(mkId(v)));
 	}
 	static if(isDoWhile) foreach(v;sorted(exitLifted)){
@@ -4063,7 +4066,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(!type||!type.subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(type,true)) continue;
 			auto use=mkId(copyOf[v]);
 			use.moved=true;
-			r~=define(mkId(copyOf[v]),annot(use,type.copy()));
+			r~=defineUnion(copyOf[v],annot(use,type.copy()));
 		}
 		return r;
 	}
@@ -4196,7 +4199,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(!p[2]||!p[2].subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(p[2],true)) continue;
 			auto use=mkId(copyOf[v]);
 			use.moved=true;
-			r~=define(mkId(copyOf[v]),annot(use,p[2].copy()));
+			r~=defineUnion(copyOf[v],annot(use,p[2].copy()));
 		}
 		return r;
 	}
@@ -4317,7 +4320,41 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				if(!type||!type.subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(type,true)) continue;
 				auto use=mkId(v);
 				use.moved=true;
-				r~=define(mkId(v),annot(use,type.copy()));
+				r~=defineUnion(v,annot(use,type.copy()));
+			}
+			return r;
+		}
+		static if(language==silq) Expression[] entryStateTypes(SliceNode n,CompoundExp bdy,Expression[] before){ // (the lifted variables that a nested loop recomputes start it with the types of its state where these are unions, as the iterations end with them, see `stateTypes`: the recomputation does not run the code of the main loop that gives them such a type before the nested loop, e.g., a loop that changes `t` after `q:=vector(t[0],dup(x));`)
+			Expression[] r;
+			if(!bdy||!bdy.blscope_) return r;
+			SetX!Id defined;
+			void collect(SliceNode m){
+				if(!S.kept[m.id]) return;
+				foreach(d;m.defs) defined.insert(d);
+				foreach(c;m.a~m.b) collect(c);
+			}
+			foreach(c;n.a~n.b) collect(c);
+			bool forgottenBefore(Expression[] ss,Id v){ // (the last statement of `ss` that forgets or defines `v` forgets it, e.g., the `forget(q)` that the recomputation of a nested `do`-`while` loop moves before the loop for its first iteration)
+				bool target(Expression e){
+					if(auto tpl=cast(TupleExp)e) return tpl.e.any!target;
+					auto id=cast(Identifier)e;
+					return id&&id.id==v;
+				}
+				foreach_reverse(s;ss){
+					if(auto ce=cast(CompoundExp)s){ if(forgottenBefore(ce.s,v)) return true; }
+					else if(auto fe=cast(ForgetExp)s){ if(target(fe.var)) return true; }
+					else if(auto de=cast(DefineExp)s){ if(target(de.e1)) return false; }
+				}
+				return false;
+			}
+			foreach(v;classVars[S.cls]){
+				if(v !in defined||forgottenBefore(before,v)) continue;
+				Expression type=null;
+				foreach(d;bdy.blscope_.splitVars) if(d.name&&d.name.id==v&&d.splitFrom) type=typeForDecl(d.splitFrom);
+				if(!type||!type.subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(type,true)) continue;
+				auto use=mkId(v);
+				use.moved=true;
+				r~=defineUnion(v,annot(use,type.copy()));
 			}
 			return r;
 		}
@@ -4411,6 +4448,14 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						auto bnames=without(names,changed);
 						auto outer=declaredWitnesses.dup;
 						scope(exit) if(!cast(DoWhileExp)n.e) declaredWitnesses=outer; // (the body of a `do`-`while` loop declares them for the code after it)
+						static if(language==silq){
+							CompoundExp lbdy=null;
+							if(auto dw=cast(DoWhileExp)n.e) lbdy=dw.bdy;
+							else if(auto fe=cast(ForExp)n.e) lbdy=fe.bdy;
+							else if(auto re=cast(RepeatExp)n.e) lbdy=re.bdy;
+							else if(auto we=cast(WhileExp)n.e) lbdy=we.bdy;
+							r~=entryStateTypes(n,lbdy,r);
+						}
 						static if(language==silq) if(auto dw=cast(DoWhileExp)n.e){
 							Id[Id] after;
 							if(n.inR){
@@ -4478,7 +4523,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				if(!p[2]||!p[2].subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(p[2],true)) continue;
 				auto use=mkId(v);
 				use.moved=true;
-				r~=define(mkId(v),annot(use,p[2].copy()));
+				r~=defineUnion(v,annot(use,p[2].copy()));
 			}
 			return r;
 		}
