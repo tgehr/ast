@@ -1482,6 +1482,10 @@ abstract class Scope{
 		}
 		return null;
 	}
+	final bool isConstBesides(Declaration decl,scope bool delegate(Identifier) ignored){ // (`isConst` by other reads than the `ignored` ones, see `ast.semantic_.openExitArrays`)
+		foreach(ref prop;nestedDeclProp(decl)) foreach(read;prop.constBlock) if(!ignored(read)) return true;
+		return false;
+	}
 	final Declaration[] constBlocked(){ // (a superset of the declarations that `isConst` holds for)
 		Declaration[] r;
 		foreach(ref props;&nestedDeclProps) r~=props.blocked;
@@ -3442,25 +3446,25 @@ abstract class Scope{
 				for(auto x=d;x;x=x.splitFrom) goneLocals.insert(x);
 			});
 		}
-		static if(language==silq){
-			foreach(sc;scopes){
-				if(auto bsc=cast(BlockScope)sc) if(bsc.keepConstLocals) continue;
-				keys.forEach(sc.rnsymtab.dup,(Declaration d){
-					if(cast(DeadDecl)d||d.isSemError()||!isConstLocal(d)) return;
-					if(sc.rnsymtab.get(d.getId,null) !is d) return;
-					auto origin=originOf(d);
-					if(!origin.scope_||!origin.scope_.isNestedIn(sc)) return;
+		foreach(sc;scopes){
+			if(auto bsc=cast(BlockScope)sc) if(bsc.keepConstLocals) continue;
+			keys.forEach(sc.rnsymtab.dup,(Declaration d){
+				if(cast(DeadDecl)d||d.isSemError()||!isConstLocal(d)) return;
+				if(sc.rnsymtab.get(d.getId,null) !is d) return;
+				auto origin=originOf(d);
+				if(!origin.scope_||!origin.scope_.isNestedIn(sc)) return;
+				static if(language==silq){
 					if(!sc.canForgetAppend(d)){
 						if(!sc.lastUses.betterUnforgettableError(d,sc))
 							sc.error(format("`const` variable `%s` cannot be forgotten at the end of its scope",d.getName),d.loc);
 						d.setSemForceError();
-					}else{
-						sc.consume(d,null); // (not merged, e.g., with a variable of the same name in another branch)
-						sc.clearConsumed();
-						for(auto x=d;x;x=x.splitFrom) goneConstLocals.insert(x);
+						return;
 					}
-				});
-			}
+					sc.consume(d,null); // (not merged, e.g., with a variable of the same name in another branch)
+					sc.clearConsumed();
+				}else if(scopes.all!((t){ auto td=t.rnsymtab.get(d.getId,null); return td&&!cast(DeadDecl)td; })) return; // (merged, as for `goneLocals`)
+				for(auto x=d;x;x=x.splitFrom) goneConstLocals.insert(x);
+			});
 		}
 		symtab=scopes[0].symtab.dup;
 		auto log=rnsymtab.changeLog,logged=logSinceNesting&&rnsymtab.isLogging&&scopes[0].logSinceNesting;

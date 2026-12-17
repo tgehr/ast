@@ -1371,8 +1371,10 @@ private void decayWitnessValue(DefineExp be){ // (the witness of a decay has the
 		return;
 	}
 }
-Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFacts,Scope sc,ref StmFlags flags,bool resetConst){ // (the variables that are arrays after the loop and whose lengths the facts after it mention are opened by definitions `x:=x`, see `opensArray`, so that the facts relate the witnesses of their lengths to other values, e.g., `n₍₁₎=n` for `x:𝔹^n₍₁₎` after `while x.length≠n { x~=[H(0)]; }`, see `openingFact`; not again for a copy of the analyzed code, which has those definitions, see `WhileExp.exitOpened`)
+Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFacts,Scope sc,ref StmFlags flags,bool resetConst,Expression cond=null){ // (the variables that are arrays after the loop and whose lengths the facts after it mention are opened by definitions `x:=x`, see `opensArray`, so that the facts relate the witnesses of their lengths to other values, e.g., `n₍₁₎=n` for `x:𝔹^n₍₁₎` after `while x.length≠n { x~=[H(0)]; }`, see `openingFact`; not again for a copy of the analyzed code, which has those definitions, see `WhileExp.exitOpened`; `cond`: the condition that the analysis evaluated after the loop and drops, whose reads do not keep the arrays `const`, e.g., in PSI, where they end with the statement, see `expressionSemantic`)
 	if(loop.exitOpened||!exitFacts.facts.length||result.isSemError()||definitelyReturns(result)) return result;
+	Identifier[] condReads;
+	if(cond) foreach(x;cond.subexpressions) if(auto id=cast(Identifier)x) if(id.constLookup) condReads~=id;
 	Declaration[] opened;
 	foreach(f;exitFacts.facts) foreach(side;f.sides) foreach(x;side.subexpressions){
 		auto fe=cast(FieldExp)x;
@@ -1381,7 +1383,8 @@ Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFact
 		if(!id||!id.meaning||id.meaning !in exitFacts.exitVersions||!id.meaning.name) continue;
 		auto cur=sc.rnsymtab.get(id.meaning.getId,null);
 		if(!cur||cast(DeadDecl)cur||cur.isSemError()||opened.canFind(cur)||!cast(VarDecl)cur||!cast(ArrayTy)typeForDecl(cur)) continue;
-		if(!cur.scope_||cur.scope_.getFunction() !is sc.getFunction()||sc.isConst(cur)||!sc.canSplit(cur)) continue;
+		if(!cur.scope_||cur.scope_.getFunction() !is sc.getFunction()||sc.isConstBesides(cur,(Identifier read)=>condReads.canFind!(r=>r is read))||!sc.canSplit(cur)) continue;
+		static if(language!=silq) if(cur.scope_ !is sc) continue; // (in PSI, a definition does not split a variable of an enclosing scope, see `Scope.tryPrepareRedefine`)
 		opened~=cur;
 	}
 	if(!opened.length) return result;
@@ -3507,7 +3510,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		result=lowerLoop(we,state,sc,flags,constForgets);
 	if(result.isSemCompleted()||result.isSemError()) // (also after an error in the loop, e.g., for `q` in `while k<2 { if tqx { forget(q); assert(false); } k+=1; }`)
 		result=anchorLoopConstForgets(sc,result,constForgets,state.loopScope,state.forgetScope,result !is we,state.earlierScopes);
-	result=openExitArrays(we,result,exitFacts,sc,flags,resetConst);
+	result=openExitArrays(we,result,exitFacts,sc,flags,resetConst,fcond);
 	exitFacts.add(we,result,sc);
 	return result;
 }
@@ -9474,7 +9477,7 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 		be.e1=expressionSemantic(be.e1,context.nestLhs);
 		propErr(be.e1,be);
 		if(auto id=cast(Identifier)be.e1){
-			if(id.meaning){
+			if(id.meaning&&!id.meaning.isToplevelDeclaration()){ // (not consumed, see `Scope.checkConsumable`)
 				if(sc.canInsert(id.meaning.name.id))
 					sc.unconsume(id.meaning); // TODO: ok?
 			}
