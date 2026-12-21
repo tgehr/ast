@@ -14536,6 +14536,7 @@ void resetFunction(FunctionDef fd,FunctionDef cause)in{
 	//imported!"util.io".writeln("RESETTING: ",fd," FROM ",cause);
 	assert(!fd.isSemFinal());
 }do{
+	static if(language==silq) if(fd.readsReplacedComponent) fd.reanalyzedAfterComponentRead=true; // (with the captures of the earlier analysis, see `functionDefSemantic`)
 	auto crepls=fd.scope_.allComponentReplacements();
 	foreach(i,crepl;crepls){ // reset component replacements
 		static assert(is(typeof(crepl):T*,T));
@@ -14822,6 +14823,10 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 	}
 	static if(language==silq) if(fd.captureReanalysis&&!fd.isSemFinal()){
 		fd.captureReanalysis=false;
+		resetFunction(fd,fd);
+		return functionDefSemantic(fd,sc);
+	}
+	static if(language==silq) if(fd.readsReplacedComponent&&!fd.reanalyzedAfterComponentRead&&fd.ftypeFinal&&!fd.isSemFinal()){ // (whether it reads a replaced component or the aggregate that it captures depends on the captures, which its later code can add, e.g., `a` for `x:=a[0]; (a[1],a[2]):=(a[2],a[1]);` in a closure while `a[0]` is replaced: it is analyzed again with them, as a function whose type is inferred is, see `resetFunction`)
 		resetFunction(fd,fd);
 		return functionDefSemantic(fd,sc);
 	}

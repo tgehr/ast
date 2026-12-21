@@ -509,6 +509,7 @@ class FunctionDef: FixedPointDeclaration{
 		bool captureReanalysis=false;
 		Scope typeBoundary=null; // (of a closure within a type: the scope in which the analysis of the type started)
 		bool readsReplacedComponent=false; // (its source reads the component from the aggregate, see `LambdaExp.copyImpl`)
+		bool reanalyzedAfterComponentRead=false; // (see `ast.semantic_.functionDefSemantic`)
 		ComponentCaptureDecl[] componentCaptures; // (of the components that it and the closures nested in it access, see `ast.semantic_.captureComponent`)
 		Declaration[] wholeAggregates; // (of component captures, which its context holds entirely all the same, as it or a closure nested in it accesses a component of them without one, see `ast.semantic_.heldComponents`)
 		Declaration[] typeofMentions; // (the variables of enclosing scopes that `typeof` operands in the function mention without capturing them, e.g., `b` in `λ(x:typeof(X(b)))qfree⇒x`, see `ast.reverse.reverseFunction`)
