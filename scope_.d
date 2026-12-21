@@ -2277,8 +2277,7 @@ abstract class Scope{
 	Declaration lookupImpl(Identifier ident,bool rnsym,bool lookupImports,Lookup kind,Scope origin,DeadDecl[]* failures){
 		return lookupHereFrom(ident,rnsym,origin,failures);
 	}
-	Identifier getRenamed(Identifier cname){
-		auto name=cname.id;
+	Identifier getRenamed(Identifier cname,Id name){ // (`name`: of the declaration, whose earlier rename `cname` may be, e.g., of a parameter of a local function that a reversal at run time analyzes again: a consumed variable of that name does not take it, as for the versions that the body of the function defines)
 		bool takenByConsumed(){ // (by a consumed variable with a different name that was renamed to `cname`)
 			for(Scope sc=this;sc;sc=sc.parentScope())
 				if(auto dd=cast(DeadDecl)sc.peekSymtab(cname.id,true))
@@ -2297,7 +2296,7 @@ abstract class Scope{
 	}
 	protected final void rename(Declaration decl){
 		auto cname=decl.rename?decl.rename:decl.name;
-		decl.rename=getRenamed(cname);
+		decl.rename=getRenamed(cname,decl.name?decl.name.id:cname.id);
 	}
 	final Declaration lookupHere(Identifier ident,bool rnsym,Lookup kind,DeadDecl[]* failures){
 		auto meaning=lookupHereImpl(ident,rnsym,failures);
