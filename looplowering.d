@@ -7144,17 +7144,29 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 		}else if(auto fd=cast(FunctionDef)st){
 			if(!fd.name||fd.isSemError()) continue;
 			consider(i,fd.name.id,fd,null,Entry(top,i));
-		}else if(auto we=cast(WithExp)st){ // (the type variables that its body defines from those of the transformation, which are not available after the loop: by their values, e.g., `t:=uint[n]` for `with { const w:=uint[n]; } do { t:=w; }` before `x:=6:t`, which is computed again as well, see `typeVariableValue`)
+		}else if(auto we=cast(WithExp)st){ // (the type variables that its body defines, e.g., `c:=𝔹^m` for `x coerce c` after the loop; those that it defines from the variables of the transformation, which are not available after the loop, by their values, e.g., `t:=uint[n]` for `with { const w:=uint[n]; } do { t:=w; }` before `x:=6:t`, which is computed again as well, see `typeVariableValue`)
 			static if(language==silq){
 				import ast.reverse:definedNames;
 				auto transNames=definedNames(we.trans);
 				bool transLocal(Declaration d){ return d.name&&transNames.canFind(d.name.id)&&d.scope_&&d.scope_.isNestedIn(loop.bdy.blscope_); }
-				foreach_reverse(bst;flattenStatementBlocks(we.bdy.s.dup)){
+				auto bss=flattenStatementBlocks(we.bdy.s.dup);
+				auto writtenAt=new SetX!Id[](bss.length+1); // (by each statement of the body, and by the transformation)
+				foreach(j,bst;bss) ExitDefinitions.writes(bst,writtenAt[j]);
+				ExitDefinitions.writes(we.trans,writtenAt[$-1]);
+				SetX!Id later; // (the names that the rest of the body defines: their earlier definitions are not the ones at the exit)
+				foreach_reverse(j,bst;bss){
+					scope(exit) foreach(v;writtenAt[j]) later.insert(v);
 					auto de=cast(DefineExp)bst;
 					auto id=de?cast(Identifier)de.e1:null;
-					if(!id||!id.meaning||!id.type||!isTypeTy(id.type)) continue;
-					auto value=unfoldTypeVariables(de.e2,&transLocal);
-					if(value is de.e2||value.freeIdentifiers.any!(x=>x.meaning&&transLocal(x.meaning))) continue;
+					if(!id||!id.meaning||!id.type||!isTypeTy(id.type)||varName(id) in later) continue;
+					bool local(Declaration d){ return transLocal(d)||d.scope_&&d.scope_.isNestedIn(we.bdy.blscope_); } // (also the type variables of the body, by their values, e.g., `𝔹^m` for `c:=d` after `d:=𝔹^m`)
+					auto value=unfoldTypeVariables(de.e2,&local);
+					MapSX!(Id,Expression) known; // (the classical values of the body by their known values, e.g., `m` for `n:=dup(m)`)
+					foreach(x;value.freeIdentifiers) if(x.meaning&&!transLocal(x.meaning)&&local(x.meaning)&&x.type&&!isTypeTy(x.type)) if(auto kv=knownValueOf(x.meaning)) known[x.id]=kv;
+					if(known.length) value=value.substitute(known).eval();
+					if(value.freeIdentifiers.any!(x=>x.meaning&&transLocal(x.meaning))) continue;
+					bool changedWithin(Identifier x){ auto v=varName(x); return iota(writtenAt.length).any!(l=>l!=j&&v in writtenAt[l]); } // (the value reads the versions from before the `with` statement, see `readsAvailable`)
+					if(value.freeIdentifiers.any!(x=>x.meaning&&!x.meaning.isToplevelDeclaration()&&changedWithin(x))) continue;
 					consider(i,varName(id),value,de,Entry(top,i));
 				}
 			}
