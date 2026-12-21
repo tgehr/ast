@@ -4014,17 +4014,19 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		use.moved=true;
 		stmts~=defineUnion(v,annot(use,p[2].copy()));
 	}
+	static if(language==silq) SetX!Id stateTyped; // (the names of the variables that the definitions below give the types of the loop state)
 	static if(language==silq) foreach(decl;state.origStateSnapshot.declarations().sort!((a,b)=>a.getId.str<b.getId.str)){ // (the other variables whose types mention variables that the loop changes get the types of the loop state, by a definition of a tuple, which does not open a union, as for the variables that a lowered loop does not mention, see `lowerLoopImpl`: the main loop may not mention them, e.g., `z` for `z:=vector(t[0],0:𝔹)` where the loop only reads it in a nested loop that the main loop drops, so that `t[1]=5` would not decay its type)
 		if(!decl.name) continue;
-		auto v=decl.getId;
-		if(v in liftedNames||v in carriedNames) continue;
+		auto v=decl.name.id; // (by its name, as the lifted variables, not by its internal name, which differs in a function of a lowered loop, e.g., `q'` for `q`)
+		if(v in liftedNames||v in carriedNames||v in stateTyped) continue;
 		auto type=typeForDecl(decl);
 		if(!type||!mentions(type,true)) continue;
-		auto htype=state.prevStateSnapshot.typeOf(v);
+		auto htype=state.prevStateSnapshot.typeOf(decl.getId);
 		if(!htype||htype==type||mentions(htype,true)||!isSubtype(type,htype)) continue;
 		auto use=mkId(v);
 		use.moved=true;
 		stmts~=define(setLoc(new TupleExp([cast(Expression)mkId(v)])),setLoc(new TupleExp([annot(use,htype.copy())])));
+		stateTyped.insert(v);
 	}
 	Id[Id] copyOf;
 	auto liftedOrder=sorted(liftedNames).filter!(v=>v in mLive).array;
