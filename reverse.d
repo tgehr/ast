@@ -1215,6 +1215,48 @@ private bool hasLoop(Expression e){
 }
 
 static if(language==silq)
+private void eliminateLocalWitnesses(Expression e,Scope sc){ // (the types in the reversed statements of a function that mention witnesses of unions that the function opens, e.g., `𝔹^n₍₀₎` for the reversal of `[]:=ys` after `ys:=ys:𝔹[]`: the reversal runs before the definitions that declare them, so they become the types that do not mention them, e.g., `𝔹[]`, as for `eliminateVariables`; `sc`: the scope of the function, where the witnesses of enclosing functions are available)
+	bool local(Identifier id){
+		if(!id.name.canFind("₍")) return false; // (see `isUnionWitness`: the copies of the types do not keep the meanings)
+		auto probe=mk!Identifier(id.loc,id.id);
+		return !sc.lookup(probe,false,true,Lookup.probing,null);
+	}
+	bool mentions(Expression t){
+		foreach(id;t.freeIdentifiers) if(local(id)) return true;
+		return false;
+	}
+	Expression eliminate(Expression t){ // (on the copies of the types, which the analysis of the reversed function evaluates)
+		if(!mentions(t)) return t;
+		Expression r=null;
+		if(auto vt=cast(VectorTy)t){
+			if(auto next=eliminate(vt.next)) r=mentions(vt.num)?new ArrayTy(next):new VectorTy(next,vt.num);
+		}else if(auto at=cast(ArrayTy)t){
+			if(auto next=eliminate(at.next)) r=new ArrayTy(next);
+		}else if(auto tt=cast(TupleTy)t){
+			Expression[] types;
+			foreach(x;tt.types){
+				auto w=eliminate(x);
+				if(!w) return null;
+				types~=w;
+			}
+			r=new TupleTy(types);
+		}else if(auto ct=cast(ClassicalTy)t){
+			if(auto inner=eliminate(ct.inner)) r=new ClassicalTy(inner);
+		}
+		if(r) r.loc=t.loc;
+		return r;
+	}
+	void visit(Expression x){
+		if(!x) return;
+		if(auto tae=cast(TypeAnnotationExp)x) if(tae.t) if(auto t=eliminate(tae.t)) if(t !is tae.t){
+			tae.t=t;
+			tae.type=null;
+		}
+		foreach(c;x.components) visit(c);
+	}
+	visit(e);
+}
+static if(language==silq)
 FunctionDef reverseFunction(FunctionDef fd)in{
 	assert(fd.scope_&&fd.ftype&&fd.ftype.captureAnnotation<=CaptureAnnotation.const_&&fd.ftype.annotation>=Annotation.mfree);
 }do{
@@ -1487,6 +1529,7 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 			enforce(0,text("errors while reversing function"));
 		}
 		if(sc.handler.nerrors!=nerrors) enforce(0,text("errors while reversing function")); // (the reversal of a statement is not supported: the analysis of the reversed function would only report the uses of what it then does not define, e.g., `v` for `y:=(λ()⇒move(v))();`)
+		static if(language==silq) eliminateLocalWitnesses(rev,sc);
 		static if(language==silq) auto copies=copiesOf(rev,copied.map!(n=>cast(Id[2])[n,n]).array,excludedCopied,fd.loc,result.fscope_); // (an excluded one is reversed in place from the version that the reversal receives)
 		else Expression[] copies=[];
 		body_.s=mergeCompound((constUnpack?[constUnpack]:[])~copies~rev.s)~[argRet];

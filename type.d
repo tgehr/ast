@@ -1065,7 +1065,9 @@ class ProductTy: Type{
 		return cod.freeVarsImpl(v=>names.canFind(v.id)?0:dg(v));
 	}
 	override int freeIdentifiersImpl(scope int delegate(Identifier) dg){
-		if(auto r=dom.freeIdentifiersImpl(dg)) return r;
+		if(dom){
+			if(auto r=dom.freeIdentifiersImpl(dg)) return r;
+		}else foreach(p;params) if(auto ty=p.vtype?p.vtype:p.dtype) if(auto r=ty.freeIdentifiersImpl(dg)) return r; // (a copy without semantic analysis, e.g., in the reversal of a function, as for `UnionTy`)
 		return cod.freeIdentifiersImpl(id=>names.canFind(id.id)?0:dg(id));
 	}
 	private ProductTy relabel(Id oname,Id nname)in{
