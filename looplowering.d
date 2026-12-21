@@ -4295,6 +4295,39 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(u;vars) names.remove(u);
 			return names;
 		}
+		static if(language==silq) static CompoundExp loopBody(Expression e){
+			if(auto dw=cast(DoWhileExp)e) return dw.bdy;
+			if(auto fe=cast(ForExp)e) return fe.bdy;
+			if(auto re=cast(RepeatExp)e) return re.bdy;
+			if(auto we=cast(WhileExp)e) return we.bdy;
+			return null;
+		}
+		static if(language==silq) static int lastAt(Expression[] ss,Id v){ // (1: forgotten by the last statement of `ss` that forgets or defines `v`, also within nested statements, 2: defined, 0: neither)
+			bool target(Expression e){
+				if(auto tpl=cast(TupleExp)e) return tpl.e.any!target;
+				auto id=cast(Identifier)e;
+				return id&&id.id==v;
+			}
+			foreach_reverse(i,s;ss){
+				if(auto ce=cast(CompoundExp)s){ if(auto k=lastAt(ce.s,v)) return k; }
+				else if(auto fe=cast(ForgetExp)s){ if(target(fe.var)) return 1; }
+				else if(auto de=cast(DefineExp)s){ if(target(de.e1)) return 2; }
+				else if(auto ite=cast(IteExp)s){
+					auto a=lastAt(ite.then.s,v),b=ite.othw?lastAt(ite.othw.s,v):0;
+					if(a==1||b==1) return 1; // (the merge forgets it)
+					if(a==2&&b==2) return 2;
+					if(a||b) return lastAt(ss[0..i],v)==1?1:2; // (defined in one branch only: kept by the merge where it is defined before)
+				}else if(auto dw=cast(DoWhileExp)s){
+					if(auto k=lastAt(dw.bdy.s,v)) return k; // (the loop ends after the body)
+					if(dw.reset) if(auto k=lastAt(dw.reset.s,v)) return k;
+				}else if(auto l=loopBody(s)){ if(auto k=lastAt(l.s,v)) return k; }
+				else if(auto we=cast(WithExp)s){
+					if(we.bdy) if(auto k=lastAt(we.bdy.s,v)) return k;
+					if(auto k=lastAt(we.trans.s,v)) return k;
+				}
+			}
+			return 0;
+		}
 		static if(language==silq) Expression[] resetStateTypes(SliceNode n,DoWhileExp dw,Expression[] reset){ // (the lifted variables that a nested `do`-`while` loop recomputes end its iterations with the types of its state where these are unions, as in the main loop, see `stateTypes`: the recomputation reads the values that the loop changes from the logs, e.g., `t` for `q:=vector(t[0],dup(x))` in the reset after `t=[3,1]` in the body, and the next iteration would weaken the type of `q`, which mentions the logged value, see `weakenedExitType`; not those that the recomputed `reset` forgets at its end, e.g., for the body `forget(q); q:=vector(t[0],dup(x));`)
 			Expression[] r;
 			if(!dw.bdy.blscope_) return r;
@@ -4305,19 +4338,6 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(c;m.a~m.b) collect(c);
 			}
 			foreach(c;n.a~n.b) collect(c);
-			int lastAt(Expression[] ss,Id v){ // (1: forgotten by the last statement of `ss` that forgets or defines `v`, 2: defined, 0: neither)
-				bool target(Expression e){
-					if(auto tpl=cast(TupleExp)e) return tpl.e.any!target;
-					auto id=cast(Identifier)e;
-					return id&&id.id==v;
-				}
-				foreach_reverse(s;ss){
-					if(auto ce=cast(CompoundExp)s){ if(auto k=lastAt(ce.s,v)) return k; }
-					else if(auto fe=cast(ForgetExp)s){ if(target(fe.var)) return 1; }
-					else if(auto de=cast(DefineExp)s){ if(target(de.e1)) return 2; }
-				}
-				return 0;
-			}
 			foreach(v;classVars[S.cls]){
 				if(v !in defined||lastAt(reset,v)==1) continue;
 				Expression type=null;
@@ -4329,7 +4349,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			return r;
 		}
-		static if(language==silq) Expression[] entryStateTypes(SliceNode n,CompoundExp bdy,Expression[] before){ // (the lifted variables that a nested loop recomputes start it with the types of its state where these are unions, as the iterations end with them, see `stateTypes`: the recomputation does not run the code of the main loop that gives them such a type before the nested loop, e.g., a loop that changes `t` after `q:=vector(t[0],dup(x));`)
+		static if(language==silq) Expression[] entryStateTypes(SliceNode n,CompoundExp bdy,Expression[] before){ // (the lifted variables that a nested loop recomputes start it with the types of its state where these are unions, as the iterations end with them, see `stateTypes`: the recomputation does not run the code of the main loop that gives them such a type before the nested loop, e.g., a loop that changes `t` after `q:=vector(t[0],dup(x));`; also those that it weakens, also where the recomputation omits it)
 			Expression[] r;
 			if(!bdy||!bdy.blscope_) return r;
 			SetX!Id defined;
@@ -4339,23 +4359,11 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(c;m.a~m.b) collect(c);
 			}
 			foreach(c;n.a~n.b) collect(c);
-			bool forgottenBefore(Expression[] ss,Id v){ // (the last statement of `ss` that forgets or defines `v` forgets it, e.g., the `forget(q)` that the recomputation of a nested `do`-`while` loop moves before the loop for its first iteration)
-				bool target(Expression e){
-					if(auto tpl=cast(TupleExp)e) return tpl.e.any!target;
-					auto id=cast(Identifier)e;
-					return id&&id.id==v;
-				}
-				foreach_reverse(s;ss){
-					if(auto ce=cast(CompoundExp)s){ if(forgottenBefore(ce.s,v)) return true; }
-					else if(auto fe=cast(ForgetExp)s){ if(target(fe.var)) return true; }
-					else if(auto de=cast(DefineExp)s){ if(target(de.e1)) return false; }
-				}
-				return false;
-			}
 			foreach(v;classVars[S.cls]){
-				if(v !in defined||forgottenBefore(before,v)) continue;
+				if(lastAt(before,v)==1) continue; // (forgotten before the loop, e.g., by the `forget(q)` that the recomputation of a nested `do`-`while` loop moves before the loop for its first iteration)
 				Expression type=null;
-				foreach(d;bdy.blscope_.splitVars) if(d.name&&d.name.id==v&&d.splitFrom) type=typeForDecl(d.splitFrom);
+				if(v in defined){ foreach(d;bdy.blscope_.splitVars) if(d.name&&d.name.id==v&&d.splitFrom) type=typeForDecl(d.splitFrom); }
+				else foreach(c;bdy.blscope_.entryConversions) if(c[0].getId==v) type=c[2]; // (one that the nested loop does not recompute but weakens at its start, see `BlockScope.entryConversions`: otherwise its join with a later definition, e.g., in a branch, would be an array)
 				if(!type||!type.subexpressions.any!(x=>!!cast(UnionTy)x)||mentions(type,true)) continue;
 				auto use=mkId(v);
 				use.moved=true;
@@ -4381,6 +4389,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					}else r~=forgetOf(names.get(u,u));
 				}
 				scope(success) foreach(u;sorted(S.dispAfter[n.id])) r~=forgetOf(names.get(u,u));
+				static if(language==silq) if(!S.kept[n.id]&&n.kind==K.loop) r~=entryStateTypes(n,loopBody(n.e),r); // (a nested loop that the recomputation omits weakens the types of the lifted variables as well, see `entryStateTypes`)
 				if(!S.kept[n.id]) continue;
 				final switch(n.kind){
 					case K.atom:{
@@ -4453,14 +4462,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						auto bnames=without(names,changed);
 						auto outer=declaredWitnesses.dup;
 						scope(exit) if(!cast(DoWhileExp)n.e) declaredWitnesses=outer; // (the body of a `do`-`while` loop declares them for the code after it)
-						static if(language==silq){
-							CompoundExp lbdy=null;
-							if(auto dw=cast(DoWhileExp)n.e) lbdy=dw.bdy;
-							else if(auto fe=cast(ForExp)n.e) lbdy=fe.bdy;
-							else if(auto re=cast(RepeatExp)n.e) lbdy=re.bdy;
-							else if(auto we=cast(WhileExp)n.e) lbdy=we.bdy;
-							r~=entryStateTypes(n,lbdy,r);
-						}
+						static if(language==silq) r~=entryStateTypes(n,loopBody(n.e),r);
 						static if(language==silq) if(auto dw=cast(DoWhileExp)n.e){
 							Id[Id] after;
 							if(n.inR){
