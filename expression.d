@@ -1746,6 +1746,7 @@ class TypeofExp: Expression{
 
 	override Expression evalImpl(){ return this; }
 	mixin VariableFree;
+	override int freeVarsImpl(scope int delegate(Identifier) dg){ return e.freeVarsImpl(dg); } // (the type depends on the variables of the operand, e.g., `n` for `typeof(vector(n,0:𝔹))` in the type of a parameter of a lambda, which the transformations of loops see as a read of `n`)
 	override int componentsImpl(scope int delegate(Expression) dg){ return dg(e); }
 }
 
