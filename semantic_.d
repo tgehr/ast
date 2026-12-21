@@ -11901,6 +11901,7 @@ Expression wrapAliasedConstReadDefs(Expression r,Expression stmt,Scope sc){
 	if(acr.defsWrapped||!acr.analyzedDefs) return r;
 	acr.defsWrapped=true;
 	acr.analyzedDefs.s~=r;
+	if(definitelyReturns(r)) acr.analyzedDefs.type=bottom; // (as for an analyzed block, e.g., where the statement calls a function that does not return)
 	propErr(r,acr.analyzedDefs);
 	return acr.analyzedDefs;
 }
