@@ -164,9 +164,28 @@ Expression rescopeLet(LetExp le,MapSX!(Id,Expression) active){
 		foreach(id;v.freeIdentifiers) if(!id.meaning) return let.result;
 	}
 	if(le.reanalyzing) return let.result; // (its analysis reaches it again, e.g., a function called within the type of a parameter of the function that it returns, `h(1)` in `def h(m:!ℕ)⇒λ(x:!𝔹^(let { r:=h(1); } in m))⇒x;`)
+	if(consumesCaptured(le)) return let.result;
 	le.reanalyzing=true;
 	scope(exit) le.reanalyzing=false;
 	return reanalyzeLet(let.result,cast(TypeScope)bs?(cast(TypeScope)bs).origin:bs);
+}
+private bool consumesCaptured(LetExp le){ // (whether a local function of the analyzed `let` expression consumes a variable from outside by capturing it, which the analysis of a copy in its own scope cannot consume again, see `reanalyzeLet`, e.g., `x` in `let { def f(){ w:=move(x); return 1; } const a:=r; } in dup(a)`)
+	import std.algorithm: any;
+	SetX!Id free;
+	le.freeVarsImpl((id){ free[id.id]=[]; return 0; });
+	bool r=false;
+	void visit(Expression e){
+		if(!e||r) return;
+		auto fd=cast(FunctionDef)e;
+		if(auto lam=cast(LambdaExp)e) fd=lam.fd;
+		if(fd){
+			if(fd.fscope_&&fd.capturedDecls.any!(d=>d.name&&d.name.id in free&&d in fd.captures&&fd.isConsumedCapture(d))) r=true;
+			return visit(fd.body_);
+		}
+		foreach(c;e.components) visit(c);
+	}
+	visit(le);
+	return r;
 }
 // the substituted values may have more precise types than the variables they replace: the most precise types
 // are determined by analyzing the result again, as for any copy that is analyzed later (e.g., an inferred generic argument)
