@@ -2789,6 +2789,7 @@ Expression[] branchNarrowings(IteExp ite,CompoundExp b,Id[] names,Id[] given){ /
 		auto m=mergedVersion([ite.then,ite.othw],n);
 		if(!m){ // (both branches forget it, but the reversal receives the version after the classical part of the statement, which merges them, see `projected`, e.g., `j` for `if j==0 { j+=1; xs[j]:=H(xs[j]); } else { j-=2; }` at the last use of `j`)
 			if(!given.canFind(n)) continue;
+			if(definedWithin(b).canFind(n)) continue; // (not where the branch defines it again, also in the body of a `with` statement, whose reversal recomputes the new versions: the classical part of the statement, whose versions nothing reads, need not recompute them, and then the reversal of the branch receives the version before the statement, e.g., `v` for `if c { with { … } do { xs[u]:=X(xs[u]); forget(v); v:=0; } } else { v+=1; }` at the last use of `v`)
 			auto ty=forgottenType(b,n),other=forgottenType(b is ite.then?ite.othw:ite.then,n);
 			if(!other&&!(b is ite.then?ite.othw:ite.then)) other=typeBefore([ite.then,ite.othw],n);
 			if(!ty||!other) continue;
