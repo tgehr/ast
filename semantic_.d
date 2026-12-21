@@ -1975,12 +1975,13 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	Declaration[] decaying; // (a quantum one only where the code after the update mentions it or where it cannot be forgotten at its last use: otherwise, it is forgotten early there, which is the same uncomputation, see `Scope.tryUncomputeTypeDependents`)
 	foreach(d;dependents){
 		auto vd=cast(VarDecl)d;
-		auto type=vd?typeForDecl(vd):null;
-		if(captured&&vd&&vd.scope_&&vd.scope_.getFunction() !is sc.getFunction()) continue;
-		static if(language==silq) if(type&&!type.isClassical()&&!mentionedAfter(vd,sc,!sc.lastUses.canRedefine(vd))&&!sc.allowMerge&&sc.lastUses.canForget(vd,true,false)) continue; // (a definition of its name after the update redefines it, unless it can cancel the last use, see `Scope.tryPrepareRedefine`)
-		if(!vd||!type||vd is decl||vd.isConst||vd.isTemporary||!vd.scope_||vd.scope_.getFunction() !is sc.getFunction()||!visible(vd)||sc.isConst(vd)||typeConstBlocked(vd,sc)||unfoldTypeVariables(type) !is type) return []; // (not a temporary, e.g., the rest of the container of a `for` loop, whose elements keep their type)
+		auto fd=cast(FunctionDef)d; // (a local function, whose decay defines a variable of its name that holds its value, as `f:=f` would, e.g., `f` for `n=3` after `def f(x:𝔹^n)⇒0;`)
+		auto type=vd||fd?typeForDecl(d):null;
+		if(captured&&(vd||fd)&&d.scope_&&d.scope_.getFunction() !is sc.getFunction()) continue;
+		static if(language==silq) if(type&&!type.isClassical()&&!mentionedAfter(d,sc,!sc.lastUses.canRedefine(d))&&!sc.allowMerge&&sc.lastUses.canForget(d,true,false)) continue; // (a definition of its name after the update redefines it, unless it can cancel the last use, see `Scope.tryPrepareRedefine`)
+		if(!type||d is decl||d.isConst||vd&&vd.isTemporary||!d.scope_||d.scope_.getFunction() !is sc.getFunction()||!visible(d)||sc.isConst(d)||typeConstBlocked(d,sc)||unfoldTypeVariables(type) !is type) return []; // (not a temporary, e.g., the rest of the container of a `for` loop, whose elements keep their type)
 		types~=type;
-		decaying~=vd;
+		decaying~=d;
 	}
 	if(!decaying.length) return [];
 	bool sameValue(Declaration d){ return d is decl||d.canonicalSource is decl.canonicalSource; } // (the versions of the variable, e.g., the one before a block of the removal of loops that consumes it on a path that returns)
