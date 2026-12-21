@@ -6,6 +6,7 @@ import astopt;
 import ast.lexer,ast.scope_,ast.error;
 import ast.type,ast.expression,ast.semantic_;
 import ast.declaration;
+import ast.conversion: typeExplicitConversion;
 
 static if(language==silq):
 
@@ -147,8 +148,14 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 	assert(args.length==2);
 }do{
 	Expression.CopyArgs cargs={ preserveMeanings: true };
+	static bool aggregate(Expression type){ // (see below)
+		auto ty=unfoldTypeVariables(type);
+		return cast(TupleTy)ty||cast(ArrayTy)ty||cast(VectorTy)ty;
+	}
 	if(isEmpty(args[0].type)!=isEmpty(args[1].type)) // (compared at the type of the other operand, as in `cmpType`, e.g., `x==(1,)[2]`)
 		args=annotateEmpty(args,(isEmpty(args[0].type)?args[1]:args[0]).type,context);
+	else if(isEmpty(args[0].type)&&aggregate(args[0].type)!=aggregate(args[1].type)) // (both are empty, but only one is an aggregate, e.g., `(v,)[1]==v` for `v:!⊥^2`: compared at the type of the aggregate)
+		args=annotateEmpty(args,(aggregate(args[0].type)?args[0]:args[1]).type,context);
 	auto e0=args[0],e1=args[1];
 	auto ty0=unfoldTypeVariables(e0.type),ty1=unfoldTypeVariables(e1.type); // (see `shape`)
 	if(!cast(TupleTy)ty0&&!cast(ArrayTy)ty0&&!cast(VectorTy)ty0){
@@ -639,7 +646,10 @@ Expression[] annotateEmpty(Expression[] args,Expression type,ExpSemContext conte
 	auto r=args.dup;
 	foreach(ref arg;r){
 		if(!isEmpty(arg.type)) continue;
-		auto tae=mk!TypeAnnotationExp(arg.loc,arg,type,isSubtype(arg.type,type)?TypeAnnotationType.annotation:TypeAnnotationType.coercion); // (an empty tuple has no value either, e.g., of type `⊥ × !ℕ` for `(!𝔹^2) × !𝔹`)
+		auto value=arg;
+		if(!isSubtype(arg.type,type)&&!typeExplicitConversion(arg.type,type,TypeAnnotationType.coercion)) // (an empty aggregate of another shape, e.g., `v` of type `!⊥^2` compared with `w:!𝔹`: its value, which it does not have, as one of type `⊥`)
+			value=expressionSemantic(mk!TypeAnnotationExp(arg.loc,arg,bottom,TypeAnnotationType.coercion),context.nestConst);
+		auto tae=mk!TypeAnnotationExp(arg.loc,value,type,isSubtype(value.type,type)?TypeAnnotationType.annotation:TypeAnnotationType.coercion); // (an empty tuple has no value either, e.g., of type `⊥ × !ℕ` for `(!𝔹^2) × !𝔹`)
 		arg=expressionSemantic(tae,context.nestConst);
 	}
 	return r;
