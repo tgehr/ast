@@ -6729,6 +6729,10 @@ private Expression renameVariables(Expression c,Id[Id] names){
 	void ren(Expression y){
 		visitStm(y,(Expression z){
 			if(auto id=cast(Identifier)z) if(auto t=id.id in names) id.id=*t;
+			if(cast(UnionTy)z||cast(ProductTy)z) z.freeIdentifiersImpl((Identifier id){ // (types without components, see `UnionTy.componentsImpl`: their free variables, e.g., the witness `c₍₄₎` of an earlier decay in `⋃[j:!ℕ]. 𝔹^(c₍₄₎+j+1)`)
+				if(auto t=id.id in names) id.id=*t;
+				return 0;
+			});
 		});
 	}
 	walkShallow(c,(Expression x){ // (types)
