@@ -4084,6 +4084,13 @@ abstract class Scope{
 			else if(!inLet&&ts.length==2&&ts.all!(t=>t&&!local(t))&&lengthsDiffer(ts[0],ts[1])) others~=id;
 		});
 		names.sort!((a,b)=>a.str<b.str); // (the same order in every analysis of the conditional, e.g., in the copies of a loop body, where the order of the symbol table can differ: they reuse the witnesses of the first of their merged variables, see `givenName`)
+		if(auto bs0=cast(BlockScope)scopes[0]){ // (first the variables for which the analysis that this one is a copy of declares the witnesses, also where the copy renames others, e.g., in the main loop of a sliced loop, see `ast.looplowering.sliceLoop`: the others reuse those witnesses, see `givenName`)
+			auto gv=bs0.mergeWitnessVars;
+			if(gv.length){
+				size_t rank(Id v){ auto k=gv.countUntil(v); return k<0?gv.length:k; }
+				names.sort!((a,b)=>rank(a)<rank(b)||rank(a)==rank(b)&&a.str<b.str);
+			}
+		}
 		others.sort!((a,b)=>a.str<b.str);
 		Expression[] branchTypes; // (of the tuple of the types of `names`)
 		Expression joined=null;
