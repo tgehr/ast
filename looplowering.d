@@ -2875,14 +2875,19 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(l) visitStm(l,(Expression y){ lhsNodes.insert(y); });
 		});
 		CallExp[] calls;
-		visitStmSkip(s,(Expression x){
+		bool collect(Expression x){
 			if(cast(LambdaExp)x||cast(FunctionDef)x||x in lhsNodes) return false;
 			if(auto ce=cast(CallExp)x) if(nonQfreeCall(ce)&&ce.type&&ce.type.isClassical()&&!cast(FunTy)ce.type){
 				calls~=ce;
 				return false;
 			}
+			if(auto ite=cast(IteExp)x){ // (its branches do not run on every path: their calls cannot run before the statement, e.g., `measure(x)` in `x:=(if c then measure(x) else measure(x));`)
+				visitStmSkip(ite.cond,&collect);
+				return false;
+			}
 			return true;
-		});
+		}
+		visitStmSkip(s,&collect);
 		if(!calls.length) return null;
 		// (they are evaluated before the statement: they must not consume variables that it reads otherwise; the copies of
 		// the statement have to correspond to it)
