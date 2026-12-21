@@ -3778,7 +3778,7 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 			}
 		}
 		auto aliveAt=new Id[][](statements.length); // (the variables whose current versions the reversal of a statement sees as recomputed values)
-		alive=alive~copied;
+		foreach(n;copied) if(!alive.canFind(n)) alive~=n; // (once, also a variable that the block copies and whose version before it the reversal sees, e.g., `v` for the branch `with { … } do { xs[0]:=X(xs[0]); forget(v); v:=1; w+=2; }` of a conditional whose other branch defines `w` again: otherwise, the reversal of a statement preserves its version twice, see `preserved`)
 		foreach(i,s;statements){
 			aliveAt[i]=alive;
 			auto names=definedNames(s);
