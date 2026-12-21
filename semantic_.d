@@ -2105,7 +2105,7 @@ Expression lowerNondeterministicType(DefineExp be){ // (`w:=e; t:=uint[w];` for 
 
 Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool resetConst=true){
 	static if(language==silq) auto condConstContext=sc.saveConst();
-	if(ite.neverTaken<0) ite.neverTaken=writtenLiteral(ite.cond,true)?2:writtenLiteral(ite.cond,false)?1:0;
+	decideNeverTaken(ite);
 	ite.cond=conditionSemantic!true(ite,ite.cond,sc,InType.no);
 	static if(language==silq){
 		auto quantumControl=ite.cond.type&&!ite.cond.type.isClassical();
@@ -15205,6 +15205,12 @@ private int returnPaths(Expression e,bool orAborts){ // (0 unless `definitelyRet
 bool containsReturn(CompoundExp ce){ // (on some path)
 	foreach(x;ce.subexpressions) if(cast(ReturnExp)x) return true;
 	return false;
+}
+void decideNeverTaken(IteExp ite){ // (the branch that a literal condition never takes, as written, see `IteExp.neverTaken`: none where it is empty, which stays as it is, see `statementSemanticImpl(IteExp)`, also where a transformation puts code into it before the analysis, e.g., the code after the conditional, see `guard` in `ast.looplowering.erpLoopExplicit`)
+	if(ite.neverTaken>=0) return;
+	ite.neverTaken=writtenLiteral(ite.cond,true)?2:writtenLiteral(ite.cond,false)?1:0;
+	auto never=ite.neverTaken==1?ite.then:ite.neverTaken==2?ite.othw:null;
+	if(ite.neverTaken&&(!never||!never.s.length)) ite.neverTaken=0;
 }
 bool writtenLiteral(Expression e,bool value){ // (`true` or `false` as written, also before the analysis, e.g., in a copy)
 	if(auto id=cast(Identifier)e) return id.id==(value?Id.s!"true":Id.s!"false");

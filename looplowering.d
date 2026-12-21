@@ -7915,6 +7915,7 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 			}
 			if(returningBranch(s)){ // (as in normal mode, where the branch that returns diverges)
 				auto ite=cast(IteExp)s,rest=stms[i+1..$];
+				decideNeverTaken(ite); // (as written, before the other branch continues with `rest`)
 				CompoundExp continued(CompoundExp b){
 					auto nb=at(new CompoundExp(guard((b?b.s:[])~rest)));
 					if(b) nb.loc=b.loc;
@@ -8050,6 +8051,7 @@ Expression[] erpTransformImpl(Expression[] stms,Expression[] tail,out bool ok,Se
 			auto vars=erpKey(s) in erpJoins;
 			auto ite=cast(IteExp)s;
 			if(ite&&endsWithReturn(ite.then)!=(ite.othw&&endsWithReturn(ite.othw))){ // (the rest only continues the branch that does not return, as the code after the conditional does in normal mode, see `continuedBranch`, e.g., after `if l { while true { if k { return x; } } }`, also for a conditional without the variables of a join point, e.g., the exit test `if c{}else{ exit }` of a `do`-`while` loop with a continuation, which the lowering synthesizes; a join point would lose the dependencies of the variables that it passes, e.g., of `v` on `x` for `v:=dup(x)`)
+				decideNeverTaken(ite); // (as written, before the branch that does not return continues with `rest`)
 				if(!ite.othw){
 					ite.othw=new CompoundExp([]);
 					ite.othw.loc=ite.loc;
