@@ -789,7 +789,8 @@ final class LastUse{
 				sc=nsc&&sc.lastUses.parent?nsc.parent:null;
 			}
 			while(f&&f.kind==Kind.lazySplit&&f.splitFrom) for(f=f.splitFrom;f.forwardTo;f=f.forwardTo){} // (a version that continues into the nested scope: its last use before it)
-			return f&&!f.forwardTo&&f.kind.among(Kind.synthesizedForget,Kind.consumption)&&f.time<lu.time?f:null;
+			while(f&&f.kind==Kind.lazySplitSink&&f.forwardTo) f=f.forwardTo; // (also one that continues into later conditionals that do not use it: the last use that it stands for, e.g., `v1` for `m:=measure(v1); if k { } else { } a:=X(a); t:=measure(v2);`, as in straight-line code, see `throughEnds`)
+			return f&&(!f.forwardTo||f.kind==Kind.consumption&&f.consumedAt<lu.time)&&f.kind.among(Kind.synthesizedForget,Kind.consumption)&&f.time<lu.time?f:null; // (also one that stands for the consumptions in the branches of a nested conditional before it, whose other branches forget their versions at their splits, e.g., `v1` for `if k { v1:=move(v1); assert(false); }` before `a:=X(a)`: the version ends there on every path that continues after the conditional)
 		}
 		Dependency throughEnds(Dependency d,LastUse lu){ // (through the forgets and consumptions on the path of `lu` before it, which can be decided after it records the dependencies, e.g., for `v2` in `v1:=X(dup(v0)); v2:=!v1; e:=v2; if k { a:=X(a); t:=measure(v2); } else { m:=measure(v1); }` with `v0:=!a`: its dependency at `a:=X(a)` is `v1`, which the branch forgets at the split; or with `m:=measure(v1);` instead of the conditional, which consumes `v1` when the forget of `v0` cancels the implicit `dup` there)
 			if(d.isTop) return d;
