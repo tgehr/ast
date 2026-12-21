@@ -1224,6 +1224,11 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 	if(fd.reversed) return fd.reversed;
 	auto sc=fd.scope_, ft=fd.ftype;
 	auto asc=sc;
+	static if(language==silq){ // (the function is defined before a `return` of its scope, which hides the classical variables from outside from the code after it, see `Scope.hiddenAfterReturn`, while the run reverses it later, e.g., `s` in `def g(φ:𝔹)mfree{ if s==2 { φ:=X(φ); } return φ; } φ:=reverse(g)(φ); return measure(φ);` in a branch next to one that aborts)
+		Scope[] dropped;
+		for(Scope c=sc;c;c=c.parentScope()) if(c.returnDropped){ c.returnDropped=false; dropped~=c; }
+		scope(exit) foreach(c;dropped) c.returnDropped=true;
+	}
 	foreach(meaning;fd.capturedDecls){ // TODO: this is a bit hacky
 		if(meaning&&meaning.scope_&&meaning.scope_.canInsert(meaning.name.id)){
 			auto scope_=meaning.scope_;
