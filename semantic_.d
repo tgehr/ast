@@ -3431,6 +3431,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	void setupWhileIter(BlockScope wesc,ref Expression ncond){
 		FunctionDef reason;
 		ncond=we.cond.copy(cargs);
+		static if(language==silq) auto numLastUses=wesc.lastUses.numAdded;
 		{
 			auto handler=wesc.handler,suppress=condReported;
 			if(suppress) handler.suppress++;
@@ -3442,7 +3443,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 			import ast.type:freeIdentifiers;
 			foreach(id;ncond.freeIdentifiers)
 				if(id.meaning&&id.meaning.name&&id.meaning.name.id !in redefined)
-					if(auto lu=wesc.lastUses.get(id.meaning,true)) if(lu.use is id) lu.loopGuard=true;
+					if(auto lu=wesc.lastUses.get(id.meaning,true)) if(lu.use is id||lu.index>=numLastUses) lu.loopGuard=true; // (also one merged from a `let` expression in the condition, e.g., for `k` in `(let{ a:=dup(k); } in a)<2`)
 			wesc.clearConsumed();
 		}
 		wesc.facts=conditionFacts(ncond,true);
