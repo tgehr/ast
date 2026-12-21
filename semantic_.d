@@ -12515,7 +12515,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 		auto dep=getDependency(idx.e,sc);
 		if(auto id=getIdFromIndex(idx))
 			if(id.meaning)
-				sc.pushUp(dep,id.meaning);
+				sc.pushUp(dep,dependencyDecl(id,sc)); // (the declaration that `getDependency` tracks, e.g., for a closure that captures a version that a branch splits, the version of the enclosing function, whose dependency is unknown in the closure, as for other captures)
 		static bool pathConverts(Expression e){ // (see `expressionSemanticImpl(SliceExp)`)
 			for(;;){
 				if(auto tae=cast(TypeAnnotationExp)e){
@@ -12531,7 +12531,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 			auto bid=access is idx?getIdFromIndex(idx):!imprecise&&cid&&!pathConverts(idx)&&throughSliceChecks(idx,checks,sc)?cid:null; // (through slices, the component that it accesses, see `componentThroughSlices`, after checking the bounds of the slices, see `buildIndexReplacements`)
 			if(auto id=bid)
 				if(id.meaning&&!idx.isSemError){
-					if(access !is idx) sc.pushUp(dep,id.meaning); // (as for an index, above)
+					if(access !is idx) sc.pushUp(dep,dependencyDecl(id,sc)); // (as for an index, above)
 					auto name=freshName();
 					wsc.nameIndex(access,name,access is idx?null:idx,checks);
 					if(!dep.isTop) if(auto trial=sc.getWithTransTrial()) trial.liftedComponents.insert(name);
@@ -12846,7 +12846,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 		auto dep=getDependency(sl.e,sc);
 		if(auto id=getIdFromDefLhs(sl))
 			if(id.meaning)
-				sc.pushUp(dep,id.meaning);
+				sc.pushUp(dep,dependencyDecl(id,sc)); // (as for an index)
 		static bool pathConverts(Expression e){ // (e.g., `(t as T)[0..2]`, which is not borrowed: its value is copied or consumed, as before; an index is, after naming the converted value, see `prepareWithTransReplacements`)
 			for(;;){
 				if(auto tae=cast(TypeAnnotationExp)e){
