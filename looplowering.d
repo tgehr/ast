@@ -291,11 +291,17 @@ private void restoreShadowedMeanings(T)(Expression e,T loop,ref FixedPointIterSt
 		return r&&!cast(DeadDecl)r?r:null;
 	}
 	auto efd=sc.getFunction();
+	bool inLoopAround(Declaration d){ // (whether the function in which the loop is is in the body of a loop within the scope of `d`)
+		for(auto s=efd?efd.scope_:null;s&&s !is d.scope_;s=s.parentScope())
+			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody) return true;
+		return false;
+	}
 	bool keepsImpl(Declaration d,bool inLoopFunction){
 		if(!d.name||d.isToplevelDeclaration()) return false;
 		if(inLoopFunction&&d.canonicalSource in paramSources) return false; // (a variable of the loop, which the function takes as a parameter of its name)
 		if(atLoop(d.getId,true) !is d) return false; // (not a variable before the loop, e.g., one of its body, which the analysis of the copy declares again, or a version of a variable of the loop of another analysis, e.g., of an enclosing loop)
 		for(auto pf=efd;pf;pf=pf.scope_?pf.scope_.getFunction():null) if(pf.lowersLoop&&d.canonicalSource in pf.loweredSources) return false; // (a variable that the function of an enclosing lowered loop takes as a parameter: its name denotes the version of that function, as in the code of the function, e.g., `d` after the `for` loop in `def f(const d:!ℕ){ do{ if d<1 { for i in 0..2 { if d<2 { return d; } } return d+2; } }while false; return 3; }`)
+		if(efd&&d.scope_&&d.scope_.getFunction() !is efd&&(insideLoopBody(d.scope_)||inLoopAround(d))) return false; // (a variable of a loop around the function in which the loop is, or from outside of it, e.g., `i` of `for i in 1..5 { … λ(){ … repeat 2 { … x[i] … } … } … }`: the transformations of that loop analyze copies of the function, where the name denotes the variable of the copy)
 		if(!inLoopFunction&&efd&&d.scope_&&d.scope_.getFunction() !is efd) return true;
 		if(d.name.id in loopNames) return true;
 		auto cur=atLoop(d.name.id,false);
