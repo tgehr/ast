@@ -1803,27 +1803,33 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 }
 /// the type of `e` as the program states it, before its evaluation, e.g., `[!ℕ,!ℚ[]][1]` for `v:[!ℕ,!ℚ[]][1]`, whose type is `!ℚ[]`: unification tries it first, as the evaluation can lose structure that it matches, see `unionWitness`; or `null`
 Expression statedType(Expression e){
-	Expression stated=null;
-	if(auto tae=cast(TypeAnnotationExp)e){
-		if(tae.type&&tae.t.isSemCompleted()&&!tae.t.isSemError()) stated=tae.t;
-	}else if(auto oe=cast(OpenExp)e){ // (e.g., the definition of an array, see `ast.semantic_.openOperand`)
-		stated=statedType(oe.e);
-	}else if(auto id=cast(Identifier)e){
-		auto vd=cast(VarDecl)id.meaning;
-		while(vd&&!vd.initializer&&!vd.definition&&vd.splitFrom&&!acrossLoop(vd.scope_,vd.splitFrom.scope_)) vd=cast(VarDecl)vd.splitFrom; // (e.g., in a branch, but not in a loop, whose lowering passes the variable as a parameter of its evaluated type)
-		if(vd){
-			if(vd.dtype&&!vd.dtype.isSemEvaluated()&&vd.dtype.isSemCompleted()&&!vd.dtype.isSemError()) stated=vd.dtype; // (e.g., of a parameter)
-			else if(auto de=vd.definition){ // (also `p:=p` for a parameter that the body opens, see `openedParameter`)
-				auto lid=cast(Identifier)de.e1;
-				if(lid&&lid.meaning is vd) stated=statedType(de.e2);
-				else if(auto ltpl=cast(TupleExp)de.e1) if(auto rtpl=cast(TupleExp)de.e2) if(ltpl.length==rtpl.length) foreach(i,c;ltpl.e) if(auto cid=cast(Identifier)c) if(cid.meaning is vd) stated=statedType(rtpl.e[i]); // (e.g., `(a,b):=(x:S,y:T)`)
+	bool[VarDecl] following; // (the variables whose definitions it follows)
+	Expression rec(Expression e){
+		Expression stated=null;
+		if(auto tae=cast(TypeAnnotationExp)e){
+			if(tae.type&&tae.t.isSemCompleted()&&!tae.t.isSemError()) stated=tae.t;
+		}else if(auto oe=cast(OpenExp)e){ // (e.g., the definition of an array, see `ast.semantic_.openOperand`)
+			stated=rec(oe.e);
+		}else if(auto id=cast(Identifier)e){
+			auto vd=cast(VarDecl)id.meaning;
+			while(vd&&!vd.initializer&&!vd.definition&&vd.splitFrom&&!acrossLoop(vd.scope_,vd.splitFrom.scope_)) vd=cast(VarDecl)vd.splitFrom; // (e.g., in a branch, but not in a loop, whose lowering passes the variable as a parameter of its evaluated type)
+			if(vd){
+				if(vd in following) return null; // (an erroneous definition can refer to itself, e.g., `a:=a;` at the top level)
+				following[vd]=true;
+				if(vd.dtype&&!vd.dtype.isSemEvaluated()&&vd.dtype.isSemCompleted()&&!vd.dtype.isSemError()) stated=vd.dtype; // (e.g., of a parameter)
+				else if(auto de=vd.definition){ // (also `p:=p` for a parameter that the body opens, see `openedParameter`)
+					auto lid=cast(Identifier)de.e1;
+					if(lid&&lid.meaning is vd) stated=rec(de.e2);
+					else if(auto ltpl=cast(TupleExp)de.e1) if(auto rtpl=cast(TupleExp)de.e2) if(ltpl.length==rtpl.length) foreach(i,c;ltpl.e) if(auto cid=cast(Identifier)c) if(cid.meaning is vd) stated=rec(rtpl.e[i]); // (e.g., `(a,b):=(x:S,y:T)`)
+				}
+				if(!stated&&vd.initializer) stated=rec(vd.initializer);
 			}
-			if(!stated&&vd.initializer) stated=statedType(vd.initializer);
 		}
+		if(!stated||!e.type||stated is e.type||!isSubtype(e.type,stated.eval())) return null; // (it describes the value, e.g., `!ℚ^n` for `v` after `v:=x:[!ℕ,!ℚ[]][1]`, which opens the array)
+		foreach(x;stated.freeVars) if(x.meaning&&!x.meaning.isToplevelDeclaration()&&!e.type.hasFreeVar(x.id)) return null; // (it mentions only variables that the type mentions, which the uses of the value keep)
+		return stated;
 	}
-	if(!stated||!e.type||stated is e.type||!isSubtype(e.type,stated.eval())) return null; // (it describes the value, e.g., `!ℚ^n` for `v` after `v:=x:[!ℕ,!ℚ[]][1]`, which opens the array)
-	foreach(x;stated.freeVars) if(x.meaning&&!x.meaning.isToplevelDeclaration()&&!e.type.hasFreeVar(x.id)) return null; // (it mentions only variables that the type mentions, which the uses of the value keep)
-	return stated;
+	return rec(e);
 }
 /// whether unification tries the stated type before the type: where it is the type before its evaluation; otherwise, it can be less precise, e.g., `!ℚ[]` for `v` after `v:=x:[!ℕ,!ℚ[]][1]`, whose type `!ℚ^n` opens the array, and unification tries it only if the type does not unify
 bool statedFirst(Expression stated,Expression type){
