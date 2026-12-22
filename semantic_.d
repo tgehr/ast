@@ -535,6 +535,9 @@ Expression makeDeclaration(Expression expr,ref bool success,Scope sc,bool ignore
 			foreach(vd;vds) if(vd) propErr(vd,be);
 			return be;
 		}else if(auto ce=cast(CatExp)unwrap(be.e1)){
+			auto id1=cast(Identifier)unwrap(ce.e1),id2=cast(Identifier)unwrap(ce.e2);
+			foreach(id;only(id1,id2)) if(id&&!id.implicitDup) checked(id); // (also before the lowering that determines the lengths, see `ast.reverse.lowerDefine`)
+			static if(language==silq) if(id1&&id2&&id1.id==id2.id&&id1.implicitDup!=id2.implicitDup&&sc.getWithTransInverse()) id1.implicitDup=id2.implicitDup=true; // (an entry does not define the variable whose value the other one checks, e.g., `a` in the inverse of `w:=a~a;` after a body that defines `a` again, where the analysis of the left-hand side reads `a` for the check before the second entry is declared)
 			if(!knownLength(ce.e1,true)&&!knownLength(ce.e2,true))
 				goto LbadDefLhs;
 			if(auto id=cast(Identifier)unwrap(ce.e1)){
