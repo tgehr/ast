@@ -2425,6 +2425,10 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 	}
 	static if(language==silq)
 	if(haveWithTransReplacements) sc.withTransTransformation=sc;
+	static if(language==silq) if(!with_.isIndices){
+		if(!with_.trans.blscope_) with_.trans.blscope_=new BlockScope(sc,Annotation.mfree,RestrictionCause(with_));
+		with_.trans.blscope_.isWithTransformation=true;
+	}
 	with_.trans=compoundExpSemantic(with_.trans, sc, flags, Annotation.mfree, blscope: !with_.isIndices, resetConst: !with_.isIndices, restrictionCause: RestrictionCause(with_));
 	static if(language==silq)
 	if(haveWithTransReplacements) sc.withTransTransformation=null;
@@ -2595,12 +2599,16 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			continue;
 		}
 		if(!isConstLocal(d)) continue;
-		if(!sc.canForgetAppend(d)){
+		if(sc.lastUses.canForget(d,true,false)){
+			sc.lastUses.forget(d,false);
+			continue;
+		}
+		if(!sc.canSplit(d)||!sc.canForget(d)&&!sc.forgettableUnderFacts(d)){
 			if(!sc.lastUses.betterUnforgettableError(d,sc))
 				sc.error(format("`const` variable `%s` cannot be forgotten at the end of its scope",d.getName),d.loc);
 			d.setSemForceError();
 			with_.setSemForceError();
-		}
+		} // (otherwise, e.g., where the type of a variable after the statement mentions it, it is forgotten as the other `const` locals of the enclosing scope, at the end of that scope, after the uses of the code after the statement, e.g., a loop that forgets that variable: the forget at the end of the scope that `Scope.canForgetAppend` adds here would forget it again)
 	}
 	with_.type=withType(with_);
 	with_.setSemCompleted();
@@ -7192,13 +7200,18 @@ private bool inLetBody(Scope sc){ // (not in a loop body within it, which a lowe
 	}
 	return false;
 }
+static if(language==silq)
+private bool isWithTransformation(Scope sc){
+	auto bs=cast(BlockScope)sc;
+	return bs&&bs.isWithTransformation;
+}
 Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetConst=true){
 	static if(language==silq){
 		be.e1=unwrapLhsMoves(be.e1,sc);
 		Identifier[] constIds,checkLiftedIds;
 		CallExp[] initializers;
 		unwrapConstLocals(be.e1,&be.e2,constIds,checkLiftedIds,initializers);
-		if(constIds.length==1&&initializers[0]&&inLetBody(sc)){ // (see `DefineExp.constLocal`)
+		if(constIds.length==1&&initializers[0]&&(inLetBody(sc)||isWithTransformation(sc))){ // (see `DefineExp.constLocal`)
 			auto lhs=be.e1;
 			if(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
 			if(lhs is constIds[0]) be.constLocal=true;

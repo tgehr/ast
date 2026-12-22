@@ -2577,7 +2577,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	static if(op==Tok!":=") Id decayOf; // (of a decay: the variable whose update it is for, whose value before the update its witness is, see `ast.semantic_.decayDependents`)
 	static if(op==Tok!":=") bool exitOpening; // (it opens an array after a loop whose exit facts mention its length, see `ast.semantic_.openExitArrays`: the fact that the witness is the length of the array relates the witness to those facts, see `ast.semantic_.openingFact`)
 	static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
-		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
+		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression or of the transformation of a `with` statement, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
 		static if(op==Tok!":=") bool loopVariable; // (it defines the variable of a `for` loop from the parameter of the function of the loop of `--remove-loops`, see `ast.semantic_.loopVariableFact`)
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
 		static if(op==Tok!":=") bool[] exitWitnessesCarried; // (the variables of `exitWitnesses` that the loop carries)
@@ -2605,14 +2605,18 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 				r.witnessNames=witnesses.length?witnesses.map!(w=>w.getId).array:witnessNames;
 				r.openedArray=witnesses.length?!!cast(ArrayTy)opened[witnesses.length-1]:openedArray;
 			}
-			static if(language==silq) static if(op==Tok!":=") if(constLocal&&!args.preserveSemantic) if(auto ce=cast(CallExp)r.e2) if(!ce.isSquare){ // (see `constLocal`)
-				auto f=ce.e;
-				if(auto sq=cast(CallExp)f) if(sq.isSquare) f=sq.e;
-				if(auto id=cast(Identifier)f) if(id.id==Id.s!"dup"){
-					Expression constant(Expression x){ auto c=new UnaryExp!(Tok!"const")(x); c.loc=x.loc; return c; }
-					r.e2=ce.arg;
-					if(auto tae=cast(TypeAnnotationExp)r.e1) tae.e=constant(tae.e);
-					else r.e1=constant(r.e1);
+			static if(language==silq) static if(op==Tok!":=") if(constLocal&&!args.preserveSemantic){ // (see `constLocal`)
+				auto lhs=r.e1;
+				if(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
+				if(cast(Identifier)lhs) if(auto ce=cast(CallExp)r.e2) if(!ce.isSquare){ // (not in a copy of a copy that is not analyzed yet, which defines a `const` variable already, e.g., of the body of a loop that a lowering copies again)
+					auto f=ce.e;
+					if(auto sq=cast(CallExp)f) if(sq.isSquare) f=sq.e;
+					if(auto id=cast(Identifier)f) if(id.id==Id.s!"dup"){
+						Expression constant(Expression x){ auto c=new UnaryExp!(Tok!"const")(x); c.loc=x.loc; return c; }
+						r.e2=ce.arg;
+						if(auto tae=cast(TypeAnnotationExp)r.e1) tae.e=constant(tae.e);
+						else r.e1=constant(r.e1);
+					}
 				}
 			}
 			static if(op==Tok!":="){ r.decay=decay; r.decayOf=decayOf; r.exitOpening=exitOpening; }

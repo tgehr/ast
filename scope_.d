@@ -2097,8 +2097,8 @@ abstract class Scope{
 		if(auto fd=getFunction()) return fd.typeBoundary;
 		return null;
 	}
-	static if(language==silq) static bool isLetConstLocal(Declaration meaning){ // (see `DefineExp.constLocal`)
-		auto vd=cast(VarDecl)meaning;
+	static if(language==silq) static bool isCopiedConstLocal(Declaration meaning){ // (see `DefineExp.constLocal`; also a version that a split or a merge derives from it, e.g., after a `with` statement, which merges the scope of its transformation)
+		auto vd=cast(VarDecl)meaning.canonicalSource;
 		return vd&&vd.definition&&vd.definition.constLocal;
 	}
 	final bool checkConsumable(Identifier id,Declaration meaning=null,Expression consumedComponent=null,bool forget=false,bool synthesized=false)in{
@@ -2137,7 +2137,7 @@ abstract class Scope{
 			id.setSemForceError();
 			return false;
 		}
-		static if(language==silq) auto forgetsWitness=forget&&(isUnionWitness(meaning)||synthesized&&isLetConstLocal(meaning)); // (a `forget` that the analysis synthesized at its last use, which a later analysis of a copy of the analyzed code repeats, e.g., for the lowering of a loop, see `ast.lastuse.addForget`, also of a `const` local of a `let` expression, which the copy defines as `const` again, see `DefineExp.constLocal`)
+		static if(language==silq) auto forgetsWitness=forget&&(isUnionWitness(meaning)||synthesized&&isCopiedConstLocal(meaning)); // (a `forget` that the analysis synthesized at its last use, which a later analysis of a copy of the analyzed code repeats, e.g., for the lowering of a loop, see `ast.lastuse.addForget`, also of a `const` local of a `let` expression or of a `with` transformation, which the copy defines as `const` again, see `DefineExp.constLocal`)
 		else enum forgetsWitness=false;
 		if(meaning.isConst&&!forgetsWitness){
 			if(!meaning.isSemError()){
@@ -5568,6 +5568,7 @@ class BlockScope: NestedScope{
 	bool isLoopBody=false;
 	bool isLoopEntry=false; // (merged with the loop body for the state at the start of an iteration: its forgets happen before the loop)
 	bool isLetBody=false;
+	bool isWithTransformation=false; // (the copies of the definitions of its `const` locals, which the inverse does not consume, define them as `const` again, see `DefineExp.constLocal`)
 	LetExp letExp; // (of a let body: its `let` expression while it is analyzed, see `ast.semantic_.generalLetExpSemantic`)
 	bool isLoopReset=false; // (of a `do`-`while` loop)
 	bool isDoWhileBody=false;
