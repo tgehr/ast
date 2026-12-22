@@ -1454,6 +1454,27 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(!at.ites.canFind(k)||atomColor[a]==owner||owner==SHARED) continue;
 			foreach(u;ainfos[a].uses) if(u in ti.defs&&u !in ti.strong) return null;
 		}
+		static if(language==silq) if(auto we=cast(WithExp)it.e){ // (a `const` local of the transformation that the code after the statement reads where the types of values of the body mention it, e.g., `m` of `with { const m:=t[0]; } do { q:=vector(m,dup(x)); }` in `s+=q.length`, which the analyzed code reads as `s+=m`: the loop of `s` would not have it)
+			SetX!Id constLocals;
+			void collect(Expression st){
+				if(auto ce=cast(CompoundExp)st){ // (e.g., a lowered definition of a `const` local, see `ast.semantic_.defineSemantic`)
+					if(!ce.blscope_) foreach(x;ce.s) collect(x);
+					return;
+				}
+				if(auto de=cast(DefineExp)st) if(de.constLocal) visitStm(de.e1,(Expression y){ if(auto id=cast(Identifier)y) constLocals.insert(vname(id)); });
+			}
+			foreach(st;we.trans.s) collect(st);
+			if(constLocals.length){
+				foreach(a,ref at;atoms){
+					if(a==it.pseudo||at.ites.canFind(k)) continue;
+					foreach(u;ainfos[a].uses) if(u in constLocals) return null;
+				}
+				foreach(j,ref jt;ites){
+					if(j==k||jt.ctx.canFind(k)) continue;
+					foreach(u;jt.info.uses) if(u in constLocals) return null;
+				}
+			}
+		}
 	}
 	// (the main loop gets the values of the other loops, which drop such an update: on the diverging path, it cannot use the
 	// updated variable, e.g., `print(s)` after `s+=1` before an `assert(false)`)
