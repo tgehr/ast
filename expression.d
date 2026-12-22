@@ -2982,7 +2982,7 @@ class IteExp: Expression{
 		return then.s[0].mayBeQuantum()||othw.s[0].mayBeQuantum();
 	}
 	override Annotation getAnnotation(){
-		return min(cond.getAnnotation(), then.getAnnotation(), othw.getAnnotation());
+		return min(cond.getAnnotation(), then.getAnnotation(), othw?othw.getAnnotation():Annotation.max); // (without `else`: an erroneous if expression, whose missing `else` the analysis reported, see `ast.semantic_.expressionSemanticImpl(IteExp)`)
 	}
 	override Expression evalImpl(){
 		auto ncond=cond.eval(),nthen=cast(CompoundExp)then.eval(),nothw=cast(CompoundExp)othw.eval();
