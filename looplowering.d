@@ -315,8 +315,9 @@ private void restoreShadowedMeanings(T)(Expression e,T loop,ref FixedPointIterSt
 	void visit(Expression x,bool inLoopFunction){
 		if(!x) return;
 		if(auto id=cast(Identifier)x){
-			if(!id.meaning&&id.copiedMeaning&&keeps(id.copiedMeaning,inLoopFunction)){
-				id.meaning=id.copiedMeaning;
+			auto d=id.copiedMeaning;
+			if(!id.meaning&&d&&d.name&&(id.id==d.name.id||id.id==d.getId)&&keeps(d,inLoopFunction)){ // (not an identifier that the lowering renamed, which denotes the variable of its new name, e.g., `x` in `x:=x;` with a classical capture `x`, which `copyChangedCaptures` renames to the copy of `x` before the rest of a block that aborts)
+				id.meaning=d;
 				id.keepsMeaning=true;
 			}
 			return;
