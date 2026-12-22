@@ -6781,12 +6781,39 @@ private final class ExitDefinitions{
 	SetX!Id* paramNames,changed,recomputed; // (of the outermost loop, see `liftedExitDefinitions`)
 	bool keepsSnapshots; // (of the outermost loop, see `snapshot`)
 	ExitSnapshot[] snapshots;
-	static struct Entry{ ExitDefinitions ctx; size_t k; } // (a definition of a body that is computed again for others, see `chainDefinition`)
-	bool[size_t] entryOk;
-	Id[Id][size_t] renamesAt;
-	Q!(CallExp,Id)[][size_t] callsAt; // (the calls whose results the definitions read from copies, see `extracted`)
-	Entry[][size_t] chainAt;
-	Id[size_t] freshOf;
+	static struct Key{ size_t k; Id v; }
+	static struct Entry{ // (a definition of a body that is computed again for others, see `chainDefinition`: of `v` by `stms[k]`, also by a component of a definition of a tuple, see `definition`)
+		ExitDefinitions ctx; size_t k; Id v;
+		Key key(){ return Key(k,v); }
+	}
+	bool[Key] entryOk;
+	Id[Id][Key] renamesAt;
+	Q!(CallExp,Id)[][Key] callsAt; // (the calls whose results the definitions read from copies, see `extracted`)
+	Entry[][Key] chainAt;
+	Id[Key] freshOf;
+	static Expression definition(Expression st,Id v){ // (the value that `st` defines `v` as, if it is a definition of `v` or a definition of a tuple from a tuple that defines it by a component, e.g., `c` for `(k,c):=(k+1,c)`, whose components read the values before it, see `readsAvailable`)
+		auto de=cast(DefineExp)st;
+		if(!de) return null;
+		if(auto id=cast(Identifier)de.e1) return id.meaning&&varName(id)==v?de.e2:null;
+		auto ltpl=cast(TupleExp)de.e1,rtpl=cast(TupleExp)de.e2;
+		if(!ltpl||!rtpl||ltpl.e.length!=rtpl.e.length||de.decay||de.witnesses.length) return null;
+		Expression r=null;
+		foreach(j,c;ltpl.e){
+			auto id=cast(Identifier)c;
+			if(!id||!id.meaning) return null;
+			if(varName(id)==v){
+				if(r) return null;
+				r=rtpl.e[j];
+			}
+		}
+		return r;
+	}
+	static Id[] definedVariables(DefineExp de){ // (by `de`, see `definition`)
+		Id[] r;
+		if(auto id=cast(Identifier)de.e1){ if(id.meaning) r~=varName(id); }
+		else if(auto tpl=cast(TupleExp)de.e1) foreach(c;tpl.e) if(auto id=cast(Identifier)c) if(id.meaning) r~=varName(id);
+		return r;
+	}
 	ExitDefinitions[size_t] inners;
 	this(DoWhileExp loop,ExitDefinitions parent,size_t index){
 		this.loop=loop;
@@ -6913,8 +6940,8 @@ private final class ExitDefinitions{
 			if(v in laterAt[k]) return Entry.init;
 			Id var;
 			if(decayWitness(st,var)!=Id.init) continue;
-			if(auto de=cast(DefineExp)st) if(auto id=cast(Identifier)de.e1) if(id.meaning&&varName(id)==v) return Entry(this,k);
-			if(auto fd=cast(FunctionDef)st) if(fd.name&&fd.name.id==v&&!fd.isSemError()) return Entry(this,k);
+			if(definition(st,v)) return Entry(this,k,v);
+			if(auto fd=cast(FunctionDef)st) if(fd.name&&fd.name.id==v&&!fd.isSemError()) return Entry(this,k,v);
 			if(auto ictx=inner(k)) if(v in ictx.exitDecls){
 				auto e=ictx.exitDefinition(v);
 				if(e.ctx) return e;
@@ -6948,7 +6975,7 @@ private final class ExitDefinitions{
 			renames[v]=name;
 			return true;
 		}
-		renames[v]=e.ctx.freshOf[e.k];
+		renames[v]=e.ctx.freshOf[e.key];
 		if(!chain.canFind(e)) chain~=e;
 		return true;
 	}
@@ -6964,17 +6991,31 @@ private final class ExitDefinitions{
 	bool readsAvailable(size_t i,Id name,Expression value,ref Id[Id] renames,ref Entry[] chain,Q!(CallExp,Id)[] calls=null){ // (whether the values that `value` of `stms[i]` reads are available after the outermost loop, see `available`, besides those that `calls` read, see `extracted`)
 		SetX!Expression inCalls;
 		foreach(c;calls) visitStm(c[0],(Expression y){ inCalls.insert(y); });
+		SetX!Id definedHere; // (the other variables that a definition of a tuple defines, whose values before it its components read, e.g., `k` for `c` in `(k,c):=(k+1,𝔹^k)`, see `definition`)
+		if(auto de=cast(DefineExp)stms[i]) if(cast(TupleExp)de.e1) foreach(x;definedVariables(de)) if(x!=name) definedHere.insert(x);
 		foreach(fv;value.freeIdentifiers){
 			if(fv in inCalls) continue;
 			if(fv.meaning&&fv.meaning.isToplevelDeclaration()) continue;
 			auto v=varName(fv);
 			if(v in renames) continue;
 			if(!parent&&recomputed&&fv.type&&fv.type.isClassical()&&!cast(FunTy)fv.type&&!isTypeTy(fv.type)&&!isQNumeric(fv.type)&&v !in *recomputed) continue; // (logged, see `recomputed`)
+			if(v in definedHere){ // (the value before the definition, by an earlier definition or a copy, as for a variable that the rest of the body changes, see `available`)
+				auto e=chainDefinition(i,v);
+				if(!e.ctx){
+					auto copy=snapshot(i,v,fv.type,false);
+					if(copy==Id.init) return false;
+					renames[v]=copy;
+					continue;
+				}
+				renames[v]=e.ctx.freshOf[e.key];
+				if(!chain.canFind(e)) chain~=e;
+				continue;
+			}
 			if(v==name){ // (the definition consumes the previous version, which is available after the loop only by an earlier definition of the body that is computed again as well, see `chainDefinition`, e.g., `b:=𝔹^m` for `b:=b`)
 				if(auto de=cast(DefineExp)stms[i]) if(de.decay) return false; // (not for a decay, whose value the function returns, e.g., `x:=x:⋃[j:!ℕ]. 𝔹^(m+j+1)` for `j+=1` after `x:=vector(m+j+1,…)`, see `reopened`)
 				auto e=chainDefinition(i,v);
 				if(!e.ctx) return false;
-				renames[v]=e.ctx.freshOf[e.k];
+				renames[v]=e.ctx.freshOf[e.key];
 				if(!chain.canFind(e)) chain~=e;
 				continue;
 			}
@@ -6986,10 +7027,10 @@ private final class ExitDefinitions{
 		foreach_reverse(k;0..i){
 			Id var;
 			if(decayWitness(stms[k],var)!=Id.init) continue;
-			if(auto de=cast(DefineExp)stms[k]) if(auto id=cast(Identifier)de.e1) if(id.meaning&&varName(id)==v) return entry(k);
+			if(definition(stms[k],v)) return entry(k,v);
 			if(auto ictx=inner(k)) if(v in ictx.exitDecls){
 				auto e=ictx.exitDefinition(v);
-				if(e.ctx&&cast(DefineExp)e.ctx.stms[e.k]) return e.ctx.entry(e.k);
+				if(e.ctx&&definition(e.ctx.stms[e.k],e.v)) return e.ctx.entry(e.k,e.v);
 			}
 			SetX!Id changes;
 			writes(stms[k],changes);
@@ -6997,27 +7038,28 @@ private final class ExitDefinitions{
 		}
 		return Entry.init;
 	}
-	Entry entry(size_t k){ // (`stms[k]` as a definition that is computed again for others: it performs only `qfree` calls, besides calls whose results the function keeps, see `extracted`, and reads values that are available, see `readsAvailable`)
-		if(auto ok=k in entryOk) return *ok?Entry(this,k):Entry.init;
+	Entry entry(size_t k,Id v){ // (`stms[k]` as a definition of `v` that is computed again for others: it performs only `qfree` calls, besides calls whose results the function keeps, see `extracted`, and reads values that are available, see `readsAvailable`)
+		auto key=Key(k,v);
+		if(auto ok=key in entryOk) return *ok?Entry(this,k,v):Entry.init;
 		auto de=cast(DefineExp)stms[k];
-		auto v=varName(cast(Identifier)de.e1);
+		auto value=definition(de,v);
 		Id[Id] renames;
 		Entry[] chain;
 		Q!(CallExp,Id)[] calls;
 		bool ok=!de.decay&&!de.witnesses.length;
-		if(ok&&!(hasOnlyQfreeCalls(de.e2)&&readsAvailable(k,v,de.e2,renames,chain))){
+		if(ok&&!(hasOnlyQfreeCalls(value)&&readsAvailable(k,v,value,renames,chain))){
 			renames=null;
 			chain=null;
-			calls=extracted(k,de.e2);
-			ok=calls.length&&readsAvailable(k,v,de.e2,renames,chain,calls);
+			calls=extracted(k,value);
+			ok=calls.length&&readsAvailable(k,v,value,renames,chain,calls);
 		}
-		entryOk[k]=ok;
+		entryOk[key]=ok;
 		if(!ok) return Entry.init;
-		renamesAt[k]=renames;
-		chainAt[k]=chain;
-		if(calls.length) callsAt[k]=calls;
-		freshOf[k]=freshName();
-		return Entry(this,k);
+		renamesAt[key]=renames;
+		chainAt[key]=chain;
+		if(calls.length) callsAt[key]=calls;
+		freshOf[key]=freshName();
+		return Entry(this,k,v);
 	}
 	Q!(CallExp,Id)[] extracted(size_t i,Expression value){ // (the calls of `value` of `stms[i]` that are not `qfree` and have classical results of types without free variables, which the function of the outermost loop evaluates before the statement and keeps, if the rest of `value` performs only `qfree` calls and they do not consume what the rest reads, with the names of the copies, e.g., `measure(H(0:𝔹))` in `x:=vector(n,measure(H(0:𝔹)):𝔹)`; `null` if not possible)
 		auto root=this;
@@ -7079,7 +7121,7 @@ private final class ExitDefinitions{
 		Entry[] all;
 		void add(Entry e){
 			if(all.canFind(e)) return;
-			foreach(c;e.ctx.chainAt[e.k]) add(c);
+			foreach(c;e.ctx.chainAt[e.key]) add(c);
 			all~=e;
 		}
 		foreach(e;chain) add(e);
@@ -7087,7 +7129,7 @@ private final class ExitDefinitions{
 		Expression[] defs;
 		foreach(e;all){
 			auto de=cast(DefineExp)e.ctx.stms[e.k];
-			auto d=new DefineExp(new Identifier(e.ctx.freshOf[e.k]),copyOf(de.e2,e.ctx.renamesAt[e.k],e.ctx.callsAt.get(e.k,null)));
+			auto d=new DefineExp(new Identifier(e.ctx.freshOf[e.key]),copyOf(ExitDefinitions.definition(de,e.v),e.ctx.renamesAt[e.key],e.ctx.callsAt.get(e.key,null)));
 			d.loc=d.e1.loc=de.loc;
 			defs~=d;
 		}
@@ -7155,12 +7197,10 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 			nested=!!top.inner(i)~nested;
 		}
 		if(auto de=cast(DefineExp)st){
-			auto id=cast(Identifier)de.e1;
-			if(!id||!id.meaning) continue;
-			consider(i,varName(id),de.e2,de,Entry(top,i));
+			foreach(v;ExitDefinitions.definedVariables(de)) if(auto value=ExitDefinitions.definition(de,v)) consider(i,v,value,de,Entry(top,i,v)); // (also the components of a definition of a tuple, e.g., `c` in `(k,c):=(k+1,c)`)
 		}else if(auto fd=cast(FunctionDef)st){
 			if(!fd.name||fd.isSemError()) continue;
-			consider(i,fd.name.id,fd,null,Entry(top,i));
+			consider(i,fd.name.id,fd,null,Entry(top,i,fd.name.id));
 		}else if(auto we=cast(WithExp)st){ // (the type variables that its body defines, e.g., `c:=𝔹^m` for `x coerce c` after the loop; those that it defines from the variables of the transformation, which are not available after the loop, by their values, e.g., `t:=uint[n]` for `with { const w:=uint[n]; } do { t:=w; }` before `x:=6:t`, which is computed again as well, see `typeVariableValue`)
 			static if(language==silq){
 				import ast.reverse:definedNames;
@@ -7184,7 +7224,7 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 					if(value.freeIdentifiers.any!(x=>x.meaning&&transLocal(x.meaning))) continue;
 					bool changedWithin(Identifier x){ auto v=varName(x); return iota(writtenAt.length).any!(l=>l!=j&&v in writtenAt[l]); } // (the value reads the versions from before the `with` statement, see `readsAvailable`)
 					if(value.freeIdentifiers.any!(x=>x.meaning&&!x.meaning.isToplevelDeclaration()&&changedWithin(x))) continue;
-					consider(i,varName(id),value,de,Entry(top,i));
+					consider(i,varName(id),value,de,Entry(top,i,varName(id)));
 				}
 			}
 		}else if(auto ictx=top.inner(i)){ // (the definitions of its last iteration, in their order)
@@ -7198,7 +7238,7 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 			foreach(d;defs){
 				auto dst=d[1].ctx.stms[d[1].k];
 				if(auto de=cast(DefineExp)dst){
-					if(!de.witnesses.length) consider(i,d[0],de.e2,de,d[1]);
+					if(!de.witnesses.length) consider(i,d[0],ExitDefinitions.definition(de,d[0]),de,d[1]);
 				}else consider(i,d[0],dst,null,d[1]);
 			}
 		}
