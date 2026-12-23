@@ -49,31 +49,20 @@ string readCode(File f){
 	return cast(string)app.data;
 }
 string readCode(string path){
-	version(WebAssembly){
-		if(path=="/dev/stdin") return readCode(File(path));
-		stderr.writeln("error: reading from file `",path,"` not supported in WebAssembly, use `--stdin` flag");
-		import std.exception:enforce;
-		enforce(0);
-		assert(0);
-	}else{
-		return readCode(File(path));
-	}
+	return readCode(File(path));
 }
 
 string readBuiltin(string[] paths)(int index){
 	string path = paths[index];
-	version(WebAssembly) string binPath="/home/silq";
-	else{
-		import std.file: thisExePath;
-		import util.path: dirName;
-		string binPath = dirName(thisExePath());
-		foreach(tryPath; [
-			binPath ~ "/library/" ~ path,
-			binPath ~ "/../share/silq/library/" ~ path,
-		]) {
-			try return readCode(tryPath);
-			catch(Exception) {}
-		}
+	import std.file: thisExePath;
+	import util.path: dirName;
+	string binPath = dirName(thisExePath());
+	foreach(tryPath; [
+		binPath ~ "/library/" ~ path,
+		binPath ~ "/../share/silq/library/" ~ path,
+	]) {
+		try return readCode(tryPath);
+		catch(Exception) {}
 	}
 	switch(index){
 		static foreach(i,p;paths){
