@@ -357,6 +357,7 @@ abstract class FixedPointDeclaration: Declaration{
 	FixedPointDeclaration[] dependents=[];
 	size_t numUpdatesPending=0;
 	int numInferenceRepetitions=0;
+	static if(language==silq) Expression lastFtype; // (the type of the function that `ast.semantic_.setFtype` determined last, also across resets of `ftype`)
 	bool unsealed=false;
 	bool tainted=false;
 }
@@ -394,6 +395,7 @@ class FunctionDef: FixedPointDeclaration{
 	static if(language==silq) bool lowersLoop=false; // (the function of a loop that `ast.looplowering` defines, whose non-`const` parameters the call moves)
 	static if(language==silq) LoweredForRange loweredFor; // (the function of a `for` loop over a range: how its first parameter, for the loop variable, relates to the bounds, see `ast.semantic_.loopFunctionFacts`)
 	VectorForExp elementOf; // (the function of the elements of a vector comprehension, whose body has the facts at the comprehension and the bounds of its parameter, see `ast.semantic_.comprehensionFacts`)
+	FunctionDef typeOwner; // (of a lambda in a type, which has no scope after its analysis: the function whose analysis analyzed it, which is analyzed again in its place when the types that it depends on change, see `ast.semantic_.reanalyzeDependents`)
 	Location annotationLoc; // (explicit annotation)
 	Expression[Annotation.max+1] weakenedBy; // weakenedBy[a]: why inferred annotation is below `a`
 	void weakenAnnotation(Annotation annotation,Expression cause){
@@ -583,6 +585,7 @@ class FunctionDef: FixedPointDeclaration{
 	Expression annotationValue=null;
 	Scope annotationScope=null;
 	bool evaluatingAnnotation=false;
+	static if(language==silq) bool annotationAssumed=false; // (the current analysis of the function relied on annotations that the analysis infers, which can still become weaker, where weaker ones would give other results: calls in types that are `qfree` are not opened into witnesses, see `ast.semantic_.witnessParts`; where it then weakens the annotation of the function, the function is analyzed again, see `ast.semantic_.restartForAnnotation`)
 	bool annotationDependsOnInference=false;
 	bool nestedAnnotations=false; // (a function that this one defines, directly or not, has such an annotation: this one is analyzed again once its type is final, see `ast.semantic_.semantic`)
 
@@ -590,6 +593,7 @@ class FunctionDef: FixedPointDeclaration{
 	bool finalPassDone=false;
 	SetX!Id loweredConstIds; // for nested loop lowering
 	SetX!Id loweredOwnIds; // (of the function of a lowered loop: the variables that it defines from its parameters, which the code in it does not capture from outside, see `CapturingScope.lookupImpl`)
+	static if(language==silq) SetX!Id reversedOwnIds; // (of a function that the reversal at run time defines: the names that the code of the reversed function binds to its own parameters and variables only, which the analysis of the copies does not look up outside, see `ast.reverse.reverseFunction` and `CapturingScope.lookupImpl`)
 	static if(language==silq) SetX!Declaration loweredSources; // (of the function of a lowered loop: the canonical sources of the variables of the loop that it takes as parameters, see `ast.looplowering.restoreShadowedMeanings`)
 	bool keepLoops=false;
 	int erpStage=0; // early-return elimination: 1: analyzing with loops kept, 2: rewritten

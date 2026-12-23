@@ -543,14 +543,19 @@ int blockFreeVarsImpl(Expression[] stmts,Expression trailing,scope int delegate(
 }
 
 void updateLambdaDefinition(LambdaExp le){ // (copies of a lambda are made from its original definition: after a change of its definition, e.g., a renaming, they are made from the changed one, also for the lambdas within it, which a copy of it copies from their original definitions in turn)
-	if(le.fd.body_) updateLambdaDefinitions(le.fd.body_);
+	updateFunctionLambdas(le.fd);
 	le.orig=le.fd.copy();
 }
 void updateLambdaDefinitions(Expression e){ // (of the lambdas within `e`, also within lambdas and local functions, see `updateLambdaDefinition`)
 	foreach(x;e.subexpressions){
 		if(auto le=cast(LambdaExp)x) updateLambdaDefinition(le);
-		else if(auto nested=cast(FunctionDef)x) if(nested.body_) updateLambdaDefinitions(nested.body_);
+		else if(auto nested=cast(FunctionDef)x) updateFunctionLambdas(nested);
 	}
+}
+private void updateFunctionLambdas(FunctionDef fd){ // (also those within the types of the parameters and of the result, e.g., in `a:typeof((λ(y:𝔹^n)qfree⇒y)(vector(n,1:𝔹)))`)
+	foreach(p;fd.params) if(p.dtype) updateLambdaDefinitions(p.dtype);
+	if(fd.rret) updateLambdaDefinitions(fd.rret);
+	if(fd.body_) updateLambdaDefinitions(fd.body_);
 }
 int functionDefFreeVarsImpl(FunctionDef fd,scope int delegate(Identifier) dg){
 	SetX!Id bound;
@@ -1381,8 +1386,12 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 		foreach(t;twinned) if(s is t||t&&s.isNestedIn(t)) return true;
 		return false;
 	}
-	bool uncopied(Scope s){ // (within a nested function that the copy does not contain, e.g., one that a substitution of the statements replaced by a twin of its own, see substStm(FunctionDef))
-		for(;s&&s !is root;s=s.parentScope()) if(cast(FunctionScope)s&&s !in smap) return true;
+	bool uncopied(Scope s){ // (within a nested function that the copy does not contain, as a substitution of the statements replaced it by a twin of its own, see substStm(FunctionDef); not another function that the copy does not map, e.g., the one whose type has the `let` expression)
+		for(;s&&s !is root;s=s.parentScope()){
+			auto fs=cast(FunctionScope)s;
+			if(!fs||s in smap||!bctx.declMap) continue;
+			if(auto twin=(*bctx.declMap).get(fs.fd,null)) if(twin !is fs.fd) return true;
+		}
 		return false;
 	}
 	static struct Bookkeeping{ BlockScope tpl,twin; }
@@ -1712,7 +1721,9 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 		return ns;
 	}
 	void fillBookkeeping(BlockScope bs,BlockScope ns){
-		foreach(d;bs.splitVars){
+		auto splits=bs.splitVars;
+		if(bs.substitutedFrom) if(auto p=smap.getPtr(bs.substitutedFrom)) if(*p is ns) splits=splits~bs.substitutedFrom.splitVars; // (a copy that a substitution made does not list the splits, which the scope that it substitutes still declares, see `substituteBlockCompound`: the twin of both declares them, e.g., of `m` into the block of `let { t:=move(m)+c; … }` in the body of a lambda in a type)
+		foreach(d;splits){
 			auto sf=mapDecl(d.splitFrom);
 			if(!sf) continue;
 			auto nd=mapDecl(d);
@@ -1936,20 +1947,39 @@ void computeCapturesFromBody(FunctionDef fd){
 	fd.captures=typeof(fd.captures).init;
 	if(!fd.body_) return;
 	bool local(Declaration d){ return d&&d.scope_&&fd.fscope_&&d.scope_.isNestedIn(fd.fscope_); }
-	void capture(Declaration m,Identifier id){
+	Declaration outside(Declaration m){
 		while(local(m)&&(m.splitFrom||m.mergedFrom.length)) m=m.splitFrom?m.splitFrom:m.mergedFrom[0]; // (a version of a captured variable within the function, e.g., in a twin)
+		return m;
+	}
+	void capture(Declaration m,Identifier id){
+		m=outside(m);
 		if(local(m)) return;
 		if(m&&m.scope_&&m.scope_.getFunction()){
 			if(m !in fd.captures) fd.capturedDecls~=m;
 			fd.captures[m]~=id;
 		}
 	}
+	static if(language==silq){
+		bool recursiveReference(Declaration m){ auto mfd=cast(FunctionDef)m; return mfd&&mfd.fscope_&&fd.fscope_&&fd.fscope_.isNestedIn(mfd.fscope_); }
+		Declaration[] direct; // (what the other identifiers of the body capture: a recursive reference captures the version of a capture of the enclosing function that the body captures already, as the lookup of the original does, see `Scope.addCapture`, e.g., `a` of `go` for `def lf(){ return go(0)+move(a); }` within `def go(n:!ℕ):!ℕ`, which captures `a`, not `a` from outside `go` as well)
+		Declaration[] laterDecls; // (recaptures of the versions in `direct`, which follow the identifiers of the body: whether the capture is consumed depends on the first one, see `FunctionDef.isConsumedCapture`)
+		Identifier[] laterIds;
+		functionDefFreeVarsImpl(fd,(id){
+			auto m=id.meaning;
+			if(!m||m is fd||m.isSplitFrom(fd)||recursiveReference(m)||id.lazyCapture) return 0;
+			direct~=outside(m);
+			return 0;
+		});
+	}
 	functionDefFreeVarsImpl(fd,(id){
 		auto m=id.meaning;
 		if(m is fd||m&&m.isSplitFrom(fd)) return 0;
-		static if(language==silq) if(auto mfd=cast(FunctionDef)m) if(mfd.fscope_&&fd.fscope_&&fd.fscope_.isNestedIn(mfd.fscope_)){ // (a recursive reference from a nested function, e.g., in a twin: as in the original, see `Scope.addCapture`, the nested function captures what the enclosing one captures, from which the reference makes its closure)
+		static if(language==silq) if(auto mfd=cast(FunctionDef)m) if(recursiveReference(mfd)){ // (a recursive reference from a nested function, e.g., in a twin: as in the original, see `Scope.addCapture`, the nested function captures what the enclosing one captures, from which the reference makes its closure)
 			id.lazyCapture=true;
-			foreach(d;mfd.capturedDecls){
+			foreach(cd;mfd.capturedDecls){
+				Declaration d=cd;
+				bool own=false;
+				foreach(x;direct) if(x&&x.isSplitFrom(cd)){ d=x; own=true; break; } // (see `direct`)
 				auto recapture=new Identifier(d.getId);
 				recapture.loc=id.loc;
 				recapture.meaning=d;
@@ -1957,7 +1987,8 @@ void computeCapturesFromBody(FunctionDef fd){
 				recapture.constLookup=true;
 				recapture.type=recapture.typeFromMeaning;
 				if(recapture.type&&recapture.type.isSemEvaluated()) recapture.setSemCompleted();
-				capture(d,recapture);
+				if(own){ laterDecls~=d; laterIds~=recapture; }
+				else capture(d,recapture);
 			}
 			return 0;
 		}
@@ -1965,6 +1996,7 @@ void computeCapturesFromBody(FunctionDef fd){
 		capture(m,id);
 		return 0;
 	});
+	static if(language==silq) foreach(i,d;laterDecls) capture(d,laterIds[i]);
 }
 
 // substitution into the range or container of a `for` loop (no variables are bound there)

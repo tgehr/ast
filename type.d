@@ -168,15 +168,15 @@ bool isSubtype(Expression lhs,Expression rhs,EqualityContext* ctx=null){
 	if(!ctx&&lhs&&lhs.isLeafType()) if(auto tt=cast(TypeTy)rhs) return tt.hasLeafSubtype(lhs); // (e.g., `isTypeTy(𝔹)`)
 	return isSubtypeUncached(lhs,rhs,ctx);
 }
-private bool isSubtypeUncached(Expression lhs,Expression rhs,EqualityContext* ctx){
-	if(isSubtypeShallow(lhs,rhs,ctx)) return true;
+private bool isSubtypeUncached(Expression lhs,Expression rhs,EqualityContext* ctx,Expression[] same=null){ // (`same`: see `UnionTy.isSubtypeImpl`)
+	if(isSubtypeShallow(lhs,rhs,ctx,same)) return true;
 	if(lhs&&rhs){ // (through the values of type variables, see `unfoldTypeVariables`)
 		auto ul=unfoldTypeVariables(lhs),ur=unfoldTypeVariables(rhs);
-		if(ul !is lhs||ur !is rhs) return isSubtypeShallow(ul,ur,ctx);
+		if(ul !is lhs||ur !is rhs) return isSubtypeShallow(ul,ur,ctx,same);
 	}
 	return false;
 }
-private bool isSubtypeShallow(Expression lhs,Expression rhs,EqualityContext* ctx){
+private bool isSubtypeShallow(Expression lhs,Expression rhs,EqualityContext* ctx,Expression[] same=null){
 	if(!lhs||!rhs) return false;
 	assert(lhs.isSemEvaluated());
 	assert(rhs.isSemEvaluated());
@@ -189,7 +189,7 @@ private bool isSubtypeShallow(Expression lhs,Expression rhs,EqualityContext* ctx
 	} else if(!lhsClassical&&rhsClassical&&!isUnit(rhs)) { // (a unit type is classical, and may be equal to a type that is not classical by its form, by the known values of the variables that this type mentions, e.g., `𝔹^n` and `𝔹^0` after `n:=0`, see `VectorTy.isSubtypeImpl`)
 		return false;
 	}
-	if(auto ru=cast(UnionTy)rhs) if(!cast(UnionTy)lhs) return isSubtypeOfUnion(lhs,ru,ctx);
+	if(auto ru=cast(UnionTy)rhs) if(!cast(UnionTy)lhs) return isEmpty(lhs)||isSubtypeOfUnion(lhs,ru,ctx,same); // (an empty type is a subtype also of a union, whose witness its values, of which there are none, need not give, e.g., `⊥` of `⋃[n:!ℕ]. 𝔹^n`, as for conversions, see `ast.conversion.typeExplicitConversionImpl`)
 	return lhs.isSubtypeImpl(rhs,ctx);
 }
 
@@ -971,6 +971,8 @@ class ProductTy: Type{
 		super.setSemCompleted();
 	}
 	override ProductTy copyImpl(CopyArgs args){
+		if(args.preserveSemantic&&sstate==SemState.completed&&params.any!(p=>p.sstate==SemState.completed)) // (a function type that the analysis completed as an expression, whose parameters it declared, e.g., the type argument of `dup` in `dup(f)` for a generic function `f`: copies of those parameters cannot keep their analysis, so the copy is one of its value)
+			if(auto value=cast(ProductTy)eval()) if(value !is this) return value.copyImpl(args);
 		auto r = new ProductTy(params.map!(p=>p.copy(args)).array, cod.copy(args), isSquare, isTuple, captureAnnotation, annotation, isClassical_);
 		if(args.preserveSemantic) {
 			r.dom = dom;
@@ -1645,12 +1647,14 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		MapSX!(Id,UnificationResult) nsubst;
 		foreach(k,v;subst) nsubst[k]=v;
 		bool r;
-		if(auto ru=cast(UnionTy)rhs){
-			while(ru.hasFreeVar(n)||n in subst) n=n.apos;
-			r=dom.unify(ru.dom,nsubst,meet)&&relabel(n).cod.unify(ru.relabel(n).cod,nsubst,meet);
-		}else{ // (a member of the union: its bound variable is local to the unification, e.g., `a:=𝔹` for `⋃[n:!ℕ]. a^n` and `𝔹^3`, see `isSubtypeOfUnion`)
+		auto ru=cast(UnionTy)rhs;
+		if(ru) while(ru.hasFreeVar(n)||n in subst) n=n.apos;
+		auto lcod=relabel(n).cod;
+		auto viaSubtype=!cast(UnionTy)lcod; // (the unification of the members of a nested union falls back to the subtype check only for the whole union, see `Expression.unify`, not for each of its layers, which would search the witnesses of the layers within it again, e.g., where the member does not unify for any values of the bound variables)
+		if(ru) r=dom.unify(ru.dom,nsubst,meet)&&lcod.unify(ru.relabel(n).cod,nsubst,meet,viaSubtype);
+		else{ // (a member of the union: its bound variable is local to the unification, e.g., `a:=𝔹` for `⋃[n:!ℕ]. a^n` and `𝔹^3`, see `isSubtypeOfUnion`)
 			if(!meet) nsubst[n]=UnificationResult.init;
-			r=relabel(n).cod.unify(rhs,nsubst,meet);
+			r=lcod.unify(rhs,nsubst,meet,viaSubtype);
 		}
 		foreach(k,v;nsubst) if(k!=n) subst[k]=v;
 		return r;
@@ -1664,12 +1668,16 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		auto n=freshName(r);
 		return isEqual(relabel(n).cod,r.relabel(n).cod,&ctx);
 	}
-	override bool isSubtypeImpl(Expression rhs,EqualityContext* ctx){ // (each member is a subtype of `rhs`: the bound variable is not one of its variables)
-		if(auto ru=cast(UnionTy)rhs) if(isSubtype(dom,ru.dom)){ // (the members at the same value, e.g., for `⋃[a:*]. !a × (a !→ a)`, where unification does not find `a`, see `unionWitness`)
-			auto n=freshName(ru);
-			if(isSubtype(relabel(n).cod,ru.relabel(n).cod,ctx)) return true;
+	override bool isSubtypeImpl(Expression rhs,EqualityContext* ctx){ // (each member is a subtype of `rhs`: the bound variables of the layers are not among its variables)
+		Expression member=this;
+		Expression[] same; // (the witnesses of the members at the same values, layer by layer, e.g., for `⋃[a:*]. !a × (a !→ a)`, where unification does not find `a`: `unionWitness` tries them after those that unification finds, as the members of the layers would otherwise be compared once for each of the choices for the outer layers, e.g., for the nested unions of the types of the values of functions that return themselves, see `astopt.inferenceLimit`)
+		for(auto u=cast(UnionTy)member;u;u=cast(UnionTy)member){
+			auto n=u.freshName([rhs]~same);
+			same~=varTy(n,u.dom);
+			member=u.relabel(n).cod;
 		}
-		return isSubtype(relabel(freshName(rhs)).cod,rhs,ctx);
+		if(!cast(UnionTy)rhs) return isSubtype(member,rhs,ctx);
+		return isSubtypeUncached(member,rhs,ctx,same);
 	}
 	override Expression combineTypesImpl(Expression rhs,bool meet,EqualityContext* here){
 		if(isSubtype(rhs,this,here)) return meet?rhs:this;
@@ -1686,8 +1694,9 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 			}
 			Expression[2][] lengths;
 			Id[] names;
-			if(auto g=generalize(lc,rc,lengths,names,[lc,rc],here)) if(!g.hasFreeVar(n)&&!(rn&&g.hasFreeVar(rn))){
-				foreach_reverse(name;names) g=unionOf(name,ℕt(true),g);
+			Expression[] doms;
+			if(auto g=generalize(lc,rc,lengths,names,doms,[lc,rc],here)) if(!g.hasFreeVar(n)&&!(rn&&g.hasFreeVar(rn))){
+				foreach_reverse(i,name;names) g=unionOf(name,doms[i],g);
 				if(isSubtype(this,g,here)&&isSubtype(rhs,g,here)) return g;
 			}
 		}
@@ -1722,9 +1731,10 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		}
 		Expression[2][] lengths;
 		Id[] names;
-		auto g=generalize(body,rbody,lengths,names,[body,rbody],here,&instances);
+		Expression[] doms;
+		auto g=generalize(body,rbody,lengths,names,doms,[body,rbody],here,&instances);
 		if(!g||!instances.used||rlayers.any!(n=>g.hasFreeVar(n))) return null; // (otherwise as below)
-		foreach_reverse(name;names) g=unionOf(name,ℕt(true),g);
+		foreach_reverse(i,name;names) g=unionOf(name,doms[i],g);
 		foreach_reverse(i,n;instances.layers) g=unionOf(n,instances.doms[i],g);
 		if(isSubtype(this,g,here)&&isSubtype(rhs,g,here)) return g;
 		return null;
@@ -1765,34 +1775,72 @@ private struct Instances{ // (the bound variables of the layers of a union, and 
 		return true;
 	}
 }
-private Expression generalize(Expression a,Expression b,ref Expression[2][] lengths,ref Id[] names,Expression[] avoid,EqualityContext* here,Instances* instances=null){ // (a type whose instances are `a` and `b`, with a variable for each pair of different lengths of their vectors, the same variable for the same pair; or `null`, see `UnionTy.combineTypesImpl`; `here`: see `combineTypes`; `instances`: the lengths of `a` whose instances those of `b` are are kept)
+private Expression generalize(Expression a,Expression b,ref Expression[2][] lengths,ref Id[] names,ref Expression[] doms,Expression[] avoid,EqualityContext* here,Instances* instances=null){ // (a type whose instances are `a` and `b`, with a variable for each pair of different lengths of their vectors, the same variable for the same pair; or `null`, see `UnionTy.combineTypesImpl`; `here`: see `combineTypes`; `instances`: the lengths of `a` whose instances those of `b` are are kept)
 	if(a==b) return a;
-	auto va=cast(VectorTy)a,vb=cast(VectorTy)b;
-	if(va&&vb){
-		auto next=generalize(va.next,vb.next,lengths,names,avoid,here,instances);
-		if(!next) return null;
-		Expression num=sameLengths(va.num,vb.num,here)?va.num:null;
-		if(!num&&instances&&instances.instance(va.num,vb.num,here)) num=va.num;
-		foreach(i,p;lengths) if(!num&&p[0]==va.num&&p[1]==vb.num) num=varTy(names[i],ℕt(true));
-		if(!num){
-			auto name=Id.intern("m");
-			while(avoid.any!(e=>e.hasFreeVar(name))||names.canFind(name)) name=name.apos;
-			lengths~=[va.num,vb.num];
+	Id freshName(string base){
+		auto name=Id.intern(base);
+		while(avoid.any!(e=>e.hasFreeVar(name))||names.canFind(name)) name=name.apos;
+		return name;
+	}
+	Expression length(Expression la,Expression lb,bool fresh=true){ // (of vectors, or the widths of fixed-size integers, which have no variable of their own: integers of different widths on different paths are incompatible)
+		Expression num=sameLengths(la,lb,here)?la:null;
+		if(!num&&instances&&instances.instance(la,lb,here)) num=la;
+		foreach(i,p;lengths) if(!num&&p[0]==la&&p[1]==lb) num=varTy(names[i],doms[i]);
+		if(!num) if(auto ia=cast(IndexExp)la) if(auto ib=cast(IndexExp)lb){ // (the same component of classical vectors or arrays, e.g., `t[1]` and `t₍₁₎[1]`: a variable for the whole vector, whose component it keeps, as the witnesses of the decays of the types that mention the vector do; not for components of slices, e.g., `t'[0..2][0]` for the decay of `vector(t[0..2][0],…)`, whose decay gives the whole vector a variable, not the slice)
+			auto ta=ia.e.type,tb=ib.e.type;
+			if(cast(Identifier)ia.e&&cast(Identifier)ib.e&&ta&&tb&&ta==tb&&ta.isClassical()&&(cast(VectorTy)ta||cast(ArrayTy)ta)&&ia.type&&sameLengths(ia.a,ib.a,here)){
+				Expression w=null;
+				foreach(i,p;lengths) if(p[0]==ia.e&&p[1]==ib.e) w=varTy(names[i],doms[i]);
+				if(!w){
+					auto name=freshName("w");
+					lengths~=[ia.e,ib.e];
+					names~=name;
+					doms~=ta;
+					w=varTy(name,ta);
+				}
+				auto idx=new IndexExp(w,ia.a);
+				idx.type=ia.type;
+				idx.setSemCompleted();
+				num=idx.eval();
+			}
+		}
+		if(!num&&fresh){
+			auto name=freshName("m");
+			lengths~=[la,lb];
 			names~=name;
+			doms~=ℕt(true);
 			num=varTy(name,ℕt(true));
 		}
-		return vectorTy(next,num);
+		return num;
+	}
+	auto va=cast(VectorTy)a,vb=cast(VectorTy)b;
+	if(va&&vb){
+		auto next=generalize(va.next,vb.next,lengths,names,doms,avoid,here,instances);
+		if(!next) return null;
+		return vectorTy(next,length(va.num,vb.num));
+	}
+	auto fa=isFixedIntTy(a),fb=isFixedIntTy(b);
+	if(fa&&fb&&fa.isSigned==fb.isSigned&&fa.isClassical==fb.isClassical){ // (as for vectors)
+		auto bits=length(fa.bits,fb.bits,false);
+		if(!bits) return joinTypes(a,b,here);
+		auto ce=cast(CallExp)unfoldTypeVariable(a);
+		auto r=new CallExp(ce.e,bits,true,fa.isClassical);
+		r.loc=ce.loc;
+		r.type=ce.type;
+		r.constLookup=true;
+		r.setSemEvaluated();
+		return r;
 	}
 	auto aa=cast(ArrayTy)a,ab=cast(ArrayTy)b;
 	if(aa&&ab){
-		auto next=generalize(aa.next,ab.next,lengths,names,avoid,here,instances);
+		auto next=generalize(aa.next,ab.next,lengths,names,doms,avoid,here,instances);
 		return next?arrayTy(next):null;
 	}
 	auto ta=a.isTupleTy(),tb=b.isTupleTy();
 	if(ta&&tb&&ta.length==tb.length&&(cast(TupleTy)a||cast(TupleTy)b)){
 		Expression[] types;
 		foreach(i;0..ta.length){
-			auto t=generalize(ta[i],tb[i],lengths,names,avoid,here,instances);
+			auto t=generalize(ta[i],tb[i],lengths,names,doms,avoid,here,instances);
 			if(!t) return null;
 			types~=t;
 		}
@@ -1832,23 +1880,32 @@ Expression typeOfUnionTy(Id name,Expression dom,Expression cod){ // (the values 
 }
 
 /// a witness `w:τ` with `lhs ⊆ ρ[w/x]` for `rhs=⋃[x:τ]. ρ`, from the bounds that unification determines, the least one first, e.g., `n` for `𝔹^n ⊆ ⋃[m:!ℕ]. 𝔹^m`, or `null`; `stated`: the type of the value that the program states, which unification tries first, see `statedType`
-Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,EqualityContext* ctx=null,Expression stated=null){
+Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,EqualityContext* ctx=null,Expression stated=null,Expression[] same=null){ // (`same`: the witnesses of the members at the same values for the layers of `rhs`, which it tries last, see `UnionTy.isSubtypeImpl`)
 	auto n=stated?rhs.freshName(lhs,stated):rhs.freshName(lhs);
 	auto u=rhs.relabel(n);
 	relabeled=u;
+	Expression[] tried; // (each candidate once: e.g., the bounds are often equal, and the check of a nested union repeats the checks of its layers)
+	bool witnesses(Expression w){
+		if(tried.canFind(w)) return false;
+		tried~=w;
+		if(!w.type||!isSubtype(w.type,u.dom)) return false;
+		auto member=u.cod.substitute(n,w);
+		return same.length>1?isSubtypeUncached(lhs,member,ctx,same[1..$]):isSubtype(lhs,member,ctx);
+	}
 	foreach(from;statedFirst(stated,lhs)?only(stated,lhs):only(lhs,stated)){
 		if(!from) continue;
 		MapSX!(Id,Expression.UnificationResult) subst;
 		subst[n]=Expression.UnificationResult.init;
-		u.cod.unify(from,subst,false); // (its bounds are candidates also where it fails, e.g., `𝔹` for `!𝔹 × (𝔹 !→ 𝔹)` and `⋃[a:*]. !a × (a !→ a)`, whose lower bound `!𝔹` from `!a` does not unify with `𝔹`)
+		u.cod.unify(from,subst,false,false); // (its bounds are candidates also where it fails, e.g., `𝔹` for `!𝔹 × (𝔹 !→ 𝔹)` and `⋃[a:*]. !a × (a !→ a)`, whose lower bound `!𝔹` from `!a` does not unify with `𝔹`; so it does not fall back to the subtype check, which gives no bounds and which would search the witnesses of the layers of a nested union again, see `Expression.unify`)
 		Expression[] candidates;
 		foreach(w;only(subst[n].bound(false),subst[n].bound(true))){
 			if(!w) continue;
 			candidates~=w;
 			if(isType(w)) foreach(v;only(w.getClassical(),w.getQuantum())) if(v) candidates~=v; // (e.g., `a` for `!a × (a !→ a)`, whose lower bound is `!a`)
 		}
-		foreach(w;candidates) if(w.type&&isSubtype(w.type,u.dom)&&isSubtype(lhs,u.cod.substitute(n,w),ctx)) return w;
+		foreach(w;candidates) if(witnesses(w)) return w;
 	}
+	if(same.length&&witnesses(same[0])) return same[0];
 	return null;
 }
 /// the type of `e` as the program states it, before its evaluation, e.g., `[!ℕ,!ℚ[]][1]` for `v:[!ℕ,!ℚ[]][1]`, whose type is `!ℚ[]`: unification tries it first, as the evaluation can lose structure that it matches, see `unionWitness`; or `null`
@@ -1891,9 +1948,9 @@ bool convertsStated(Expression e,Expression type){
 	auto stated=statedType(e);
 	return stated&&typeExplicitConversion(e.type,type,TypeAnnotationType.annotation,stated);
 }
-private bool isSubtypeOfUnion(Expression lhs,UnionTy rhs,EqualityContext* ctx){
+private bool isSubtypeOfUnion(Expression lhs,UnionTy rhs,EqualityContext* ctx,Expression[] same=null){
 	UnionTy u;
-	return !!unionWitness(lhs,rhs,u,ctx);
+	return !!unionWitness(lhs,rhs,u,ctx,null,same);
 }
 
 Expression typeOfVariadicTy(Expression next, bool isClassical)in{

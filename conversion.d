@@ -93,6 +93,18 @@ Conversion refl(Expression from,Expression to=null){
 	return null;
 }
 
+Conversion[] componentConversions(Conversion conv,size_t n,out UnionPackConversion pack){ // (the conversions of the components of a tuple of length `n` that `conv` converts on their own, also into a union whose member is a tuple, e.g., `(x,y):⋃[n:!ℕ]. 𝔹^n×𝔹^n`; null otherwise, see `ast.semantic_.componentwiseDefinition`)
+	if(auto p=cast(UnionPackConversion)conv){
+		pack=p;
+		conv=p.payload;
+	}
+	auto from=conv.from.isTupleTy(),to=conv.to.isTupleTy();
+	if(!from||!to||from.length!=n||to.length!=n) return null;
+	if(auto tc=cast(TupleConversion)conv) return tc.elements;
+	if(conv.isNoOp()) return iota(n).map!(i=>cast(Conversion)new NoOpConversion(from[i],to[i])).array;
+	return null;
+}
+
 class UnionPackConversion: Conversion{ // (to a member of a union, with a witness for its bound variable, see `unionWitness`)
 	Expression witness;
 	Conversion payload; // (from `from` to the member)
@@ -876,43 +888,44 @@ class ParameterizedSubtypeConversion: Conversion{
 }
 +/
 
-Ret!witness typeExplicitConversion(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null){ // (`stated`: the type of the value that the program states, see `statedType`)
-	if(auto r=typeExplicitConversionImpl!witness(from,to,annotationType,stated)) return r;
+Ret!witness typeExplicitConversion(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null,Expression[] same=null){ // (`stated`: the type of the value that the program states, see `statedType`; `same`: the witnesses of the members at the same values, see `typeExplicitConversionImpl`)
+	if(auto r=typeExplicitConversionImpl!witness(from,to,annotationType,stated,same)) return r;
 	if(from&&to){ // (through the values of type variables, see `unfoldTypeVariables`)
 		auto ufrom=unfoldTypeVariables(from),uto=unfoldTypeVariables(to);
-		if(ufrom !is from||uto !is to) return typeExplicitConversionImpl!witness(ufrom,uto,annotationType,stated);
+		if(ufrom !is from||uto !is to) return typeExplicitConversionImpl!witness(ufrom,uto,annotationType,stated,same);
 	}
 	return typeof(return).init;
 }
-private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null){
+private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null,Expression[] same=null){
 	static if(witness){
 		if(isEmpty(from)) return new ExplosionConversion(from,to);
 		if(isNoOpConversion(from,to)) return new NoOpConversion(from,to);
 		if(isTypeTy(from)&&isTypeTy(to)&&isSubtype(from,to)) return new TypeConversion(from,to);
 	}else if(isEmpty(from)||isSubtype(from,to)) return true; // (as the conversion, also to a union whose witness a value of an empty type does not give, e.g., `⋃[t:!ℕ^2]. 𝔹^t[0]`)
 	{ // (also where the check for a conversion does not compute it, e.g., for `x coerce !ℕ^k` with `x:⋃[n:!ℕ]. !ℕ^(n+1)`)
-		if(auto fu=cast(UnionTy)from){
-			if(auto tu=cast(UnionTy)to) if(isSubtype(fu.dom,tu.dom)){ // (the members at the same value, see `UnionTy.isSubtypeImpl`)
-				auto n=fu.freshName(tu);
-				auto lu=fu.relabel(n),ru=tu.relabel(n);
-				if(auto r=typeExplicitConversion!witness(lu.cod,ru.cod,annotationType)){
-					static if(witness) return new UnionUnpackConversion(from,to,lu,new UnionPackConversion(lu.cod,to,varTy(n,lu.dom),r),annotationType);
-					else return true;
-				}
-			}
-			auto u=fu.relabel(fu.freshName(to));
-			if(auto r=typeExplicitConversion!witness(u.cod,to,annotationType)){
+		if(auto fu=cast(UnionTy)from){ // (each member, whose bound variables are the witnesses of the members of the layers of `to` at the same values, as for `UnionTy.isSubtypeImpl`)
+			auto n=fu.freshName([to]~same);
+			auto u=fu.relabel(n);
+			if(auto r=typeExplicitConversion!witness(u.cod,to,annotationType,null,same~varTy(n,u.dom))){
 				static if(witness) return new UnionUnpackConversion(from,to,u,r,annotationType);
 				else return true;
 			}
-		}
-		if(auto tu=cast(UnionTy)to){
+		}else if(auto tu=cast(UnionTy)to){ // (a member of `to`: not for a union, whose members the conversion of each member above converts to members of `to` with these witnesses, rather than all with the same witness, as this would, after it, which would double the time with each layer of `from` where the conversion fails)
 			UnionTy u;
-			if(auto w=unionWitness(from,tu,u,null,stated))
-				if(auto r=typeExplicitConversion!witness(from,u.cod.substitute(u.name,w),annotationType)){
+			auto rest=same.length?same[1..$]:null;
+			if(auto w=unionWitness(from,tu,u,null,stated,same))
+				if(auto r=typeExplicitConversion!witness(from,u.cod.substitute(u.name,w),annotationType,null,rest)){
 					static if(witness) return new UnionPackConversion(from,to,w,r);
 					else return true;
 				}
+			if(same.length&&same[0].type&&isSubtype(same[0].type,tu.dom)){ // (the member at the same value also where it converts without being a subtype, e.g., for `⋃[a:*]. !a × (a !→ a)`, where unification does not find `a`)
+				auto m=tu.freshName(from,same[0]);
+				auto v=tu.relabel(m);
+				if(auto r=typeExplicitConversion!witness(from,v.cod.substitute(m,same[0]),annotationType,null,rest)){
+					static if(witness) return new UnionPackConversion(from,to,same[0],r);
+					else return true;
+				}
+			}
 		}
 	}
 	static if(witness){

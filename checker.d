@@ -325,9 +325,11 @@ class Checker {
 	}
 
 	StmtResult implStmt(ast_exp.CommaExp e) {
-		if(visStmt(e.e1) & StmtResult.MayReturn) {
+		auto r = visStmt(e.e1);
+		if(r & StmtResult.MayReturn) {
 			assert(0, "return in lhs of CommaExp");
 		}
+		if(!(r & StmtResult.MayPass)) return r; // (the second statement does not run, e.g., `k:=3` in `x[i]:=(x[i] coerce ⊥), k:=3;`)
 		return visStmt(e.e2);
 	}
 

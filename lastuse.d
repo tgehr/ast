@@ -740,6 +740,10 @@ final class LastUse{
 			}
 			return last&&last !is lu&&last.isConsumption()&&last.time<consumption.consumedAt;
 		}
+		bool consumedBefore(LastUse prev){ // (the version of a last use that the walk could cancel is consumed later, but before the consumption, as for `goneBefore`, e.g., `v1` in the branch of `if c { t:=g(v1); x:=X(a); r:=measure(v1); s:=measure(v0); … }` with `v0:=dup(a); v1:=dup(v0); t1:=h(v1);`: its value does not depend on `a` through `v0` before its consumption)
+			auto last=prev.scope_.lastUses.here(prev.decl);
+			return last&&last !is prev&&!last.forwardTo&&last.isConsumption()&&last.time<consumption.consumedAt;
+		}
 		auto root=scope_.lastUses.root();
 		auto mark=++root.numWalks,undoBase=root.walkUndo.length,endsBase=root.branchEnds.length; // (the last uses that this walk visited have `walkMark==mark`; a walk that starts during it restores the marks of the last uses that it visits when it ends)
 		scope(exit){
@@ -976,6 +980,7 @@ final class LastUse{
 				if(lu.kind==Kind.synthesizedForget) lu.scope_.noteDependencyResolved(lu.dep);
 				if(lu.use) foreach(c;lu.cancelable){ // (a last use that would have been cancelled here if the dependency through `decl` had been known)
 					auto prev=c[0],id=prev.decl.getId;
+					if(consumedBefore(prev)) continue;
 					auto atConsumption=hasVersion(c[1],decl)?c[1]:throughEnds(c[1],lu);
 					if(id==lu.decl.getId||outOfScopeOnPath(id,pathScope(lu))||!hasVersion(atConsumption,decl)&&!hasVersion(atConsumption,lu.decl)) continue;
 					auto by=ccont; // (the dependency of `decl` where its version on this path ends)
@@ -1196,7 +1201,7 @@ final class LastUse{
 		while(origin.splitFrom) origin=origin.splitFrom;
 		for(Scope s=scope_;s&&s !is origin.scope_;s=s.parentScope()){
 			if(cast(FunctionScope)s) break;
-			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody)
+			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody&&!bs.completesNoIteration) // (not a body that the loop runs at most once: no later iteration)
 				foreach(d;dep.dependencies) if(bs.consumedOuter.any!(c=>c.getId==d.getId)) return true;
 		}
 		return false;
@@ -1206,7 +1211,9 @@ final class LastUse{
 		return bs&&bs.isLoopEntry;
 	}
 	bool forgettableAtSplit(ReturnExp earlyReturn,bool enclosing,LastUse[] checking=null){ // (a version in a branch, e.g., at an early return after the branch consumed what it depends on, rather than before the split, as it may be used after the conditional; not at an early return in a nested scope (`enclosing`), after which the branch may continue on another path, e.g., `u` for `if c { if d { return x; } forget(u); }`)
-		if(kind!=Kind.lazySplit||!isBranch(scope_)||depAtSplit.isTop||earlyReturn&&enclosing) return false;
+		static if(language==silq) auto once=cast(BlockScope)scope_&&(cast(BlockScope)scope_).completesNoIteration; // (a loop body that the loop runs at most once, as a branch)
+		else enum once=false;
+		if(kind!=Kind.lazySplit||!isBranch(scope_)&&!once||depAtSplit.isTop||earlyReturn&&enclosing) return false;
 		if(earlyReturn&&!checking.any!(lu=>lu is this)){ // (not if the path that returns forgets a version that it depends on there before the split, e.g., `t` for `w` in `if c { forget(t); } else { x:=X(x); if d { return (x,y); } … }` after `t:=dup(x); u:=dup(t); w:=dup(u);`: the `else` branch forgets `t` on entry, before `x:=X(x)`, so it forgets `w` there as well)
 			foreach(d;depAtSplit.dependencies){
 				auto dlu=scope_.lastUses.here(d);
@@ -1339,8 +1346,9 @@ final class LastUse{
 				return false; // TODO
 			case constUse:
 				return false;
-			case synthesizedForget,consumption:
-				assert(0,text(this," ",sc.getFunction()));
+			case synthesizedForget,consumption: // (error recovery: consumed already, e.g., by an erroneous use after its consumption in a branch, whose error the analysis reported, as the merges of later conditionals can still find it)
+				assert(sc.handler.nerrors||sc.handler.suppress,text(this," ",sc.getFunction()));
+				return true;
 			case capture:
 				return false;
 			case marker:
@@ -1412,7 +1420,7 @@ final class LastUse{
 					auto cdecl=versionIn(decl,nestedScopes[i]);
 					//imported!"util.io".writeln("MERGED FROM: ",nsc.lastUses.here(cdecl)," ",decl.mergedFrom," ",nsc.lastUses.lastUses," ",nsc.lastUses.here(decl));
 					auto forgettable=nsc.lastUses.canForget(cdecl,false,false);
-					assert(forgettable||nsc.handler.nerrors); // (error recovery: the versions of a merge of branches with errors, e.g., one whose implicit `dup` in a branch the consumption of the merged version cancels, see `consume`, after the branch failed to consume another variable)
+					assert(forgettable||nsc.handler.nerrors||scope_.inUnreachableCode()); // (error recovery: the versions of a merge of branches with errors, e.g., one whose implicit `dup` in a branch the consumption of the merged version cancels, see `consume`, after the branch failed to consume another variable; also a merge in code that never runs, whose branches need not forget their variables, see `Scope.merge`)
 					auto declBefore=decl;
 					if(!use){
 						if(auto lu=nsc.lastUses.get(cdecl,true))
@@ -2259,6 +2267,7 @@ struct LastUses{
 			s.type=unit;
 			finish(s);
 			auto le=mk!LetExp(parent.loc,s,makeId);
+			le.forgetWrapper=true;
 			le.type=parent.type;
 			le.constLookup=parent.constLookup; // (it takes the place of `parent`, which can be a `const` result, see below)
 			finish(le);
@@ -2570,6 +2579,14 @@ void queueBranchOrder(Scope sc,BlockScope[] branches){ // (the forgets in the br
 	}
 	checkBranchOrder(sc,branches);
 }
+private bool uncomputedAtSplit(LastUse lu,Scope b){ // (a forget of the version from the split of the branch `b`, which uncomputes it there, see `LastUse.atSplit`; not one in the code after a nested conditional whose other branch returns or aborts, which continues that conditional, see `NestedScope.continuedLog`: the code generator splits the version into the branches of that conditional, e.g., `v` for `forget(v)` in `else { if c { x:=X(x); assert(false); } forget(v); }` after `v:=dup(x);`)
+	if(!lu.atSplit||lu.scope_ !is b) return false;
+	static if(language==silq){
+		auto nsc=cast(NestedScope)b;
+		if(nsc&&nsc.continuedLog&&nsc.continuedLog.indices.get(lu,null).length) return false;
+	}
+	return true;
+}
 static if(language==silq)
 void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator splits a variable that a branch consumes after the uncomputations in the branches that recompute values from its version from before the split, and before the consumptions of its versions: without such an order, those cannot be forgotten, see `interleaveBranches` in hqir.d)
 	auto fixed=!branches.all!(b=>LastUse.interleavable(b)); // (the code generator does not interleave the branches: it splits the variables before them)
@@ -2667,7 +2684,7 @@ void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator sp
 		auto b=branches[i];
 		foreach(u;uncomputations(b,ends[i])){
 			auto lu=u[0];
-			if(lu.fromDiscardedAnalysis()||lu.atSplit&&lu.scope_ is b||lu.kind!=LastUse.Kind.synthesizedForget||!lu.decl||lu.decl.isSemError()||lu.dep.isTop) continue;
+			if(lu.fromDiscardedAnalysis()||uncomputedAtSplit(lu,b)||lu.kind!=LastUse.Kind.synthesizedForget||!lu.decl||lu.decl.isSemError()||lu.dep.isTop) continue;
 			foreach(d;lu.dep.dependencies) if(auto outer=LastUse.outerVersion(d,b,true)) if(outer in consumedKnown) return true;
 		}
 		return false;
@@ -2733,7 +2750,7 @@ void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator sp
 		MapX!(Declaration,Dependency*) atSplit; // (the versions that the branch forgets at the split, with their dependencies there: an uncomputation that depends on one of them recomputes it from those)
 		foreach(u;uncomputations(b,ends[i])){
 			auto lu=u[0];
-			if(lu.fromDiscardedAnalysis()||!(lu.atSplit&&lu.scope_ is b)||lu.kind!=LastUse.Kind.synthesizedForget||!lu.decl||lu.dep.isTop) continue;
+			if(lu.fromDiscardedAnalysis()||!uncomputedAtSplit(lu,b)||lu.kind!=LastUse.Kind.synthesizedForget||!lu.decl||lu.dep.isTop) continue;
 			if(auto outer=LastUse.outerVersion(lu.decl,b,true)){
 				auto dep=new Dependency;
 				*dep=lu.dep.dup();
@@ -2755,7 +2772,7 @@ void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator sp
 		}
 		foreach(u;uncomputations(b,ends[i])){
 			auto lu=u[0];
-			if(lu.fromDiscardedAnalysis()||lu.atSplit&&lu.scope_ is b||lu.kind!=LastUse.Kind.synthesizedForget||!lu.decl||lu.decl.isSemError()||lu.dep.isTop) continue;
+			if(lu.fromDiscardedAnalysis()||uncomputedAtSplit(lu,b)||lu.kind!=LastUse.Kind.synthesizedForget||!lu.decl||lu.decl.isSemError()||lu.dep.isTop) continue;
 			foreach(d;needed(lu.dep)){
 				auto outer=LastUse.outerVersion(d,b,true);
 				auto p=outer?varIndex.get(outer,size_t.max):size_t.max;
@@ -3035,7 +3052,7 @@ SetX!Id eagerMergeOrder(Scope sc,NestedScope[] branches,Q!(Id,Declaration[])[] c
 		if(!bs) continue;
 		foreach(u;bs.uncomputations){
 			auto lu=u[0];
-			if(lu.fromDiscardedAnalysis()||lu.atSplit&&lu.scope_ is b||lu.kind!=LastUse.Kind.synthesizedForget||!lu.decl||lu.decl.isSemError()||lu.dep.isTop) continue;
+			if(lu.fromDiscardedAnalysis()||uncomputedAtSplit(lu,b)||lu.kind!=LastUse.Kind.synthesizedForget||!lu.decl||lu.decl.isSemError()||lu.dep.isTop) continue;
 			foreach(d;lu.dep.dependencies){
 				auto outer=LastUse.outerVersion(d,b,true);
 				auto p=outer?varNode.get(outer,none):none;

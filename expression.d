@@ -97,6 +97,7 @@ abstract class Expression: Node{
 		}
 		Rename* rename;
 		static if(language==silq) bool analyzedLambdas=false; // (analyzed lambdas are copied from their analyzed definitions, see `LambdaExp.copyImpl`)
+		static if(language==silq) bool delegate(Expression) reinferArguments; // (copies of calls whose square-bracket arguments the analysis inferred infer them again where this accepts the arguments, see `CallExp.inferredArguments`)
 		// optional remapping of analyzed-tree references (see ast.substitute.rescopeTwin)
 		Declaration delegate(Declaration) mapDecl;
 		Scope delegate(Scope) mapScope;
@@ -170,8 +171,10 @@ abstract class Expression: Node{
 		assert(isSemCompleted(), format("eval on unanalyzed expression: %s", this));
 		auto r=evalImpl();
 		if(r !is this) {
-			if(!r.type) r.type=type;
-			else if(r is this) return r;
+			if(!r.type){
+				r.type=type;
+				r.constLookup=constLookup; // (a node that the evaluation made in place of this one, e.g., a call whose argument evaluates to another expression, stands for the same use of its value, e.g., an argument that a call consumes in the body of a function in a type, see `substitute`)
+			}else if(r is this) return r;
 			else assert(isSubtype(r.type,type), format("evaluation changed type from %s to %s; expression %s evaluated to %s", type, r.type, this, r));
 			if(!r.loc.line) r.loc=loc;
 		}
@@ -191,7 +194,10 @@ abstract class Expression: Node{
 		if(r !is this) {
 			assert(type !is this);
 			assert(!r.type || r.type.isSemEvaluated(), format("eval %s -> %s, unevaluated type %s", this, r, r.type));
-			if(!r.type) r.type = type.substitute(subst,tt);
+			if(!r.type){
+				r.type = type.substitute(subst,tt);
+				r.constLookup = constLookup; // (a node that the substitution made in place of this one stands for the same use of its value, e.g., an argument that a call consumes in the body of a function in a type, see `ast.substitute.substituteFunctionDefExp`)
+			}
 			r.setSemCompleted();
 		}
 		return r.eval();
@@ -234,12 +240,12 @@ abstract class Expression: Node{
 		}
 	}
 
-	final bool unify(Expression rhs,ref MapSX!(Id,UnificationResult) subst, bool meet){ // (`rhs` can be unevaluated, e.g., a stated type, see `ast.type.statedType`)
+	final bool unify(Expression rhs,ref MapSX!(Id,UnificationResult) subst, bool meet, bool viaSubtype=true){ // (`rhs` can be unevaluated, e.g., a stated type, see `ast.type.statedType`; `viaSubtype`: whether it succeeds without bounds where `rhs` is a subtype, see `ast.type.UnionTy.unifyImpl`)
 		if(unifyImpl(rhs,subst,meet)) return true;
 		auto l=eval(),r=rhs.eval();
-		if((l !is this||r !is rhs)&&l.unifyImpl(r,subst,meet) || isSubtype(r,l)) return true; // (not the same attempt again: it would double the work at each level of the type)
+		if((l !is this||r !is rhs)&&l.unifyImpl(r,subst,meet) || viaSubtype&&isSubtype(r,l)) return true; // (not the same attempt again: it would double the work at each level of the type)
 		auto ur=unfoldTypeVariables(r);
-		if(ur !is r) return unify(ur,subst,meet);
+		if(ur !is r) return unify(ur,subst,meet,viaSubtype);
 		if(sameValues(l,r,subst)) return true;
 		return false;
 	}
@@ -1038,6 +1044,7 @@ struct EqualityContext{
 					foreach(x;ss){
 						if(auto ce=cast(CompoundExp)x) if(!ce.blscope_){ collectInverse(ce.s,acc,merged); continue; }
 						collect(x,acc,merged);
+						if(auto we=cast(WithExp)x) if(!we.isIndices&&we.itrans) collectInverse(we.itrans.s,acc,merged); // (also those of a nested `with` statement, e.g., of `r` for an inverse that ends with the inverse of `with { for i in 0..n { r+=i; } } do { }`)
 					}
 				}
 				collectInverse(wa.itrans.s,da,merged);
@@ -1401,6 +1408,7 @@ class Identifier: Expression{
 			static if(language==silq){
 				r.outerWanted=outerWanted;
 				r.classical=classical;
+				r.keepsMeaning=keepsMeaning; // (for the copies of the copy, e.g., of the type arguments that the analysis of an iteration of a loop copies, see `ast.looplowering.restoreShadowedMeanings`)
 			}
 			r.opaqueTypeVariable=opaqueTypeVariable;
 			if(args.mapDecl){
@@ -1444,6 +1452,7 @@ class Identifier: Expression{
 	static if(language==silq) bool componentCapture=false; // (the aggregate of a component that a closure accesses while other components of it are being replaced: the closure captures it, see `ast.semantic_.captureComponentAggregate`)
 	static if(language==silq) Declaration copiedMeaning; // (of the analyzed identifier of which this one is a copy without the meaning, see `copyImpl`, e.g., for the copies that the lowerings of loops analyze, which keep it where the name denotes another variable there, see `ast.looplowering.restoreShadowedMeanings`)
 	static if(language==silq) bool keepsMeaning=false; // (the copies of the identifier keep its meaning, e.g., of one whose meaning `ast.looplowering.restoreShadowedMeanings` restored, also in the copies for the analyses of the function of the loop again)
+	static if(language==silq) bool typeCopy=false; // (of a copy of an analyzed type that the analysis adds to the code, e.g., the length of `x:𝔹^n` for `x.length`: not a mention of the variable by the code, see `Scope.checkCaptureRedefinition`; its copies do not keep it, as they are analyzed again)
 	override string toString(){
 		if(auto initializer=temporaryInitializer()) return _brk(initializer);
 		static if(language==silq) return _brk((moved?"move(":"")~(classical?"!":"")~name~(moved?")":""));
@@ -1597,7 +1606,7 @@ class Identifier: Expression{
 	override Expression getQuantum(){
 		assert(isSemEvaluated());
 		static if(language==silq){
-			assert(isType(this)||isQNumeric(this));
+			if(!isType(this)&&!isQNumeric(this)) return null; // (error recovery, e.g., a type variable `w` that a later definition makes a value, `w:=X(w)`)
 			if(isQuantum(this)) return this;
 			if(meaning){
 				import ast.semantic_:typeForDecl;
@@ -2119,13 +2128,16 @@ class CallExp: Expression{
 		static if(language==silq) this.isClassical_=isClassical_;
 	}
 	override CallExp copyImpl(CopyArgs args){
-		if((argumentsFirst||mergeWitnessArguments)&&!args.preserveSemantic) if(auto sq=cast(CallExp)e) if(sq.isSquare){ // (the analysis of the copy infers the arguments again, after it opens the arguments, or with the witnesses of its own merges)
+		static if(language==silq) bool reinfer=inferredArguments&&args.reinferArguments&&!args.preserveSemantic&&cast(CallExp)e&&(cast(CallExp)e).isSquare&&args.reinferArguments((cast(CallExp)e).arg);
+		else enum reinfer=false;
+		if((argumentsFirst||mergeWitnessArguments||reinfer)&&!args.preserveSemantic) if(auto sq=cast(CallExp)e) if(sq.isSquare){ // (the analysis of the copy infers the arguments again, after it opens the arguments, or with the witnesses of its own merges)
 			auto r=new CallExp(sq.e.copy(args),arg.copy(args),isSquare,isClassical_);
 			r.checkReverse=checkReverse;
 			return r;
 		}
 		auto r=new CallExp(e.copy(args),arg.copy(args),isSquare,isClassical_);
 		r.checkReverse=checkReverse;
+		r.inferredArguments=inferredArguments; // (also where the copy keeps them: its copies can infer them again)
 		if(args.preserveSemantic){
 			r.argumentsFirst=argumentsFirst;
 			r.mergeWitnessArguments=mergeWitnessArguments;
@@ -2424,6 +2436,7 @@ class CallExp: Expression{
 	Declaration newFunctionVar=null; // `once` → `spent` replacement
 	bool argumentsFirst=false; // (the inferred square-bracket arguments of the function read the witnesses of opened arguments, see `ast.semantic_.openOperand`: the arguments are evaluated before the function)
 	bool mergeWitnessArguments=false; // (the inferred square-bracket arguments mention witnesses of merges, which the merges of a copy may not declare, e.g., in the function of a lowered loop: the copy infers them again)
+	bool inferredArguments=false; // (the square-bracket arguments of the function are inferred from the types of the arguments, which copies infer again where they analyze the call with other types of the arguments, see `CopyArgs.reinferArguments`, e.g., the definitions of the body of a `do`-`while` loop that its lowering computes again after the loop from values that the loop returns, see `ast.looplowering.liftedExitDefinitions`)
 }
 
 Expression typeAliasBody(FunctionDef fd){ // (the type that a call of `fd` stands for, with its parameters, if `fd` is a simple parameterized type alias: its classical parameters determine the type that its body returns, it captures nothing, and the unfolding of the aliases that the type mentions terminates; otherwise `null`)
@@ -2517,6 +2530,7 @@ private Expression valueAliasCandidate(FunctionDef fd,ref FunctionDef[] chain){ 
 		if(!aliasValueType(body_.type)||!body_.isDeterministic()||hasBinders(body_)) return null;
 		foreach(x;body_.freeVars){
 			if(!x.meaning) return null;
+			static if(language==silq) if(!x.constLookup&&!x.implicitDup&&!(x.type&&x.type.isClassical())) return null; // (not a value that consumes a quantum argument, e.g., `g(q)` for `q:𝔹` with `def g(q:𝔹)qfree:!ℕ`: the substitution of the parameters cannot move the arguments, see `Identifier.substituteImpl`)
 			if(auto p=cast(Parameter)x.meaning.canonicalSource) if(chain.any!(g=>g.params.any!(q=>q is p))) continue; // (also a version of a parameter, e.g., of one that is not `const`)
 			if(!x.meaning.isToplevelDeclaration()) return null; // (not a captured variable)
 		}
@@ -3031,8 +3045,8 @@ class WithExp: Expression{
 		if(itrans&&(isIndices||args.preserveSemantic||hasLoweredLoop(trans))) r.itrans=itrans.copy(args); // (e.g., a function in a type is copied with its analyzed body; a copy of a lowered loop that is analyzed again is not reversed as the loop, see `CompoundExp.loweredFrom`)
 		return r;
 	}
-	private static bool hasLoweredLoop(Expression e){
-		static if(language==silq) if(auto ce=cast(CompoundExp)e) return ce.lowersLoop||ce.s.any!hasLoweredLoop;
+	private static bool hasLoweredLoop(Expression e){ // (also nested in other statements, e.g., in a branch or in a nested `with` statement)
+		static if(language==silq) foreach(x;e.subexpressions) if(auto ce=cast(CompoundExp)x) if(ce.lowersLoop) return true;
 		return false;
 	}
 	override string toString(){ return _brk("with "~trans.toString()~" do "~bdy.toString()~(itrans?" /+"~itrans.toString()~"+/":"")); }
@@ -3662,6 +3676,7 @@ class LetExp: Expression{
 	bool analyzed=false; // (a copy of an analyzed `let` expression renames its variables whose names are taken where it is analyzed again)
 	bool reanalyzing=false; // (a substituted copy of it is being analyzed again, see `ast.substitute.rescopeLet`)
 	LetExp original_; // (of a copy, also of a substituted one: the `let` expression of the source, see `ast.semantic_.generalLetExpSemantic`)
+	bool forgetWrapper=false; // (made by the analysis around an expression for the forgets after it, see `ast.lastuse.LastUses`)
 	@property LetExp original(){ return original_?original_:this; }
 	private static void scopeOpenings(Expression x,scope void delegate(OpenExp) dg){ // (the openings that declare witnesses where `x` is, see `evalImpl`, not those within nested `let` expressions and functions, whose blocks bind them)
 		if(cast(LetExp)x||cast(LambdaExp)x||cast(FunctionDef)x) return;
@@ -3741,6 +3756,11 @@ class LetExp: Expression{
 				id.meaning=null;
 				id.scope_=null;
 			}
+			foreach(fd;copiedDefs) if(fd.ret&&fd.ret.freeIdentifiers.any!(id=>!id.meaning||bound.getPtr(id.meaning)||isLocal(id.meaning))){ // (the analyzed return type that the copy of a nested function shares, see `FunctionDef.copyImpl`, is recomputed if it mentions locals, which the copy declares again, e.g., the witness of the length of an array that the function of a lowered loop updates: below, the captures of the copy do not unbind the shared identifiers, and `rebind` rebinds its own return type annotation)
+				fd.ret=null;
+				import ast.substitute: computeCapturesFromBody;
+				computeCapturesFromBody(fd);
+			}
 			if(s.blscope_){
 				void unbindLocal(Expression x){
 					if(auto id=cast(Identifier)x){
@@ -3785,6 +3805,7 @@ class LetExp: Expression{
 		auto r=new LetExp(ns,ne);
 		r.analyzed=analyzed;
 		r.original_=original;
+		r.forgetWrapper=forgetWrapper;
 		return r;
 	}
 	Expression isForward(bool allowForgets=false){
@@ -4018,6 +4039,28 @@ class LetExp: Expression{
 			}
 			return reads.length?x.substitute(reads):x;
 		}
+		bool consumesOutside(Expression x){ // (by `move`, a variable from outside the `let`, or one of its components, which the value would only read, see `read`, e.g., the capture `t` for `let { __tmp:=move(t); } in __tmp`, the operand of `move(t)+1` in the body of a local function that consumes it)
+			foreach(se;x.subexpressions){
+				auto base=se;
+				if(auto id=cast(Identifier)se){
+					if(!id.moved) continue;
+				}else{
+					static if(language==silq){
+						if(auto idx=cast(IndexExp)se){ if(!idx.moved) continue; }
+						else if(auto sl=cast(SliceExp)se){ if(!sl.moved) continue; }
+						else continue;
+						for(;;){
+							if(auto idx=cast(IndexExp)base) base=idx.e;
+							else if(auto sl=cast(SliceExp)base) base=sl.e;
+							else break;
+						}
+					}else continue;
+				}
+				auto id=cast(Identifier)base;
+				if(id&&cast(VarDecl)id.meaning&&!isLetDecl(id.meaning)) return true;
+			}
+			return false;
+		}
 		bool run(Expression[] ss){
 			foreach(x;ss){
 				if(auto ce=cast(CompoundExp)x){
@@ -4028,7 +4071,7 @@ class LetExp: Expression{
 					if(!de.e2.type||!de.e2.type.isClassical()||isEmpty(de.e2.type)) return false; // (e.g., `x coerce ⊥` has no value)
 					if(de.e2.getAnnotation()<pure_) return false;
 					if(!de.e2.isSemCompleted()||de.e2.isSemError()) return false;
-					if(!refersToLet(de.e2)||!substitutable(de.e2)) return false;
+					if(!refersToLet(de.e2)||!substitutable(de.e2)||consumesOutside(de.e2)) return false;
 					{
 						bool opens=de.witnesses.length!=0;
 						scopeOpenings(de.e2,(OpenExp oe){
@@ -4464,11 +4507,14 @@ class ReturnExp: Expression{
 
 class AssertExp: Expression{
 	Expression e;
+	static if(language==silq) bool forReturn; // (`assert(false)` in place of a `return` that does not run, see `ast.looplowering.erpDropUnreachable`: a branch that ends with it returns, as the original one does, see `ast.semantic_.returnsOnEveryPath`)
 	this(Expression e){
 		this.e=e;
 	}
 	override AssertExp copyImpl(CopyArgs args){
-		return new AssertExp(e.copy(args));
+		auto r=new AssertExp(e.copy(args));
+		static if(language==silq) r.forReturn=forReturn;
+		return r;
 	}
 	override string toString(){ return _brk("assert("~e.toString()~")"); }
 
@@ -4486,6 +4532,7 @@ class AssertExp: Expression{
 		auto ne=e.substitute(subst,tt);
 		if(ne is e) return this;
 		auto r=mk!AssertExp(loc,ne);
+		static if(language==silq) r.forReturn=forReturn;
 		return r;
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
@@ -4559,8 +4606,11 @@ class ForgetExp: Expression{
 		this.val=val;
 	}
 	override ForgetExp copyImpl(CopyArgs args){
-		auto r=new ForgetExp(var.copy(args),val?val.copy(args):null);
+		auto v=val;
+		if(convertedValue&&!args.preserveSemantic) if(auto tae=cast(TypeAnnotationExp)v) v=tae.e; // (the analysis of the copy converts the value again, to the type of the variable that it forgets there, whose witnesses can differ, see `ast.semantic_.expressionSemanticImpl`)
+		auto r=new ForgetExp(var.copy(args),v?v.copy(args):null);
 		r.written=written;
+		if(args.preserveSemantic) r.convertedValue=convertedValue;
 		return r;
 	}
 	override string toString(){ return _brk("forget("~var.toString()~(val?"="~val.toString():"")~")"); }
@@ -4571,6 +4621,7 @@ class ForgetExp: Expression{
 		if(nval is val) return this;
 		auto r=new ForgetExp(var,nval);
 		r.written=written;
+		r.convertedValue=convertedValue;
 		return r;
 	}
 	override Annotation getAnnotation(){ // (forgetting a classical value has no effect, and forgetting a quantum value uncomputes it, as in `qfree` functions)
@@ -4588,6 +4639,7 @@ class ForgetExp: Expression{
 		if(!r) return false;
 		return isEqual(var,r.var,&ctx)&&isEqual(val,r.val,&ctx);
 	}
+	bool convertedValue=false; // (the analysis converted the value to the type of the variable)
 	bool written; // (stated by the program, unlike the forgets that the analysis synthesizes, which copies repeat: it is checked where it is, also where the code generator uncomputes it at the split of a branch, see `ast.lastuse.LastUse.updateDependenciesOnConsumptionLocal`)
 	// semantic information
 	bool isStatement=false; // TODO: get rid of this

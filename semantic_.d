@@ -419,7 +419,7 @@ Expression makeDeclaration(Expression expr,ref bool success,Scope sc,bool ignore
 			auto vd=declareVariable(id,sc,!be.isSemError(),success);
 			vd.dtype=id.type;
 			if(!isForwardDeclaration){
-				if(!vd.dtype||!insert&&!vd.scope_) vd.setSemError();
+				if(!vd.dtype||!insert&&!vd.scope_) vd.setSemForceError(); // (also a declaration that an earlier analysis completed, see `declareVariable`, e.g., of `z` in the `with` transformation of `(let { y := X(x); with z := y do z := X(z); } in z) := 1`)
 				else vd=varDeclSemantic(vd,sc);
 			}
 			vd.definition=be;
@@ -797,6 +797,9 @@ void releaseDependents(FixedPointDeclaration[] held,FixedPointDeclaration d){
 		}else if(auto td=cast(ToplevelDefinition)dep) notifyToplevel(td);
 	}
 }
+FunctionDef enclosingFunction(FunctionDef fd){ // (whose analysis analyzed `fd`, also for a lambda in a type, which has no scope after its analysis, see `FunctionDef.typeOwner`)
+	return fd.scope_?fd.scope_.getFunction():fd.typeOwner;
+}
 void reanalyzeDependents(FixedPointDeclaration d,FixedPointDeclaration cause){
 	bool skip(FixedPointDeclaration dep){ // (the cause is analyzed again afterwards, unless that already happened within the analysis of `d`)
 		return dep is cause&&dep.sstate!=SemState.passive;
@@ -813,7 +816,7 @@ void reanalyzeDependents(FixedPointDeclaration d,FixedPointDeclaration cause){
 		}
 		auto ufd=cast(FunctionDef)dep;
 		while(ufd&&ufd.isSemCompleted())
-			ufd=ufd.scope_.getFunction();
+			ufd=enclosingFunction(ufd);
 		if(ufd&&ufd.evaluatingAnnotation){ // (it is evaluated again, see `evaluateAnnotationAgain`)
 			ufd.annotationScope=null;
 			continue;
@@ -1370,7 +1373,7 @@ private void decayWitnessValue(DefineExp be){ // (the witness of a decay has the
 	foreach(id;tae.e.type.freeIdentifiers){
 		auto vd=cast(VarDecl)id.meaning;
 		if(!vd||!vd.name||vd.name.id!=be.decayOf||tae.type.freeIdentifiers.any!(x=>x.meaning is vd)) continue;
-		be.witnesses[0].knownValue=knownValueOf(vd);
+		if(!acrossLoop(be.witnesses[0].scope_,vd.scope_)) be.witnesses[0].knownValue=knownValueOf(vd); // (not the value of a variable from before a loop around the decay, which later iterations update, see `knownForm`)
 		return;
 	}
 }
@@ -1568,6 +1571,22 @@ Expression expressionSemanticImpl(OpenExp oe,ExpSemContext context){
 	}
 	return oe;
 }
+static if(language==silq) void markAssumedAnnotations(Expression e,Scope sc){ // (`e` is `qfree` by the annotations of the functions that it calls: if the analysis infers some of them, which can still become weaker, the analyses of the functions around `sc` rely on them, see `FunctionDef.annotationAssumed`)
+	bool assumed=false;
+	foreach(x;e.subexpressions) if(auto ce=cast(CallExp)x) if(auto fd=calleeFunctionDef(ce.e)) if(fd.inferAnnotation&&!fd.ftypeFinal) assumed=true;
+	if(!assumed) return;
+	for(auto fd=sc.getFunction();fd;fd=fd.scope_?fd.scope_.getFunction():null) fd.annotationAssumed=true;
+}
+static if(language==silq) final class AnnotationRestart: Exception{ // (see `restartForAnnotation`)
+	FunctionDef fd;
+	this(FunctionDef fd){ this.fd=fd; super("annotation restart"); }
+}
+static if(language==silq) void restartForAnnotation(FunctionDef fd,Scope sc){ // (the analysis weakened the annotation of `fd`: if the current analysis of `fd` relied on the earlier one, see `FunctionDef.annotationAssumed`, e.g., where its body calls itself in the length of a vector, which is `qfree` until a later measurement weakens the annotation, it is analyzed again with the weaker one, after the functions that depend on it, see `functionDefSemantic`; not the functions that the lowering of loops and the early-return elimination define, whose analyses they drive, or after errors, which the analysis would report again)
+	if(!fd.annotationAssumed||fd.sstate!=SemState.started||!fd.scope_) return;
+	if(Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes) return;
+	if(fd.errorsBeforeBody<0||sc.handler.nerrors!=fd.errorsBeforeBody) return;
+	throw new AnnotationRestart(fd);
+}
 Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression whole=null){ // (the parts of a classical argument for a dependent parameter that are not `qfree` or consume variables: each is opened into a witness, a `const` local with its value, which the type of the call mentions instead, so that the value has an identity, e.g., `!ℕ^(1+n₍₁₎)` for `vector(1+measure(H(0)),2)`; the operations around them are `qfree`, so they are kept; not the parts that only some paths evaluate, e.g., the second operand of `&&`; also the parts that read variables that the argument consumes, `whole`, e.g., `k` in `vector(k+(λ(){ return move(k); })(),0:𝔹)`, as the type cannot mention them after the call)
 	if(!e.isSemCompleted()||!e.type||!e.type.isClassical()) return e;
 	if(auto oe=cast(OpenExp)e) if(oe.scalar&&oe.witnesses.length) return e; // (a copy of an analyzed argument, whose witness the copy reuses, see `OpenExp.witnessNames`)
@@ -1582,7 +1601,10 @@ Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression wh
 		foreach(id;e.freeVars) if(id.meaning) foreach(c;whole.freeVars) if(consuming(c)&&c.meaning.canonicalSource is id.meaning.canonicalSource) return true;
 		return false;
 	}
-	if(e.getAnnotation()>=pure_&&!consumes&&!readsConsumed()) return e; // (`qfree` in Silq, `pure` in PSI)
+	if(e.getAnnotation()>=pure_&&!consumes&&!readsConsumed()){ // (`qfree` in Silq, `pure` in PSI)
+		static if(language==silq) markAssumedAnnotations(e,sc);
+		return e;
+	}
 	if(!whole) whole=e;
 	if(!cast(ALogicExp)e){
 		if(e.isSemEvaluated()) e.setSemForceCompleted(); // (its evaluation mentions the witnesses of its parts, see `OpenExp.evalImpl`)
@@ -1791,27 +1813,49 @@ private Fact[] parameterLengthFacts(FunctionDef fd){ // (the witness of the leng
 	}
 	return r;
 }
-CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (a variable of a union type whose component a statement updates is opened first, by `x=x`, e.g., after a conditional whose branches give it different witnesses, see `openUnions`)
-	Expression lhs=null;
-	if(auto de=cast(DefineExp)e) lhs=de.e1;
-	else if(auto ae=cast(AAssignExp)e) lhs=ae.e1;
-	if(!lhs) return null;
-	while(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
-	if(!cast(IndexExp)lhs&&!cast(SliceExp)lhs) return null;
-	for(;;){
-		if(auto idx=cast(IndexExp)lhs) lhs=idx.e;
-		else if(auto sl=cast(SliceExp)lhs) lhs=sl.e;
-		else break;
+private bool unionValue(Expression v,Scope sc){ // (whether the value of a forget is a variable of a union type or a copy of one, e.g., `dup(y)` in the forgets of the copies of the variables that the lowering of a sliced loop computes again, see `ast.looplowering.sliceLoop`: the forget compares the values as unions, without opening the variable that it forgets, see `openUpdatedVariable`)
+	for(auto tae=cast(TypeAnnotationExp)v;tae;tae=cast(TypeAnnotationExp)v){
+		if(cast(UnionTy)tae.t) return true; // (by an annotation, e.g., `dup(y):⋃[t:!ℕ^3]. uint[t[1]]` in the forgets of these copies)
+		v=tae.e;
 	}
-	auto id=cast(Identifier)lhs;
-	if(!id||id.meaning) return null;
-	auto probe=mk!Identifier(id.loc,id.id);
-	auto decl=cast(VarDecl)sc.lookup(probe,false,true,Lookup.probing,null);
-	if(!decl||decl.isConst||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()||!cast(UnionTy)typeForDecl(decl)) return null;
-	auto lhsId=new Identifier(id.id), rhsId=new Identifier(id.id);
-	lhsId.loc=rhsId.loc=id.loc;
-	auto open=mk!AssignExp(id.loc,lhsId,rhsId);
-	auto r=new CompoundExp([statementSemantic(open,sc,flags,resetConst)]);
+	if(auto ce=cast(CallExp)v) if(!ce.isSquare) if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"dup"&&!f.meaning) v=ce.arg;
+	auto id=cast(Identifier)v;
+	if(!id||id.meaning) return false;
+	auto decl=cast(VarDecl)sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null);
+	return decl&&!!cast(UnionTy)typeForDecl(decl);
+}
+CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (a variable of a union type whose component a statement updates is opened first, by `x=x` or `x:=x`, e.g., after a conditional whose branches give it different witnesses, see `openUnions`, as is one that an update changes itself, e.g., `x+=1`, or that a forget with a value consumes, e.g., `forget(q=v)` for `v:!𝔹[]`, whose value then converts to the type of the opened variable, unless the value is a variable of a union type, see `unionValue`, and the aggregates whose components a copy of an analyzed replacement of components borrows, e.g., `with { c:=y[0]; } do { c=d; }` for `y[0]=d`, see `lowerIndexReplacement`, as for the replacement)
+	Expression[] lhss;
+	if(auto de=cast(DefineExp)e) lhss~=de.e1;
+	else if(auto ae=cast(AAssignExp)e) lhss~=ae.e1;
+	else if(auto fe=cast(ForgetExp)e){ if(fe.val&&!unionValue(fe.val,sc)) lhss~=fe.var; }
+	else if(auto we=cast(WithExp)e) if(we.isIndices) foreach(s;we.trans.s) if(auto de=cast(DefineExp)s) lhss~=de.e2;
+	Expression[] opens;
+	SetX!Id opened;
+	foreach(lhs;lhss){
+		while(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
+		if(!cast(IndexExp)lhs&&!cast(SliceExp)lhs&&!((isOpAssignExp(e)||cast(ForgetExp)e)&&cast(Identifier)lhs)) continue;
+		for(;;){
+			if(auto idx=cast(IndexExp)lhs) lhs=idx.e;
+			else if(auto sl=cast(SliceExp)lhs) lhs=sl.e;
+			else break;
+		}
+		auto id=cast(Identifier)lhs;
+		if(!id||id.meaning||id.id in opened) continue;
+		auto probe=mk!Identifier(id.loc,id.id);
+		auto decl=cast(VarDecl)sc.lookup(probe,false,true,Lookup.probing,null);
+		if(!decl||decl.isConst||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()||!cast(UnionTy)typeForDecl(decl)) continue;
+		opened.insert(id.id);
+		auto lhsId=new Identifier(id.id), rhsId=new Identifier(id.id);
+		lhsId.loc=rhsId.loc=id.loc;
+		if(sc.canForget(decl,true)) opens~=mk!AssignExp(id.loc,lhsId,rhsId);
+		else{ // (the right-hand side consumes it, e.g., a qubit in a superposition)
+			rhsId.moved=true;
+			opens~=mk!DefineExp(id.loc,lhsId,rhsId);
+		}
+	}
+	if(!opens.length) return null;
+	auto r=new CompoundExp(opens.map!(open=>statementSemantic(open,sc,flags,resetConst)).array);
 	r.loc=e.loc;
 	r.s~=statementSemantic(e,sc,flags,resetConst);
 	foreach(x;r.s) propErr(x,r);
@@ -2017,7 +2061,7 @@ Expression[] decayDependents(VarDecl decl,Location loc,Scope sc,ref StmFlags fla
 	decay.decay=true;
 	decay.decayOf=decl.name.id;
 	auto r=statementSemantic(decay,sc,flags,resetConst);
-	if(decay.witnesses.length==1) decay.witnesses[0].knownValue=knownValueOf(decl); // (the old value, e.g., `32` for `x:!int[n]` after `n:=32`)
+	if(decay.witnesses.length==1&&!acrossLoop(sc,decl.scope_)) decay.witnesses[0].knownValue=knownValueOf(decl); // (the old value, e.g., `32` for `x:!int[n]` after `n:=32`; not the value of a variable from before a loop around the update, which the later iterations update, e.g., `0` for `q:𝔹^c` before `c+=1` in a loop after `c:=0`, see `knownForm`)
 	return [r];
 }
 Identifier[] closureUpdates(Expression e){ // (the variables from outside that the closures in the statement `e` update, as far as their code shows, which the closures consume by capturing them, see `Scope.addCapture` and `Scope.checkCaptureRedefinition`: assignments, definitions after uses, `move`; not those of the statements nested in `e`, which are analyzed on their own)
@@ -2054,6 +2098,7 @@ Identifier[] closureUpdates(Expression e){ // (the variables from outside that t
 			}
 			if(auto de=cast(DefineExp)x){ visit(de.e2); target(de.e1,true); return; }
 			if(auto ae=cast(AAssignExp)x){ visit(ae.e2); target(ae.e1,false); return; }
+			if(auto we=cast(WithExp)x) if(we.isIndices) foreach(st;we.trans.s) if(auto de=cast(DefineExp)st) if(auto id=getIdFromComponent(unwrap(de.e2))) if(id.id !in bound) u~=id; // (the analyzed definition of an update of a component, e.g., `with { __tmp := t[0]; } do { __tmp +← 1; }` for `t[0]+=1`, whose inverse transformation writes it back, e.g., in a copy of a closure that a lowered loop makes from the analyzed definition, see `ast.looplowering.copyChangedCaptures`)
 			if(auto id=cast(Identifier)x){ if(id.id !in bound) mentioned.insert(id.id); return; }
 			if(auto ce=cast(CallExp)x) if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") if(auto a=cast(Identifier)ce.arg) if(a.id !in bound) u~=a;
 			foreach(c;x.components) visit(c);
@@ -2155,9 +2200,9 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	static if(language==silq){
 		foreach(b;only(ite.then,ite.othw)) b.blscope_.abortsOnEveryPath=b.blscope_.returnsBeforeContinuation=false; // (of an earlier analysis)
 		if(continued&&!quantumControl&&!sc.quantumControlled) (continued is ite.then?ite.othw:ite.then).blscope_.returnsBeforeContinuation=true; // (not under quantum control, where the code generator merges the paths that return with the others)
-		if(!continued&&!quantumControl&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks()) foreach(i,b;[ite.then,ite.othw]){ // (as below, before the analysis of the branches, for a branch that aborts by `assert(false)` on every path, see `BlockScope.abortsOnEveryPath`; also under quantum control, without returns, see `Scope.passesThrough`)
+		if(!continued&&!quantumControl&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks()) foreach(i,b;[ite.then,ite.othw]){ // (as below, before the analysis of the branches, for a branch that aborts by `assert(false)` on every path, see `BlockScope.abortsOnEveryPath`; also under quantum control, without returns, see `Scope.passesThrough`; also where the other branch returns or aborts on every path as well, so that no path reaches the code after the conditional: its consumptions do not change the dependencies in the other branch either)
 			auto o=i?ite.then:ite.othw;
-			if(containsReturn(b)||!returnsOnEveryPath(b,true)||definitelyReturns(o)||containsReturn(o)&&(insideLoopBody(sc)||sc.quantumControlled)) continue;
+			if(containsReturn(b)||!returnsOnEveryPath(b,true)||containsReturn(o)&&(insideLoopBody(sc)||sc.quantumControlled)) continue;
 			b.blscope_.abortsOnEveryPath=true;
 			break;
 		}
@@ -2506,7 +2551,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		foreach(crepl;bodyCrepls)
 			if(crepl.write){
 				if(auto cid=getIdFromComponent(crepl.write)){
-					auto nid=mk!Identifier(crepl.write.loc,cid.name);
+					auto nid=mk!Identifier(crepl.write.loc,cid.meaning&&cid.meaning.name?cid.meaning.name.id:cid.id); // (the name of the declaration, under which the symbol table has it: not that of a renamed use, e.g., `x'` for the variable `x` of the function of a loop of `--remove-loops`)
 					if(auto meaning=lookupMeaning(nid,Lookup.probing,sc,false,null)){
 						cid.meaning=meaning;
 						cid.type=cid.typeFromMeaning;
@@ -2727,7 +2772,10 @@ private void loopVariableFact(DefineExp de,Scope sc){ // (in the function of a `
 	auto vd=cast(VarDecl)sc.lookupHere(new Identifier(lhs.meaning&&lhs.meaning.name?lhs.meaning.name.id:lhs.id),false,Lookup.probing,null);
 	if(!vd||vd.isSemError()||vd.scope_ !is sc) return;
 	auto var=factUse(vd,lhs.loc,sc),p=factUse(param,lhs.loc,sc);
-	if(var&&p&&hasKnownValueType(var)&&hasKnownValueType(p)) bs.facts~=Fact([cast(Expression)var,p],true,Fact.Order.none,true);
+	if(var&&p&&hasKnownValueType(var)&&hasKnownValueType(p)){
+		bs.facts~=Fact([cast(Expression)var,p],true,Fact.Order.none,true);
+		vd.knownValue=null; // (the variable has no known value, as the variable of the loop in the analysis of the loop, see `forRangeFacts`: the facts mention the variable, e.g., `i=4` for `i:!𝔹` in `for i in 0..1`, whose class gives it the value of `4 coerce !𝔹`, see `FactClasses.representative`, and not the coercion of the parameter that defines it, which is not a value of the type of the parameter, see `unwrapValue`)
+	}
 }
 Expression statementSemanticImpl(AAssignExp ae,Scope sc,ref StmFlags flags,bool resetConst=true){
 	static if(language==silq) if(!cast(AssignExp)ae&&canHoistAliasedConstReads(sc)&&containsIndexLookup(ae.e1)&&containsIndexLookup(ae.e2))
@@ -2771,13 +2819,15 @@ struct FixedPointIterState{
 	static if(language==silq) UnreachableCode unreachable=null; // (see `lowerLoop`)
 	SetX!Id loopChanged; // (see `BlockScope.loopChanged`)
 	static if(language==silq) SetX!Id liftedUnsliced; // (the lifted values that the loop carries or defines, where loop slicing does not lower it: the recursive function of the lowering returns them without their dependencies unless it is `qfree`, see `ast.looplowering.sliceLoop` and `ast.looplowering.lowerLoopImpl`)
+	static if(language==silq) Annotation[] annotationsBefore; // (see `inferredAnnotations`, at the start of the iteration)
+	static if(language==silq) bool annotationsWeakened=false; // (the iteration weakened an annotation that the analysis infers, of a loop that is lowered: it is not the last one, as the analysis of the copy of its body that the lowering makes would see the weaker annotation, while the iteration saw the earlier one, e.g., for a recursive call in a type, which is opened into a witness if the function is not `qfree`, see `witnessParts`, as the next iteration does)
 	void beginIteration(){
 		prevStateSnapshot=nextStateSnapshot;
 		prevFlags=nextFlags;
 		prevBdy=nextBdy;
 	}
 	Q!(BlockScope,BlockScope)[] earlierScopes; // (the scopes of the earlier iterations, see `pinnedLoopMergeForgetCandidates`)
-	BlockScope makeScopes(Scope sc,CompoundExp bdy=null){ // (`bdy`: of a loop other than a `do`-`while` loop, see `BlockScope.abortsEveryIteration`)
+	BlockScope makeScopes(Scope sc,CompoundExp bdy=null){ // (`bdy`: of a loop other than a `do`-`while` loop, see `BlockScope.completesNoIteration`)
 		foreach(s;only(loopScope,forgetScope)) if(s) s.supersededIteration=true; // (the next iteration replaces the copy of the body)
 		if(loopScope&&forgetScope) earlierScopes~=q(loopScope,forgetScope);
 		auto restriction_=prevFlags&StmFlags.quantumReturn?Annotation.mfree:Annotation.none;
@@ -2787,8 +2837,9 @@ struct FixedPointIterState{
 		forgetScope.isLoopEntry=true;
 		loopScope=new BlockScope(sc,restriction_,restrictionCause);
 		loopScope.isLoopBody=true;
-		static if(language==silq) loopScope.abortsEveryIteration=bdy&&definitelyReturns(bdy)&&!containsReturn(bdy)&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks(); // (as `returningBeforeContinuation` after its analysis, see `finalizeLoopIteration`, e.g., for `while n>0 { y:=dup(o); x:=H(x); forget(y); assert(false); }` after `o:=dup(x);`, where the consumption of `x` made `o` unforgettable after the loop)
+		static if(language==silq) loopScope.completesNoIteration=bdy&&definitelyReturns(bdy)&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks(); // (as `returningBeforeContinuation` after its analysis, see `finalizeLoopIteration`, e.g., for `while n>0 { y:=dup(o); x:=H(x); forget(y); assert(false); }` after `o:=dup(x);`, where the consumption of `x` made `o` unforgettable after the loop)
 		forgetScope.loopChanged=loopScope.loopChanged=loopChanged;
+		static if(language==silq) annotationsBefore=inferredAnnotations(sc);
 		return loopScope;
 	}
 	void endIteration(Scope sc,ref StmFlags flags,CompoundExp bdy){
@@ -3131,7 +3182,7 @@ bool finalizeLoopIteration(
 	propErr(bdy,loopExp);
 	auto returns=definitelyReturns(bdy)||noNextIteration;
 	auto bsc=bdy.blscope_;
-	static if(language==silq) bsc.returningBeforeContinuation=returns&&!noNextIteration&&!containsReturn(bdy)&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks(); // (a body that aborts on every path: the code after the loop continues the path that does not run it, as after a conditional whose branch aborts, see `statementSemanticImpl(IteExp)`, and as the conditional that `--remove-loops` lowers the loop to)
+	static if(language==silq) bsc.returningBeforeContinuation=returns&&!noNextIteration&&(!containsReturn(bdy)||bsc.completesNoIteration)&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks(); // (a body that aborts on every path, or returns on every path, decided before its analysis, see `BlockScope.completesNoIteration`: the code after the loop continues the path that does not run it, as after a conditional whose branch aborts or returns, see `statementSemanticImpl(IteExp)`, and as the conditional that `--remove-loops` lowers the loop to)
 	constForgets=loopConstForgetCandidates(sc,bsc);
 	if(sc.mergeLoop(returns,state.forgetScope,bsc,noNextIteration?null:mentionsOf(bdy))){
 		sc.note("possibly consumed in "~kind~" loop", loopExp.loc);
@@ -3144,11 +3195,20 @@ bool finalizeLoopIteration(
 		loopExp.setSemError();
 	}
 	anyDeferredSpecificityCheck|=bsc.loopDeferredSpecificityCheck;
+	static if(language==silq) state.annotationsWeakened=shouldLowerLoop(sc)&&inferredAnnotations(sc)!=state.annotationsBefore;
 	state.endIteration(sc,flags,bdy);
 	return returns;
 }
 bool loopIterationConverged(CompoundExp bdy,Expression loopExp,bool returns,ref FixedPointIterState state){
-	return bdy.isSemError()||loopExp.isSemError()||returns||state.converged;
+	if(bdy.isSemError()||loopExp.isSemError()) return true;
+	static if(language==silq) if(state.annotationsWeakened) return false;
+	return returns||state.converged;
+}
+static if(language==silq) Annotation[] inferredAnnotations(Scope sc){ // (of the functions around `sc` whose annotations the analysis infers, which the calls in their bodies weaken, see `satisfyRestriction`)
+	Annotation[] r;
+	for(auto fd=sc.getFunction();fd;fd=fd.scope_?fd.scope_.getFunction():null)
+		if(fd.inferAnnotation) r~=fd.annotation;
+	return r;
 }
 // The first iteration of a loop that contains loops analyzes them with a single iteration each, as its result usually
 // only determines the state at the start of the next iteration (otherwise, the iterations of nested loops multiply)
@@ -3156,6 +3216,7 @@ struct LoopIterations{
 	Scope sc;
 	bool outer; // (inside such an iteration)
 	bool nested;
+	bool cutShort; // (stopped before the fixed point, in such an iteration)
 	int n=0;
 	BlockScope lsc;
 	this(Scope sc,Expression bdy){
@@ -3172,6 +3233,7 @@ struct LoopIterations{
 	}
 	void adjust(ref bool converged,bool error,bool deferred){
 		if(outer){
+			if(!converged) cutShort=true;
 			if(!converged||deferred){ // (the result may differ from the fixed point)
 				for(auto s=sc;s;s=s.parentScope()){
 					if(cast(FunctionScope)s) break;
@@ -3737,8 +3799,15 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 			if(!gone.length) continue;
 			static if(language==silq){ // (or the type at the start of the body, where it is the same by the known values of the definitions of the body, as at the merges of other loops, see `knownBranchType`)
 				auto h=lsc.splitVars.find!(h=>h.getId==vd.getId);
-				if(auto ht=typeForDecl(h.front)) if(auto k=knownBranchType([ht,vd.vtype],[cast(Scope)lsc],lsc)){
+				auto ht=typeForDecl(h.front);
+				if(ht) if(auto k=knownBranchType([ht,vd.vtype],[cast(Scope)lsc],lsc)){
 					vd.vtype=k;
+					lsc.updateType(vd);
+					continue;
+				}
+				bool bodyLocal(Declaration x){ return x.scope_&&x.scope_.isNestedIn(lsc)&&!lsc.splitVars.any!(h=>h.getId==x.getId); }
+				if(auto packed=eliminateVariables(vd.vtype,&bodyLocal,(Declaration x)=>isPackable(x))) if(ht&&joinTypes(ht,packed)){ // (a union keeps the values of the classical definitions, as at the merges of other loops, see `ast.scope_.Scope.merge`, if the iteration can start with it, unlike, e.g., `⋃[n:!ℕ]. !uint[n]` for a variable of type `!ℕ` before the loop)
+					vd.vtype=packed;
 					lsc.updateType(vd);
 					continue;
 				}
@@ -3779,7 +3848,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 		(){ finishIteration(); },
 		()=>resetReturns);
 	state.fixSplitMergeGraph(sc);
-	if(xsc&&lsc&&!resetReturns){ // (the exit of a later iteration follows the resets of the earlier ones)
+	if(xsc&&lsc&&!resetReturns&&!iterations.cutShort){ // (the exit of a later iteration follows the resets of the earlier ones; not the exit of the first iteration, where the analysis stops before the fixed point, whose types still relate to the versions before the loop, e.g., `uint[c]` for `c+=1` in the reset, see `LoopIterations`)
 		foreach(n;lsc.splitVars){
 			auto end=lsc.rnsymtab.get(n.getId,null);
 			if(end&&!cast(DeadDecl)end&&end.isDerivedFrom(n)) continue; // (not changed by the loop)
@@ -4147,6 +4216,17 @@ DefinitionSources getFunctionDependencySources(FunctionDef fd,Scope sc){ // (see
 	return r;
 }
 
+static if(language==silq) LambdaExp definingLambda(Declaration meaning){ // (the lambda that a variable is defined as, also through the versions that it is split from, e.g., for the spent version of a `once` function, see `callSemantic`)
+	for(auto d=meaning;d;d=d.splitFrom){
+		auto vd=cast(VarDecl)d;
+		if(!vd||!vd.definition) continue;
+		auto le=cast(LambdaExp)unwrap(vd.definition.e2);
+		if(!le||!le.fd||vd.definition.e1.isSemError()) return null;
+		if(auto id=cast(Identifier)unwrap(vd.definition.e1)) if(id.meaning is vd) return le;
+		return null;
+	}
+	return null;
+}
 Dependency getFunctionDependency(FunctionDef fd,Scope sc,bool constOnly=false){
 	auto dep=Dependency();
 	foreach(decl;fd.capturedDecls){
@@ -4294,11 +4374,21 @@ Expression definedValue(Expression e){ // (the known value of a variable that `e
 	auto r=knownForm(e,null);
 	return r is e?e.eval():r;
 }
+private Expression unwrapValue(Expression e){ // (as `unwrap`, but not through a coercion that can change the value of a classical integer, to `!𝔹` from another type, e.g., `n coerce !𝔹`, which is `1` for `n=2`, see `factAtom`)
+	if(auto tae=cast(TypeAnnotationExp)e){
+		if(tae.type&&isSubtype(tae.type,Bool(true))&&!(tae.e.type&&isSubtype(tae.e.type,Bool(true)))) return e;
+		return unwrapValue(tae.e);
+	}
+	if(auto let=cast(LetExp)e)
+		if(auto fwd=let.isForward(false))
+			return unwrapValue(fwd);
+	return e;
+}
 private Expression factAtom(Expression e,bool raw=false){ // (the side of a fact for `e`, a deterministic classical integer, see `Fact`: its known form, if that is a variable without a known value or an integer constant, or else another expression, e.g., `m+1` or `f(m)` for a deterministic function `f`; `raw`: `e`, not its known form, e.g., at the end of the body of a `do`-`while` loop, whose versions have the values at its exit, see `statementSemanticImpl(DoWhileExp)`)
 	if(!e||!e.isSemCompleted()||e.isSemError()||!hasKnownValueType(e)||!e.isDeterministic()||hasBinders(e)) return null;
-	auto k=unwrap(raw?e:knownForm(e,null));
+	auto k=unwrapValue(raw?e:knownForm(e,null));
 	if(k.isSemError()) return null;
-	if(k.isSemCompleted()&&!k.isSemEvaluated()) foreach(x;k.subexpressions) if(cast(CallExp)x){ k=unwrap(k.eval()); break; } // (with the values of the calls of simple value aliases, e.g., `i₍₀₎` for `tag[τs][i₍₀₎](x)` after `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`, see `ast.expression.valueAliasBody`)
+	if(k.isSemCompleted()&&!k.isSemEvaluated()) foreach(x;k.subexpressions) if(cast(CallExp)x){ k=unwrapValue(k.eval()); break; } // (with the values of the calls of simple value aliases, e.g., `i₍₀₎` for `tag[τs][i₍₀₎](x)` after `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`, see `ast.expression.valueAliasBody`)
 	if(auto c=k.asIntegerConstant(true)) return makeIntConstant(c.get,k.type);
 	if(auto id=cast(Identifier)k){
 		auto vd=cast(VarDecl)id.meaning;
@@ -4942,7 +5032,10 @@ private Expression withScope(Expression t,Scope sc,scope bool delegate(Identifie
 		r.scope_=sc;
 		r.loc=id.loc;
 		r.constLookup=true;
-		static if(language==silq) r.classical=id.classical;
+		static if(language==silq){
+			r.classical=id.classical;
+			if(id.classical) if(auto q=cast(Identifier)id.getQuantum()){ r.classical=false; r.type=q.type; } // (the type variable, not its classical version, which the substitution makes classical again where the type mentions it, see `Identifier.substituteImpl`, e.g., `a` for both in `!a × a`)
+		}
 		r.setSemEvaluated();
 		subst[id.id]=r;
 	}
@@ -6290,6 +6383,21 @@ void recordIndexConstUses(Expression index,ref Expression parent,Scope sc){ // (
 }
 
 static if(language==silq)
+Conversion[] componentwiseDefinition(DefineExp be,out UnionPackConversion pack){ // (the conversions of the components of a tuple of values with a type annotation that converts them on their own, also into a union that the definition of a tuple of variables from it opens, e.g., `(x,y):=(x,y):⋃[n:!ℕ]. 𝔹^n×𝔹^n`: the code generator defines each variable from its own value, see `ast.conversion.componentConversions`; null otherwise)
+	auto ltpl=cast(TupleExp)be.e1,tae=cast(TypeAnnotationExp)be.e2;
+	if(!ltpl||!tae) return null;
+	auto rtpl=cast(TupleExp)tae.e;
+	if(!rtpl||rtpl.length!=ltpl.length||!rtpl.type||!tae.type||isEmpty(rtpl.type)||isEmpty(tae.type)) return null;
+	auto conv=typeExplicitConversion!true(rtpl.type,tae.type,tae.annotationType,statedType(rtpl));
+	if(!conv) return null;
+	auto r=componentConversions(conv,rtpl.length,pack);
+	if(!r||(pack?be.witnesses.length!=1||be.opened.length!=2:!!be.witnesses.length)) return null;
+	auto member=(pack?be.opened[1]:tae.type).isTupleTy(); // (the member that the definition opens)
+	if(!member||member.length!=rtpl.length) return null;
+	return r;
+}
+
+static if(language==silq)
 Expression swapSemantic(DefineExp be,Scope sc){
 	bool isSwap=false;
 	auto tpl1=cast(TupleExp)unwrap(be.e1);
@@ -6382,6 +6490,22 @@ Expression swapSemantic(DefineExp be,Scope sc){
 	}
 	be.e1=defineLhsSemantic(be.e1,DefineLhsContext(econtext,be.e2.isSemError(),false,be.e2.type,be.e2));
 	propErr(be.e1,be);
+	if(!be.isSemError()){ // (the aggregate depends on the indices, e.g., `x` on `i` and `j` after `(x[i],x[j]):=(x[j],x[i]);`, as for the components that other definitions write, see `getIndexDependency` in `defineSemantic`)
+		auto dep=Dependency(false);
+		auto sources=DefinitionSources.empty;
+		foreach(idx;idx2[]) for(auto cidx=idx;cidx;cidx=cast(IndexExp)unwrap(cidx.e)){
+			dep.joinWith(getDependency(cidx.a,sc));
+			sources.join(getDependencySources(cidx.a,sc));
+		}
+		foreach(repl;be.replacements){
+			auto var=repl.new_;
+			if(!var||!sc.dependencyTracked(var)) continue;
+			auto type=typeForDecl(var);
+			if(!type||type.isClassical()) continue;
+			sc.addDependencies([q(var,dep.dup)],true);
+			var.definitionSources.join(sources);
+		}
+	}
 	be.type=unit;
 	be.setSemCompleted();
 	if(!be.isSemCompleted) return be;
@@ -6706,6 +6830,12 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 		}
 	}
 	if(!hasIndexExp) return false;
+	foreach(e;with_.trans.subexpressions){ // (the functions of the top level that the transformation mentions are analyzed before the trial, whose errors are suppressed: it restores the declarations that it makes erroneous only if they were analyzed before, see `localDecls`, e.g., `h` for `h⊕=a[0]` where `h` calls the function of the statement)
+		auto id=cast(Identifier)e;
+		if(!id||id.meaning) continue;
+		auto fd=cast(FunctionDef)sc.lookup(id,false,true,Lookup.probing,null);
+		if(fd&&cast(TopScope)fd.scope_&&fd.sstate==SemState.initial) functionDefSemantic(fd,fd.scope_);
+	}
 	auto preCrepls=sc.localComponentReplacements();
 	// TODO: avoid recursive snapshotting
 	Scope[] chain;
@@ -7243,6 +7373,11 @@ private bool inLetBody(Scope sc){ // (not in a loop body within it, which a lowe
 	return false;
 }
 static if(language==silq)
+private bool inLoopBody(Scope sc){ // (whose lowerings copy it, also into a function, see `DefineExp.constLocal`)
+	for(auto bs=cast(BlockScope)sc;bs;bs=cast(BlockScope)bs.parent) if(bs.isLoopBody) return true;
+	return false;
+}
+static if(language==silq)
 private bool isWithTransformation(Scope sc){
 	auto bs=cast(BlockScope)sc;
 	return bs&&bs.isWithTransformation;
@@ -7253,7 +7388,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 		Identifier[] constIds,checkLiftedIds;
 		CallExp[] initializers;
 		unwrapConstLocals(be.e1,&be.e2,constIds,checkLiftedIds,initializers);
-		if(constIds.length==1&&initializers[0]&&(inLetBody(sc)||isWithTransformation(sc))){ // (see `DefineExp.constLocal`)
+		if(constIds.length==1&&initializers[0]&&(inLetBody(sc)||isWithTransformation(sc)||inLoopBody(sc))){ // (see `DefineExp.constLocal`)
 			auto lhs=be.e1;
 			if(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
 			if(lhs is constIds[0]) be.constLocal=true;
@@ -7507,7 +7642,12 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 			addDependencies([be.e1],[be.e2]);
 		}else if(auto tpl1=cast(TupleExp)be.e1){
 			bool ok=false;
-			if(auto tpl2=cast(TupleExp)be.e2){
+			auto rhs=be.e2;
+			static if(language==silq){
+				UnionPackConversion pack;
+				if(componentwiseDefinition(be,pack)) rhs=(cast(TypeAnnotationExp)be.e2).e; // (each variable depends on its own value, e.g., for the decay `(x,y):=(x,y):⋃[n:!ℕ]. …` of the variables whose types mention `n`, see `decayTypeMentions`)
+			}
+			if(auto tpl2=cast(TupleExp)rhs){
 				if(tpl1.length==tpl2.length){
 					ok=true;
 					addDependencies(tpl1.e,tpl2.e);
@@ -7632,7 +7772,21 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 		propErr(be,vd);
 		if(vd.scope_) sc.lastUses.definition(vd,r);
 	}
+	static if(language==silq) inheritLoopArgumentConstBlocks(be,sc);
 	return lowerIndexReplacement(prologues,epilogues,r,sc,flags);
+}
+static if(language==silq)
+private void inheritLoopArgumentConstBlocks(DefineExp be,Scope sc){ // (the variables that the call of the function of a loop of `--remove-loops` consumes and defines again keep their `const` blocks, those of the components that the conditions around the loop read, as after the loop itself, see `Identifier.loopArgument` and `Scope.merge`, e.g., `a` for `if a[0] { repeat 2 { a[2]:=Z(a[2]); } a[0]:=X(a[0]); }`)
+	auto ce=cast(CallExp)unwrap(be.e2);
+	if(!ce||!ce.arg) return;
+	auto tpl=cast(TupleExp)unwrap(ce.arg);
+	foreach(arg;tpl?tpl.e:[ce.arg]){
+		auto id=cast(Identifier)unwrap(arg);
+		if(!id||!id.loopArgument||!id.meaning||!id.meaning.name) continue;
+		foreach(vd;&be.varDecls)
+			if(vd&&vd.name&&vd.name.id==id.meaning.name.id)
+				sc.inheritConstBlocks(id.meaning,vd);
+	}
 }
 
 Identifier getIdFromIndex(IndexExp e){
@@ -10000,6 +10154,7 @@ bool satisfyRestriction(Scope sc,Annotation annotation,out Annotation restrictio
 		reason.weakenAnnotation(annotation,cause);
 		reason.ftype=null;
 		setFtype(reason,true);
+		static if(language==silq) restartForAnnotation(reason,sc);
 	}
 }
 
@@ -10202,6 +10357,8 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 				Dependency getDependency(Declaration meaning,bool isLambda){
 					if(auto fd=cast(FunctionDef)meaning)
 						return getFunctionDependency(fd,context.sc,true);
+					static if(language==silq) if(auto le=definingLambda(meaning)) // (the spent version keeps only the `const` captures, as for a local function, e.g., of `y` for `foo:=λ()qfree{ x⊕=y; return x; }`)
+						return getFunctionDependency(le.fd,context.sc,true);
 					return context.sc.getDependency(meaning);
 				}
 				bool ok=false;
@@ -10627,7 +10784,9 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 						Expression garg;
 						if(nft.tryMatchReverse(ce.arg,context.type,garg)){
 							Expression.CopyArgs cargs={ preserveMeanings: true };
-							auto nce=mk!CallExp(ce.e.loc,ce.e,garg.copy(cargs),true,false);
+							auto targ=garg.copy(cargs);
+							static if(language==silq) markTypeCopy(targ); // (as below)
+							auto nce=mk!CallExp(ce.e.loc,ce.e,targ,true,false);
 							auto nnce=mk!CallExp(ce.loc,nce,ce.arg,false,false);
 							nnce=cast(CallExp)callSemantic(nnce,context);
 							assert(!!nnce);
@@ -10663,7 +10822,9 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					}
 					if(!tt) return false;
 					Expression.CopyArgs cargs={ preserveMeanings: true };
-					auto nce=mk!CallExp(ce.e.loc,ce.e,garg.copy(cargs),true,false);
+					auto targ=garg.copy(cargs);
+					static if(language==silq) markTypeCopy(targ); // (the inferred arguments are not mentions of the variables that they mention by the code, e.g., of the generic parameter `n` in the argument `𝔹^n × 𝔹^m` that `dup(y)` infers for `y:=(dup(x),vector(m,0:𝔹))`, which the function can define again afterwards, see `Scope.checkCaptureRedefinition`)
+					auto nce=mk!CallExp(ce.e.loc,ce.e,targ,true,false);
 					auto nnce=mk!CallExp(ce.loc,nce,ce.arg,false,false);
 					static if(isRhs) nnce.argumentsFirst=argumentsFirst;
 					// TODO: this semantic analysis is out-of-order with the one for the arguments
@@ -10672,6 +10833,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					assert(!!nnce);
 					static if(isRhs) nnce.argumentsFirst=argumentsFirst;
 					static if(language==silq) nnce.mergeWitnessArguments=mentionsMergeWitnesses(garg);
+					static if(language==silq) nnce.inferredArguments=true;
 					ce=nnce;
 					return true;
 				}
@@ -10903,6 +11065,7 @@ struct ExpSemContext{
 	Scope typeRoot=null; // (the scope in which the analysis of the enclosing type started)
 	bool condition=false; // (the expression is a condition, see `conditionSemantic`)
 	bool unliftedIndex=false; // (in the index of an erroneous expression without a type, see `expressionSemanticImpl(IndexExp)`)
+	bool loweringOfAnalyzed=false; // (the lowering of an analyzed expression, see `ast.lowerings.makeFunctionCall`: the analysis of that expression checked whether it is lifted or tracked it as a temporary, with the dependencies of its scope, which the scope of the lowering may not have, e.g., in the checker or the code generator)
 	static ExpSemContext forType(Scope sc) {
 		return ExpSemContext(sc, ConstResult.yes, InType.yes, InConst.yes, sc);
 	}
@@ -11233,7 +11396,9 @@ Expression generalLetExpSemantic(LetExp le,ExpSemContext context){
 		le.setSemError();
 	}
 	auto bsc=le.s.blscope_;
+	if(bsc) bsc.letResult=le.e;
 	le.e=expressionSemantic(le.e,context.nestScope(bsc?bsc:sc,context.constResult,context.inConst));
+	if(bsc) bsc.letResult=null;
 	static if(language==silq) if(bsc) bsc.clearConsumed();
 	propErr(le.e,le);
 	le.type=le.e.type;
@@ -11306,6 +11471,7 @@ Expression generalLetExpSemantic(LetExp le,ExpSemContext context){
 			auto decl=r.decl;
 			while(decl&&decl.scope_&&decl.scope_.isNestedIn(bsc)) decl=decl.splitFrom;
 			if(!decl||decl.isToplevelDeclaration()||!isCurrent(decl)) continue;
+			if(auto obs=cast(BlockScope)sc) if(obs.isLetBody&&obs.letResult is le&&decl.scope_&&decl.scope_.isNestedIn(obs)) continue; // (a local of the `let` expression whose result this is, which nothing changes after it: blocking it would also give another form to the copies of the types with such `let` expressions that the analysis reaches again, where the result is a `let` expression that it adds, e.g., for the `dup` of a `const` definition)
 			Expression.CopyArgs cargs={preserveSemantic: true};
 			auto nread=r.read.copy(cargs);
 			nread.scope_=sc;
@@ -11344,7 +11510,10 @@ Expression expressionSemanticImpl(LambdaExp le,ExpSemContext context){
 		le.setSemCompleted();
 	}
 	if(!inType) registerConstCaptures(le.fd,sc);
-	if(inType) le.fd.scope_=null;
+	if(inType){
+		le.fd.typeOwner=sc.getFunction();
+		le.fd.scope_=null;
+	}
 	return le;
 }
 
@@ -11432,6 +11601,16 @@ bool undeclaredWitness(Expression var,Scope sc){ // (in a `forget` that the anal
 	auto probe=mk!Identifier(id.loc,id.id);
 	return !sc.lookup(probe,false,true,Lookup.probing,null);
 }
+static if(language==silq)
+bool typeMentionedWitness(Expression var,Expression[] forgotten,Scope sc){ // (in a `forget` that the analysis synthesized, which the analysis of a copy repeats: a witness that the types of variables of the copy that the `forget` does not forget mention, which keep it, e.g., the witness of the merge of a conditional in the body of a nested loop, which the original forgets after the nested loop, where its last iteration gives a variable a union type, but where the first iteration of a copy of the enclosing loop gives the variable a type that mentions the witness)
+	auto id=cast(Identifier)var;
+	if(!id||id.meaning||!id.name.canFind("₍")) return false; // (see `witnessName`)
+	auto probe=mk!Identifier(id.loc,id.id);
+	auto decl=sc.lookup(probe,false,true,Lookup.probing,null);
+	if(!decl||!isUnionWitness(decl)) return false;
+	bool isForgotten(Declaration d){ return forgotten.any!((x){ auto fid=cast(Identifier)x; return fid&&(fid.id==d.getId||d.name&&fid.id==d.name.id); }); }
+	return liveTypeDependents(decl,sc).any!(d=>!isForgotten(d));
+}
 Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 	auto sc=context.sc, inType=context.inType;
 	if(!fe.val){
@@ -11514,6 +11693,10 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 						id.setSemError();
 						return false;
 					}else id.setSemCompleted();
+					if(!subscribeToTypeUpdates(meaning,sc,id.loc)){ // (as other uses, e.g., of a local function in its own body while its return type is inferred, which is analyzed again with the inferred type)
+						id.setSemError();
+						return false;
+					}
 					if(!unreachable) sc.lastUses.synthesizedForget(meaning,id,sc,fe,uncomputedAtSplit?&atSplit:null);
 					if(uncomputedAtSplit) sc.consumedDepLog[meaning]=atSplit.dup; // (for the versions forgotten at the split that depend on it)
 					return true;
@@ -11534,7 +11717,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 				return false;
 			}
 		}
-		static if(language==silq) if(!fe.written) if(auto tpl=cast(TupleExp)fe.var) tpl.e=tpl.e.filter!(x=>!undeclaredWitness(x,sc)).array; // (see `undeclaredWitness`)
+		static if(language==silq) if(!fe.written) if(auto tpl=cast(TupleExp)fe.var){ auto forgotten=tpl.e; tpl.e=tpl.e.filter!(x=>!undeclaredWitness(x,sc)&&!typeMentionedWitness(x,forgotten,sc)).array; } // (see `undeclaredWitness` and `typeMentionedWitness`)
 		if(!checkImplicitForget(fe.var))
 			fe.setSemError();
 	}else{
@@ -11567,8 +11750,11 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 		static if(language==silq) if(!inType&&fe.var.type) holdValue(fe.var,sc,(Expression weak)=>false); // (the value cannot consume the variables that the type of the forgotten value mentions, as the forget converts the value to that type after it evaluates it, e.g., `m` in `forget(z=vector(move(m)+1,false));` with `z:!𝔹^(m+1)`: the forgotten value is held as in a tuple, see `holdValue`, but its type cannot be weakened, as the forget compares the value with it)
 		if(fe.var.type){
 			Expression.CopyArgs cargs={ preserveMeanings: true }; // (the variables mentioned by the type are accessed in this scope)
-			auto nval=mk!TypeAnnotationExp(fe.val.loc,fe.val,fe.var.type.copy(cargs),TypeAnnotationType.coercion);
+			auto type=fe.var.type.copy(cargs);
+			static if(language==silq) markTypeCopy(type);
+			auto nval=mk!TypeAnnotationExp(fe.val.loc,fe.val,type,TypeAnnotationType.coercion);
 			fe.val=nval;
+			fe.convertedValue=true;
 		}
 		fe.val=expressionSemantic(fe.val,context.nestConst);
 		propErr(fe.val,fe);
@@ -11780,6 +11966,10 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 }
 
 static if(language==silq)
+void markTypeCopy(Expression e){ // (a copy of an analyzed type with its meanings that the analysis adds to the code, e.g., the length of `x:𝔹^n` for `x.length`: its identifiers are not mentions of the variables by the code, e.g., of a captured generic parameter that a variable of its name hides, which the code can then define again, see `Scope.checkCaptureRedefinition`)
+	foreach(id;e.freeIdentifiers) id.typeCopy=true;
+}
+static if(language==silq)
 Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` for a variable `x` of a vector type is the length in its type, which the analysis analyzes as if the program had written it there: it is not a use of `x`, e.g., `n` for `q.length` with `q:𝔹^n`, which then does not keep `q` alive, also in a type, e.g., of a parameter of a closure, which then does not capture `q`)
 	if(fe.f.name!="length") return null;
 	auto id=cast(Identifier)fe.e;
@@ -11793,9 +11983,10 @@ Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` f
 	}
 	auto ty=vd?typeForDecl(vd):null;
 	auto vt=ty?cast(VectorTy)unfoldTypeVariable(ty):null;
-	if(!vt||vt.num.freeIdentifiers.any!(x=>cast(VarDecl)x.meaning&&(cast(VarDecl)x.meaning).mergeWitness)) return null; // (see below)
+	if(!vt||mentionsMergeWitnesses(vt.num)) return null; // (see below)
 	Expression.CopyArgs cargs={ preserveMeanings: true }; // (as below)
 	auto len=vt.num.copy(cargs);
+	markTypeCopy(len);
 	len.loc=fe.loc;
 	bool inLoopBody=false; // (also within a function that is nested in it, whose analysis lowers the loops of the copy, e.g., in a `let` expression, which the type of `x` keeps where the body is analyzed, whose lowering copies the function)
 	for(auto s=context.sc;s&&!inLoopBody;s=s.parentScope()) if(auto bs=cast(BlockScope)s) inLoopBody=bs.isLoopBody;
@@ -11856,10 +12047,11 @@ Expression expressionSemanticImpl(FieldExp fe,ExpSemContext context){
 		if(fe.f.name=="length"&&fe.e.isTotal()){
 			auto ety=unfoldTypeVariable(fe.e.type); // (the structure of the value of a type variable)
 			if(auto vt=cast(VectorTy)ety){
-				if(vt.num.freeIdentifiers.any!(id=>cast(VarDecl)id.meaning&&(cast(VarDecl)id.meaning).mergeWitness)) return r; // (the copies of the analyzed code declare the witness of a merge only where they merge the value, e.g., `y` before `s+=y.length` in a loop body that the removal of loops copies: the evaluation folds the length, see `FieldExp.evalImpl`)
+				if(mentionsMergeWitnesses(vt.num)) return r; // (the copies of the analyzed code declare the witness of a merge, or its version after a conditional whose other branch returns, only where they merge the value, e.g., `y` before `s+=y.length` in a loop body that the removal of loops copies: the evaluation folds the length, see `FieldExp.evalImpl`)
 				if(isArrayLengthView(fe.e)) return arrayLength(cast(Identifier)fe.e,sc,fe.loc);
 				Expression.CopyArgs cargs={ preserveMeanings: true };
 				auto len=vt.num.copy(cargs);
+				static if(language==silq) markTypeCopy(len);
 				len.loc=fe.loc;
 				auto rlen=expressionSemantic(len,context);
 				static if(language==silq) if(!context.inType&&!fe.e.type.isClassical()&&cast(Identifier)rlen&&rlen.isSemCompleted()){ // (a quantum vector can be forgotten after its last use here: the forget follows the length, which it cannot follow if it is an identifier, e.g., `n` for `q.length` with `q:𝔹^n`, see `ast.lastuse.LastUses.constUse`)
@@ -12767,6 +12959,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 	bool boundsInType(){ // (the type of the slice can mention the bounds only if they do not consume variables)
 		foreach(b;only(sl.l,sl.r)) foreach(id;b.freeVars) if(id.meaning&&!id.constLookup&&!id.implicitDup) return false;
 		foreach(b;only(sl.l,sl.r)) foreach(id;b.freeVars) if(id.meaning&&id.implicitDup) sc.pinLastUse(id.meaning); // (the duplicated values stay available)
+		static if(language==silq) foreach(b;only(sl.l,sl.r)) if(b.subexpressions.any!(x=>!!cast(LetExp)x)) foreach(id;b.freeVars) if(id.meaning&&!id.implicitDup) sc.pinLastUse(id.meaning); // (also the values that a `let` expression of a bound reads, which the type evaluates again: not forgotten at their last uses in the `let` expression, e.g., `j` in `x[j..(let { t:=dup(j); t+=0; } in t+1)]`)
 		return true;
 	}
 	// TODO: quantum slicing (at least when length is known)
@@ -13015,7 +13208,10 @@ Expression expressionSemanticImpl(VectorExp vec,ExpSemContext context){
 		}
 	}
 	if(vec.e.length && t){
-		if(vec.e[0].type) vec.type=vectorTy(t, vec.e.length);
+		if(vec.e[0].type){
+			if(isType(t)||isQNumeric(t)) vec.type=vectorTy(t, vec.e.length);
+			else vec.setSemError(); // (error recovery: entries whose type is no type, see `unrealizable`, e.g., `[x]` after the failed annotation `x:=vector(2,0:!𝔹):w;` in a `with` body that redefines `w`)
+		}
 	}else{
 		vec.type=vectorTy(bottom, 0);
 	}
@@ -13967,9 +14163,9 @@ Expression resolveWildcards(Expression wildcards,Expression analyzed){
 			Expression elemTy=null;
 			if(auto aty=cast(ArrayTy)analyzed)
 				elemTy=aty.next;
-			if(auto vty=cast(VectorTy)analyzed)
+			else if(auto vty=cast(VectorTy)analyzed) // (not as a tuple, whose components a vector of constant length lists, e.g., `𝔹^1000000000004`, as for `PowExp` above)
 				elemTy=vty.next;
-			if(auto tpl=analyzed.isTupleTy){
+			else if(auto tpl=analyzed.isTupleTy){
 				elemTy=bottom;
 				EqualityContext here; // (the components are at the same point, see `combineTypes`)
 				foreach(i;0..tpl.length){
@@ -14079,6 +14275,7 @@ Expression expressionSemanticImpl(TypeofExp ty,ExpSemContext context){
 				use.scope_=sc;
 				use.meaning=sc.getSplit(id.meaning);
 				use.type=id.type;
+				if(id.classical) if(auto q=cast(Identifier)id.getQuantum()) use.type=q.type; // (the type variable, not its classical version, which the substitution makes classical again where the type mentions it, see `Identifier.substituteImpl`, e.g., `a` for both in `!a × a`)
 				use.constLookup=true;
 				use.implicitDup=id.implicitDup;
 				use.setSemCompleted();
@@ -14333,6 +14530,7 @@ bool checkLifted(alias error=nonLiftedError)(Expression expr,ExpSemContext conte
 	if(!expr.constLookup||expr.byRef) return true;
 	if(expr.isLifted(context.sc)) return true;
 	if(context.unliftedIndex) return true; // (error recovery: it may be an argument instead)
+	if(context.loweringOfAnalyzed) return true; // (checked with the analyzed expression)
 	if(context.sc.trackTemporary(expr)) return true;
 	nonLiftedError(expr,context.sc);
 	return false;
@@ -14388,7 +14586,8 @@ Expression expressionSemantic(Expression expr,ExpSemContext context){
 			expr.setSemCompleted();
 		}else expr.constLookup=context.constResult!=ConstResult.no;
 		if(expr.type&&!expr.isSemError()&&unrealizable(expr.type)){ // (the type of an erroneous expression can be no type, e.g., a failed annotation with a variable that a `with` body redefines)
-			sc.error(format("instances of type `%s` not realizable (did you mean to use `%s`?)",expr.type,expr.type.getClassical()),expr.loc);
+			if(isQNumeric(expr.type)) sc.error(format("instances of type `%s` not realizable (did you mean to use `%s`?)",expr.type,expr.type.getClassical()),expr.loc);
+			else sc.error(format("instances of type `%s` not realizable",expr.type),expr.loc); // (no classical version, e.g., the type `w` of `t` in `return (let { t:=x; } in t);` after the failed annotation `x:=vector(2,0:!𝔹):w;` in a `with` body that redefines `w`, where `w` is a value of an empty type before)
 			expr.setSemForceError();
 		}
 	}else{
@@ -14480,6 +14679,48 @@ Location returnedDepending(FunctionDef fd,Declaration decl){ // (of the first re
 	return r?r.loc:fd.loc;
 }
 
+static if(language==silq) private void stopInferenceCycle(FunctionDef fd,ProductTy before){ // (the other functions of a cycle of dependencies of `fd` whose return types the analysis infers and contain the type `before` of `fd`, which would contain their own types as well, e.g., `g` for `def g()⇒h; def h()⇒g;`: their analyses would wait for the next type of `fd`, which stops, see `setFtype`)
+	static bool reaches(FixedPointDeclaration from,FixedPointDeclaration to){ // (`to` depends on `from`, also through other dependents)
+		SetX!FixedPointDeclaration seen;
+		auto stack=[from];
+		while(stack.length){
+			auto d=stack[$-1];
+			stack=stack[0..$-1];
+			foreach(x;d.dependents){
+				if(x is to) return true;
+				if(x in seen) continue;
+				seen.insert(x);
+				stack~=x;
+			}
+		}
+		return false;
+	}
+	auto types=only(before,before.getClassical(),before.getQuantum()).filter!(t=>!!t).array;
+	SetX!FixedPointDeclaration seen;
+	FixedPointDeclaration[] stack=[fd];
+	while(stack.length){
+		auto d=stack[$-1];
+		stack=stack[0..$-1];
+		foreach(x;d.dependents){
+			if(x is fd||x in seen) continue;
+			seen.insert(x);
+			stack~=x;
+			auto ufd=cast(FunctionDef)x;
+			if(!ufd||!ufd.inferringReturnType||ufd.ftypeFinal||ufd.isSemError()||!ufd.ret||!types.any!(t=>mentionsType(ufd.ret,t))||!reaches(ufd,fd)) continue;
+			if(ufd.scope_){
+				ufd.scope_.error("unable to determine return type for function",ufd.loc);
+				ufd.scope_.note("the return type would contain the type of the function itself",ufd.loc);
+			}
+			ufd.setSemError();
+		}
+	}
+}
+static if(language==silq) private bool mentionsType(Expression e,Expression t){ // (`t` is a component of `e`, at any depth, also of the domain or codomain of a function type, which lists no components)
+	if(e==t) return true;
+	if(auto pt=cast(ProductTy)e) return mentionsType(pt.dom,t)||mentionsType(pt.cod,t);
+	foreach(c;e.components) if(c&&mentionsType(c,t)) return true;
+	return false;
+}
 bool setFtype(FunctionDef fd,bool force){
 	if(fd.ftype&&fd.ftypeFinal) return true;
 	if(fd.isNested&&!force&&!fd.sealed)
@@ -14503,6 +14744,15 @@ bool setFtype(FunctionDef fd,bool force){
 	auto ftypeBefore=fd.ftype;
 	auto captureAnnotation=fd.getCaptureAnnotation();
 	fd.ftype=productTy(pc,pn,pt,fd.ret?fd.ret:bottom,fd.isSquare,fd.isTuple,captureAnnotation,fd.annotation,!fd.context||fd.context.vtype==contextTy(true));
+	static if(language==silq) foreach(previous;only(ftypeBefore,fd.lastFtype)) if(auto before=cast(ProductTy)previous) if(fd.ret&&!fd.isSemError()&&!isEmpty(before.cod)&&fd.ret!=before.cod&&only(before,before.getClassical(),before.getQuantum()).any!(t=>t&&mentionsType(fd.ret,t))){ // (the return type contains the type of the function as determined before, also before a reset of `ftype`, or its classical or quantum version, e.g., where `main` returns `x` after `const x:=dup(main);`: the inference would not end, as the types have no fixed point, and each repetition would double the type where the result contains it twice)
+		if(fd.scope_){
+			fd.scope_.error("unable to determine return type for function",fd.loc);
+			fd.scope_.note("the return type would contain the type of the function itself",fd.loc);
+		}
+		fd.setSemError();
+		stopInferenceCycle(fd,before);
+	}
+	static if(language==silq) fd.lastFtype=fd.ftype;
 	fd.seal();
 	static if(language==psi) 
 	if(fd.retNames.length!=fd.numReturns)
@@ -14765,6 +15015,36 @@ void completeFunction(FunctionDef fd){ // (its type is final)
 	finalize(fd);
 }
 
+FixedPointDeclaration[] reanalyzeInferringDependents(FunctionDef fd,FixedPointDeclaration[] dependents){ // (after the type of `fd` changed: its dependents whose types the analysis infers are analyzed again; returns those that wait for the next analysis of `fd`, see `holdDependents`)
+	auto held=holdDependents(fd,dependents);
+	FunctionDef[] reanalyzed; // (as in `reanalyzeDependents`)
+	foreach(d;dependents){
+		if(auto td=cast(ToplevelDefinition)d){
+			reanalyzeToplevel(td,fd);
+			continue;
+		}
+		auto ufd=cast(FunctionDef)d;
+		if(!ufd) continue;
+		if(ufd.isSemError()) continue;
+		if(ufd is fd) continue;
+		while(ufd&&ufd.isSemCompleted())
+			ufd=enclosingFunction(ufd);
+		if(ufd&&ufd.evaluatingAnnotation){ // (as in `reanalyzeDependents`)
+			ufd.annotationScope=null;
+			continue;
+		}
+		if(!ufd||ufd.sstate==SemState.started||ufd.isSemError()||(!ufd.inferringReturnType&&!ufd.inferAnnotation&&!ufd.tainted)) continue; // (as in `reanalyzeDependents`)
+		if(reanalyzed.canFind(ufd)) continue;
+		reanalyzed~=ufd;
+		assert(!ufd.ftypeFinal);
+		assert(!!ufd.scope_);
+		resetFunction(ufd,fd);
+		//imported!"util.io".writeln("REANALYZING: ",ufd," ",ufd.ftype," BECAUSE OF ",fd," ",fd.ftype," ",dependents.length);
+		auto nufd=functionDefSemantic(ufd,ufd.scope_);
+		assert(nufd is ufd);
+	}
+	return held;
+}
 FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 	//scope(exit) imported!"util.io".writeln("RETURNED: ",fd);
 	if(fd.isSemCompleted()||fd.isSemError()) return fd;
@@ -14799,6 +15079,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 	}
 	static if(language==silq){
 		fd.errorsBeforeBody=sc.handler.nerrors; // (see `ast.looplowering.restartForContinuation`)
+		fd.annotationAssumed=false;
 		CompoundExp bdy=null;
 		try bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
 		catch(ContinuationRestart restart){ // (a loop needs the code after it as its continuation, which the early-return elimination provides: the function is analyzed again with it, see `ast.looplowering.continuationLoops`)
@@ -14810,6 +15091,14 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 			}
 			resetFunction(fd,fd);
 			return functionDefSemantic(fd,sc);
+		}catch(AnnotationRestart restart){ // (the analysis weakened the annotation of the function after relying on the earlier one, see `restartForAnnotation`: the functions that depend on its type are analyzed again with the weaker one, then the function itself)
+			if(restart.fd !is fd) throw restart;
+			fd.errorsBeforeBody=-1;
+			resetFunction(fd,fd);
+			auto held=reanalyzeInferringDependents(fd,fd.dependents);
+			auto r=functionDefSemantic(fd,sc);
+			releaseDependents(held,fd);
+			return r;
 		}
 		fd.errorsBeforeBody=-1;
 	}else auto bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
@@ -14909,33 +15198,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		//imported!"util.io".writeln("NOTIFYING: ",fd," ",ftypeBefore," ⇒ ",fd.ftype," ",numCapturesBefore," ⇒ ",numCapturesAfter);
 		if(!fd.isSemFinal()) resetFunction(fd,fd);
 		//imported!"util.io".writeln("end of ",fd," ftypeBefore: ",ftypeBefore," ftype: ",fd.ftype," equal: ",ftypeBefore==fd.ftype," to update: ",dependents);
-		FixedPointDeclaration[] held=fd.ftype!=ftypeBefore?holdDependents(fd,dependents):null;
-		FunctionDef[] reanalyzed; // (as in `reanalyzeDependents`)
-		if(fd.ftype!=ftypeBefore) foreach(d;dependents){
-			if(auto td=cast(ToplevelDefinition)d){
-				reanalyzeToplevel(td,fd);
-				continue;
-			}
-			auto ufd=cast(FunctionDef)d;
-			if(!ufd) continue;
-			if(ufd.isSemError()) continue;
-			if(ufd is fd) continue;
-			while(ufd&&ufd.isSemCompleted())
-				ufd=ufd.scope_.getFunction();
-			if(ufd&&ufd.evaluatingAnnotation){ // (as in `reanalyzeDependents`)
-				ufd.annotationScope=null;
-				continue;
-			}
-			if(!ufd||ufd.sstate==SemState.started||ufd.isSemError()||(!ufd.inferringReturnType&&!ufd.inferAnnotation&&!ufd.tainted)) continue; // (as in `reanalyzeDependents`)
-			if(reanalyzed.canFind(ufd)) continue;
-			reanalyzed~=ufd;
-			assert(!ufd.ftypeFinal);
-			assert(!!ufd.scope_);
-			resetFunction(ufd,fd);
-			//imported!"util.io".writeln("REANALYZING: ",ufd," ",ufd.ftype," BECAUSE OF ",fd," ",fd.ftype," ",ftypeBefore," ",dependents.length);
-			auto nufd=functionDefSemantic(ufd,ufd.scope_);
-			assert(nufd is ufd);
-		}
+		FixedPointDeclaration[] held=fd.ftype!=ftypeBefore?reanalyzeInferringDependents(fd,dependents):null;
 		auto r=functionDefSemantic(fd,sc);
 		releaseDependents(held,fd);
 		return r;
@@ -15252,6 +15515,7 @@ Expression typeForDecl(Declaration decl){
 
 bool returnsOnEveryPath(Expression e,bool orAborts=false){ // (rather than aborting on some path: the HQIR continues after a branch that returns in the other branch, without merging the versions there, see `ItePartialReturn`, but merges them after one that aborts; `orAborts`: or aborts by `assert(false)` on the other paths, or does not exit a loop there, e.g., `while true { if k { return x; } }`, after which the code generator continues the other branch as well: `--remove-loops` lowers its returns to a conditional `return` followed by `assert(false)`, see `erpLoopExplicit`, or returns the call of the function that it lowers the loop to)
 	if(cast(ReturnExp)e) return true;
+	static if(language==silq) if(auto ae=cast(AssertExp)e) if(ae.forReturn) return true; // (see `AssertExp.forReturn`)
 	if(orAborts&&cast(AssertExp)e) return definitelyReturns(e);
 	if(auto ce=cast(CompoundExp)e){
 		foreach(s;ce.s) if(auto r=returnPaths(s,orAborts)) return r==2; // (the first statement that definitely returns decides)

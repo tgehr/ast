@@ -714,7 +714,9 @@ Expression makeFunctionCall(OperatorBehavior behavior,string name,Expression ori
 		if(args[1].constLookup) args[1]=dupExp(args[1],args[1].loc,context);
 	}
 	auto ce=mk!CallExp(loc,fun,arg,isSquare,isClassical);
-	auto r=expressionSemantic(ce,context);
+	auto lcontext=context;
+	if(original&&original.isSemCompleted()) lcontext.loweringOfAnalyzed=true; // (e.g., `move(t)&u` in a quantum control expression, where the analysis tracked the temporary of `move(t)`, as it can recompute `t`)
+	auto r=expressionSemantic(ce,lcontext);
 	if(coerceResult&&r.type&&!isEmpty(r.type)){ // (it aborts at the operand of type `⊥`)
 		auto tae=mk!TypeAnnotationExp(loc,r,original.type,TypeAnnotationType.coercion);
 		r=expressionSemantic(tae,context);
