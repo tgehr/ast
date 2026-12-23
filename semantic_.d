@@ -5960,7 +5960,8 @@ Expression defineLhsSemanticImpl(TypeAnnotationExp tae,DefineLhsContext context)
 			}
 		}
 		tae.t = expressionSemantic(tae.t, context.expSem.nestType());
-		tae.type = typeSemantic(tae.t, context.sc);
+		if(sharedUnrealizable(tae.t)) tae.setSemError(); // (see `sharedUnrealizable`)
+		else tae.type = typeSemantic(tae.t, context.sc);
 	}
 	auto initializer=context.initializer;
 	static if(!isPresemantic) if(initializer&&tae.type&&!context.sc.allowsLinear()){ // (the definition is not lowered, so the annotation is applied to the initializer here)
@@ -5968,7 +5969,7 @@ Expression defineLhsSemanticImpl(TypeAnnotationExp tae,DefineLhsContext context)
 		initializer=expressionSemantic(ninit,context.expSem.nestConst);
 		propErr(initializer,tae);
 	}
-	static if(!isPresemantic) auto ntype=!tae.type&&tae.t.isSemError()?bottom:tae.type; // (error recovery: as for `⊥`, e.g., for `[a]~xs` in `([a]~xs:_^m)~ys:=e` with an erroneous `m`)
+	static if(!isPresemantic) auto ntype=!tae.type&&(tae.t.isSemError()||tae.isSemError())?bottom:tae.type; // (error recovery: as for `⊥`, e.g., for `[a]~xs` in `([a]~xs:_^m)~ys:=e` with an erroneous `m`)
 	else auto ntype=tae.type;
 	tae.e=defineLhsSemantic!isPresemantic(tae.e,context.nest(context.constResult,ntype,initializer));
 	static if(!isPresemantic){
@@ -10890,6 +10891,9 @@ Expression unwrap(Expression e){
 bool unrealizable(Expression e){
 	return !isType(e);
 }
+bool sharedUnrealizable(Expression t){ // (error recovery: an evaluated type that is not realizable, which an annotation takes from the type of an expression whose instances the analysis reports as not realizable, e.g., quantum `ℕ` for the value in `forget(o=x0)` after `o:=x0+x0;` with `x0:𝔹`, or for `_` in `(x0+x0):_`; evaluated types can be shared, e.g., `ℕt(false)`, so `typeSemantic` must not mark it as erroneous)
+	return t.isSemEvaluated()&&unrealizable(t);
+}
 
 struct ExpSemContext{
 	Scope sc;
@@ -13244,6 +13248,10 @@ Expression expressionSemanticImpl(TypeAnnotationExp tae,ExpSemContext context){
 		markWildcards(tae.t);
 	}
 	tae.t = expressionSemantic(tae.t, context.nestType());
+	if(sharedUnrealizable(tae.t)){ // (reported where the expression of that type is analyzed, see `sharedUnrealizable`)
+		tae.setSemError();
+		return tae;
+	}
 	tae.type = typeSemantic(tae.t, sc);
 	static if(language==silq) if(tae.type&&!tae.t.isSemError()) sc.pinMentions(tae.type); // (the conversion reads the variables that the type mentions, after it evaluates the annotation)
 	propErr(tae.t,tae);
