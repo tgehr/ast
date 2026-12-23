@@ -3343,6 +3343,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		SetX!Id carried; // (the class and the other lifted variables it reads)
 		SetX!Id locals; // (carried variables whose values the recomputation only needs within iterations)
 		Q!(Id,Expression)[][] reads; // (logged classical values that the recomputation reads before the statements)
+		Q!(Id,Expression)[][] mergedReads,mergedVarTypes; // (logged classical values that the recomputation reads after the conditionals that change them, and the recomputed variables that these merge, with their merged types, which mention those values, see `planMergedReads`)
 	}
 	Slice S;
 	bool fwdFailed=false;
@@ -3683,7 +3684,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	}
 	if(!slices.length) return null;
 	// logs
-	enum LogKey{ value, call, cond, left, step, right, num, count, measurement }
+	enum LogKey{ value, call, cond, left, step, right, num, count, measurement, merged } // (`merged`: the version of a value after a conditional that changes it, see `planMergedReads`)
 	struct Log{
 		size_t node;
 		LogKey key;
@@ -3802,6 +3803,55 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}
 		// (each version of a value is read once, before the outermost statement that reads it: types mentioning it agree)
 		sl.reads=new Q!(Id,Expression)[][](nodes.length);
+		sl.mergedReads=new Q!(Id,Expression)[][](nodes.length);
+		sl.mergedVarTypes=new Q!(Id,Expression)[][](nodes.length);
+		static if(language==silq) void planMergedReads(SliceNode n,ref SetX!Id have){ // (the versions of logged values that a classical conditional changes and merges, where the merged types of the recomputed variables that its branches define mention them: they are read after it, as the merge mentions them, and the variables are coerced to these types, which then agree with those of the later reads of the same versions, e.g., `t` for `q` after `if d { q:=vector(t[0],dup(x)); } else { t[1]=5; q:=vector(t[0],dup(x)); }` and before `z:=vector(t[0],0:𝔹);` and the decay `(q,z):=(q,z):⋃[t:!ℕ^2]. (𝔹^t[0])^2` for `t[0]+=1`, where the branches read different versions of `t`)
+			auto ite=cast(IteExp)n.e;
+			if(!ite) return;
+			SetX!Id defined;
+			void collect(SliceNode m){
+				if(!sl.kept[m.id]) return;
+				foreach(c;m.kind==K.atom?keptParts(m,sl):[m]) foreach(d;c.defs) defined.insert(d);
+				foreach(c;m.a~m.b) collect(c);
+			}
+			foreach(c;n.a~n.b) collect(c);
+			Expression[Id] valueTypes,varTypes;
+			foreach(b;[ite.then,ite.othw]) if(b&&b.blscope_) foreach(m;b.blscope_.mergedVars){
+				if(!m.name||!m.mergedInto) continue;
+				auto v=m.name.id,type=typeForDecl(m.mergedInto);
+				if(!type) continue;
+				if(type.isClassical()){
+					if(v in writesOf[n.id]&&!available(v)) valueTypes[v]=type;
+				}else if(v in defined) varTypes[v]=type;
+			}
+			bool local(Scope s){
+				if(!s) return false;
+				static if(isDoWhile) if(loop.reset&&loop.reset.blscope_&&s.isNestedIn(loop.reset.blscope_)) return true;
+				return loop.bdy.blscope_&&s.isNestedIn(loop.bdy.blscope_);
+			}
+			SetX!Id reads;
+			auto vars=varTypes.keys;
+			vars.sort!((a,b)=>a.str<b.str);
+			foreach(v;vars){
+				auto type=varTypes[v];
+				if(type.subexpressions.any!(x=>!!cast(UnionTy)x)) continue;
+				SetX!Id mentioned;
+				bool ok=true;
+				foreach(id;type.freeIdentifiers){
+					auto u=varName(id);
+					if(u in valueTypes) mentioned.insert(u);
+					else if(u !in have&&(!available(u)||id.meaning&&isUnionWitness(id.meaning)&&local(id.meaning.scope_))) ok=false; // (also not a witness that the loop declares, see `mentionsLocalWitness`)
+				}
+				if(!ok||!mentioned.length) continue;
+				foreach(u;mentioned) reads.insert(u);
+				sl.mergedVarTypes[n.id]~=q(v,type);
+			}
+			foreach(u;sorted(reads)){
+				have.insert(u);
+				logOf(n.id,LogKey.merged,u,valueTypes[u]);
+				sl.mergedReads[n.id]~=q(u,valueTypes[u]);
+			}
+		}
 		void plan(SliceNode[] ns,SetX!Id have){
 			have=have.dup;
 			foreach(n;ns){
@@ -3851,6 +3901,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						break;
 				}
 				foreach(u;writesOf[n.id]) have.remove(u);
+				static if(language==silq) if(n.kind==K.ite&&sl.kept[n.id]&&!n.quantum&&!n.inR&&!diverging(n)) planMergedReads(n,have);
 			}
 		}
 		plan(body_~reset_,SetX!Id.init);
@@ -4131,6 +4182,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		Expression[] r;
 		foreach(n;ns){
 			foreach(li;logsAt[n.id]) if(logs[li].key==LogKey.value) r~=appendLog(li,dupOf(mkId(logs[li].var)));
+			scope(success) foreach(li;logsAt[n.id]) if(logs[li].key==LogKey.merged) r~=appendLog(li,dupOf(mkId(logs[li].var))); // (after the conditional, see `planMergedReads`)
 			if(!mKept[n.id]) continue;
 			if(n.kind==K.atom){
 				CallExp[] calls;
@@ -4461,6 +4513,22 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			return r;
 		}
+		static if(language==silq) Expression[] readMerged(SliceNode n,ref Id[Id] names){ // (the versions of the values that a conditional changes, after it, and the recomputed variables that it merges, with their merged types, see `planMergedReads`)
+			Expression[] r;
+			foreach(x;S.mergedReads[n.id]){
+				Id t;
+				r~=readLog(logAt(n,LogKey.merged,x[0]),t,names);
+				names[x[0]]=t;
+			}
+			foreach(x;S.mergedVarTypes[n.id]){
+				auto use=mkId(names.get(x[0],x[0]));
+				use.moved=true;
+				auto tnames=names.dup; // (also by the names of the identifiers of the type, e.g., `t'` for `t` in the function of a lowered loop, which renames it, see `varName`)
+				foreach(id;x[1].freeIdentifiers) if(auto t=varName(id) in names) tnames[id.id]=*t;
+				r~=define(mkId(names.get(x[0],x[0])),setLoc(new TypeAnnotationExp(use,cp(x[1],tnames),TypeAnnotationType.coercion)));
+			}
+			return r;
+		}
 		Expression[] emitS(SliceNode[] ns,Id[Id] names,Id[Id]* namesAfter=null){ // (`namesAfter`: the names at the end, e.g., for the reset of a `do`-`while` loop)
 			Expression[] r;
 			names=names.dup;
@@ -4470,6 +4538,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					r~=readLog(logAt(n,LogKey.value,x[0]),t,names);
 					names[x[0]]=t;
 				}
+				static if(language==silq) scope(success) r~=readMerged(n,names); // (after the names of the values that it changes are dropped)
 				scope(success) foreach(u;writesOf[n.id]) names.remove(u);
 				foreach(u;sorted(S.disp[n.id])){
 					if(S.measDisp[n.id]&&u==n.measured){
