@@ -475,6 +475,7 @@ abstract class Scope{
 		if(decl.mergedFrom.length!=1) return false;
 		auto x=decl.mergedFrom[0];
 		auto xsc=cast(BlockScope)x.scope_;
+		if(xsc&&xsc.isBranch&&!xsc.isDoWhileExit&&x.splitFrom) return keptAtLoopExit(x.splitFrom,xsc.lastUses.get(x,false),replayed); // (also after a conditional whose other branches do not reach its merge, e.g., abort, which merges the version of the branch that reaches it: as before the conditional, if the branch does not use it, e.g., `x` after `if c { m:=move(m); assert(false); }` after the loop, where the type of `x` mentions `m`)
 		if(!xsc||!xsc.isDoWhileExit) return false;
 		auto lu=xsc.lastUses.here(x);
 		if(!lu||!lu.splitFrom) return false;
