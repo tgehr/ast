@@ -3246,6 +3246,12 @@ abstract class Scope{
 		if(result) decl.earlyForgotten=firstEFD;
 		return result;
 	}
+	static bool endsUnreachably(Scope sc){ // (its end does not run, e.g., that of a block whose last statement is a conditional whose branches all return or abort, after which the analysis continues the branches that abort, with their `const` locals, see `ast.semantic_.continueAbortingBranches`)
+		import ast.semantic_: definitelyReturns;
+		if(sc.inUnreachableCode()) return true;
+		auto bs=cast(BlockScope)sc;
+		return bs&&bs.block&&definitelyReturns(bs.block);
+	}
 	final bool continuesToNextIteration(BlockScope reset,ref CompoundExp[] blocks){ // (the blocks from here to the reset do not return on every path, as far as known before their analysis)
 		import ast.semantic_: definitelyReturns;
 		for(auto s=cast(NestedScope)this;s;s=cast(NestedScope)s.parent){
@@ -3475,13 +3481,14 @@ abstract class Scope{
 		}
 		foreach(sc;scopes){
 			if(auto bsc=cast(BlockScope)sc) if(bsc.keepConstLocals) continue;
+			static if(language==silq) auto unreachableEnd=endsUnreachably(sc);
 			keys.forEach(sc.rnsymtab.dup,(Declaration d){
 				if(cast(DeadDecl)d||d.isSemError()||!isConstLocal(d)) return;
 				if(sc.rnsymtab.get(d.getId,null) !is d) return;
 				auto origin=originOf(d);
 				if(!origin.scope_||!origin.scope_.isNestedIn(sc)) return;
 				static if(language==silq){
-					if(!sc.canForgetAppend(d)){
+					if(!sc.canForgetAppend(d)&&!unreachableEnd){ // (code that does not run need not forget it, see `inUnreachableCode`)
 						if(!sc.lastUses.betterUnforgettableError(d,sc))
 							sc.error(format("`const` variable `%s` cannot be forgotten at the end of its scope",d.getName),d.loc);
 						d.setSemForceError();
