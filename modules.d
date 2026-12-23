@@ -56,7 +56,8 @@ string readBuiltin(string[] paths)(int index){
 	string path = paths[index];
 	import std.file: thisExePath;
 	import util.path: dirName;
-	string binPath = dirName(thisExePath());
+	version(WASI) enum binPath="";
+	else string binPath = dirName(thisExePath());
 	foreach(tryPath; [
 		binPath ~ "/library/" ~ path,
 		binPath ~ "/../share/silq/library/" ~ path,
