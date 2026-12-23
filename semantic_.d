@@ -5211,10 +5211,11 @@ Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ /
 Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent,scope bool delegate(Declaration) gone=null,scope bool delegate(Declaration) merged=null){ // (the first of `types`, the types of a value in the branches of a merge, that is the type of the values of all of them by the known values of the variables that they mention and the laws of arithmetic, see `knownForm` and `sameByArithmetic`, and mentions only variables visible at `parent`, e.g., `!𝔹^k` for `!𝔹^k` after `k:=n` and `!𝔹^n`, or `!𝔹^n` for `!𝔹^m` after `m:=n` in one branch and `!𝔹^n` in the other, where `m` is a local of the branch, which the merge does not keep; not by facts, which do not hold for all of the values there, see `commonBranchType`; or `null`)
 	if(types.any!(t=>!t||!t.isSemCompleted()||t.isSemError())) return null;
 	auto i=types.countUntil!(t=>outsideBranches(t,branches));
-	Scope loop=null; // (the body of the loop that the merge merges, or the innermost loop body around it: not with the known values of the variables from outside of it, which `--remove-loops` passes to the function of the loop, which knows no values for them, also where the types mention them outside of it, e.g., `!𝔹^k` after `k:=n` before the loop and `!𝔹^n` at the end of its body, see `acrossLoop`)
+	Scope loop=null; // (the body of the loop that the merge merges, or the innermost loop body around it: not with the known values of the variables from outside of it, which `--remove-loops` passes to the function of the loop, which knows no values for them, also where the types mention them outside of it, e.g., `!𝔹^k` after `k:=n` before the loop and `!𝔹^n` at the end of its body, see `acrossLoop`; or the scope of the function of a loop of `--remove-loops`, which merges as the loop, e.g., where the witness of the merge of the loop is a result of the function, as for `y` in `if !d { n1:=y.length; y:=y coerce !𝔹^n1; } else { n2:=y.length; y:=y coerce !𝔹^n2; }` with `y:!𝔹^s`)
 	foreach(b;branches) if(auto bs=cast(BlockScope)b) if(bs.isLoopBody) loop=b;
 	if(!loop) for(Scope s=parent;s;s=s.parentScope()){
 		if(cast(RawProductScope)s) continue;
+		static if(language==silq) if(auto fsc=cast(FunctionScope)s) if(fsc.fd&&fsc.fd.lowersLoop){ loop=s; break; }
 		auto bs=cast(BlockScope)s;
 		if(!bs) break;
 		if(bs.isLoopBody){ loop=s; break; }
