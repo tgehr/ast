@@ -1617,6 +1617,13 @@ bool readsOpenedWitnesses(Expression e,Expression arg){ // (`e` mentions the wit
 	foreach(id;e.freeIdentifiers) if(id.meaning&&witnesses.any!(w=>w is id.meaning)) return true;
 	return false;
 }
+bool mentionsMergeWitnesses(Expression e){ // (see `CallExp.mergeWitnessArguments`)
+	foreach(id;e.freeIdentifiers) if(auto vd=cast(VarDecl)id.meaning){
+		auto source=cast(VarDecl)vd.canonicalSource;
+		if(vd.mergeWitness||source&&source.mergeWitness) return true; // (also a version of the witness, e.g., after a conditional whose other branch returns)
+	}
+	return false;
+}
 bool consumesRead(Expression e,Expression read){ // (`e` consumes a variable that `read` mentions)
 	foreach(x;e.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&!id.constLookup&&!id.implicitDup)
 		foreach(r;read.freeIdentifiers) if(r.meaning&&r.meaning.canonicalSource is id.meaning.canonicalSource) return true;
@@ -10592,6 +10599,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 							auto nnce=mk!CallExp(ce.loc,nce,ce.arg,false,false);
 							nnce=cast(CallExp)callSemantic(nnce,context);
 							assert(!!nnce);
+							static if(language==silq) nnce.mergeWitnessArguments=mentionsMergeWitnesses(garg);
 							ce=nnce;
 							return true;
 						}
@@ -10631,6 +10639,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					else nnce=cast(CallExp)callSemantic(nnce,context.expSem);
 					assert(!!nnce);
 					static if(isRhs) nnce.argumentsFirst=argumentsFirst;
+					static if(language==silq) nnce.mergeWitnessArguments=mentionsMergeWitnesses(garg);
 					ce=nnce;
 					return true;
 				}

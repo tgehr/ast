@@ -2118,14 +2118,17 @@ class CallExp: Expression{
 		static if(language==silq) this.isClassical_=isClassical_;
 	}
 	override CallExp copyImpl(CopyArgs args){
-		if(argumentsFirst&&!args.preserveSemantic) if(auto sq=cast(CallExp)e) if(sq.isSquare){ // (the analysis of the copy infers the arguments again, after it opens the arguments)
+		if((argumentsFirst||mergeWitnessArguments)&&!args.preserveSemantic) if(auto sq=cast(CallExp)e) if(sq.isSquare){ // (the analysis of the copy infers the arguments again, after it opens the arguments, or with the witnesses of its own merges)
 			auto r=new CallExp(sq.e.copy(args),arg.copy(args),isSquare,isClassical_);
 			r.checkReverse=checkReverse;
 			return r;
 		}
 		auto r=new CallExp(e.copy(args),arg.copy(args),isSquare,isClassical_);
 		r.checkReverse=checkReverse;
-		if(args.preserveSemantic) r.argumentsFirst=argumentsFirst;
+		if(args.preserveSemantic){
+			r.argumentsFirst=argumentsFirst;
+			r.mergeWitnessArguments=mergeWitnessArguments;
+		}
 		return r;
 	}
 	mixin PrecedenceToString;
@@ -2419,6 +2422,7 @@ class CallExp: Expression{
 	bool checkReverse=true; // (calls to reverse in the frontend implementation of reverse are more liberal)
 	Declaration newFunctionVar=null; // `once` → `spent` replacement
 	bool argumentsFirst=false; // (the inferred square-bracket arguments of the function read the witnesses of opened arguments, see `ast.semantic_.openOperand`: the arguments are evaluated before the function)
+	bool mergeWitnessArguments=false; // (the inferred square-bracket arguments mention witnesses of merges, which the merges of a copy may not declare, e.g., in the function of a lowered loop: the copy infers them again)
 }
 
 Expression typeAliasBody(FunctionDef fd){ // (the type that a call of `fd` stands for, with its parameters, if `fd` is a simple parameterized type alias: its classical parameters determine the type that its body returns, it captures nothing, and the unfolding of the aliases that the type mentions terminates; otherwise `null`)
