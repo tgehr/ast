@@ -1829,8 +1829,22 @@ abstract class Scope{
 		}
 		if(rnsymtab.get(decl.getId,null) !is decl) return null;
 		if(cast(DeadDecl)decl) return null;
+		if(auto fsc=providedCapture(decl)){ // (consumed or split through the function, as by a lookup that captures it by consumption: then its version of the function is consumed or split here)
+			if(!use) return null;
+			auto captured=fsc.addCapture(use,decl,Lookup.consuming,this);
+			if(!captured||!captured.scope_||!captured.scope_.isNestedIn(fsc)) return null;
+			return consume(captured,use,consumedComponent,splitting,constBlockEnded);
+		}
 		Expression type;
 		return consumeImpl(decl,decl,type,true,use,consumedComponent,splitting); // TODO: separate splitting and consuming
+	}
+	final FunctionScope providedCapture(Declaration decl){ // (a variable from outside the function in the table of a nested scope, which the scope of the function does not have: a capture of which the function has no version that a restored state provides, see `updateStateSnapshot`, e.g., a classical capture that a redefinition makes consuming)
+		if(!decl.scope_||decl.isToplevelDeclaration()||cast(FunctionScope)this) return null;
+		Scope s=this;
+		while(s&&!cast(FunctionScope)s) s=s.parentScope();
+		auto fsc=cast(FunctionScope)s;
+		if(!fsc||decl.scope_.isNestedIn(fsc)||fsc.rnsymtab.get(decl.getId,null) is decl) return null;
+		return fsc;
 	}
 	final bool canSplit(Declaration decl)in{
 		if(!decl.isToplevelDeclaration()&&!decl.isSemError)
