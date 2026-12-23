@@ -3864,7 +3864,7 @@ Expression statementSemantic(Expression e,Scope sc,ref StmFlags flags,bool reset
 	static if(language==silq) sc.clearConsumed();
 	if(decays.length){
 		auto r=mk!CompoundExp(e.loc,decays~e);
-		r.type=unit;
+		r.type=definitelyReturns(r)?bottom:unit; // (as for a block, see `compoundExpSemantic`, e.g., for the decays before a `return` whose value calls a closure that consumes a variable that the types of live variables mention, e.g., `return ((λ()⇒move(s))(),y);` with `y:𝔹^s`)
 		foreach(x;r.s) propErr(x,r);
 		if(!r.isSemError()) r.setSemCompleted();
 		return r;
