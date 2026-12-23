@@ -7797,12 +7797,14 @@ bool guaranteedDifferentValues(Expression e1,Expression e2,Location loc,Scope sc
 	e1=expressionSemantic(e1,expSemContext(sc,ConstResult.yes,inType));
 	e2=expressionSemantic(e2,expSemContext(sc,ConstResult.yes,inType));
 	if(isEmpty(e1.type)||isEmpty(e2.type)) return true; // (no values, e.g., the variable of a loop over an erroneous range, see `replaceErroneousContainer`)
+	if(e1.isSemError()||e2.isSemError()) return true; // (after an error, e.g., in the definition of an index: no further error about the aliasing)
 	if(!util.among(e1.type,Bool(true),ℕt(true),ℤt(true))||!util.among(e2.type,Bool(true),ℕt(true),ℤt(true)))
 		return false;
 	if(factsDistinct(e1,e2,sc)) return true; // (see `BlockScope.facts`)
 	if(factsOrdered(e1,e2,true,sc)||factsOrdered(e2,e1,true,sc)) return true; // (one is less than the other, also by the known values of variables, e.g., `i` and `j` after `j:=i+1`, or as values of `!ℕ` are not negative, e.g., `i` and `2·i+1`, see `arithmeticallyOrdered`)
 	Expression neq=mk!NeqExp(loc,e1,e2);
 	neq=expressionSemantic(neq,expSemContext(sc,ConstResult.yes,inType));
+	if(neq.isSemError()) return true; // (as above)
 	assert(neq.isSemCompleted());
 	return neq.eval()==LiteralExp.makeBoolean(1);
 }

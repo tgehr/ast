@@ -517,6 +517,7 @@ void statementWitnessesImpl(Expression stmt,scope void delegate(Id) dg){ // (the
 	if(auto ae=cast(AssignExp)stmt) return definition(ae.witnesses,ae.witnessNames);
 	if(auto ce=cast(CommaExp)stmt){ statementWitnessesImpl(ce.e1,dg); return statementWitnessesImpl(ce.e2,dg); }
 	if(auto ce=cast(CompoundExp)stmt){ if(!ce.blscope_) foreach(x;ce.s) statementWitnessesImpl(x,dg); return; }
+	static if(language==silq) if(auto we=cast(WithExp)stmt){ foreach(x;withStatements(we)) statementWitnessesImpl(x,dg); return; } // (also those of its transformation, which the code after it can mention, e.g., `n₍₁₎` of `w:=bits(m)` in `let { with { w:=bits(m); } do { a:=w; } } in a.length`, whose result is `n₍₁₎`)
 	if(auto ite=cast(IteExp)stmt){
 		foreach(b;[ite.then,ite.othw]) if(b) if(auto bs=cast(BlockScope)b.blscope_) foreach(w;bs.mergeWitnesses) dg(w[0].getId);
 		foreach(n;ite.mergeWitnessNames) dg(n);
