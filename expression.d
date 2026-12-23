@@ -4007,7 +4007,8 @@ class LetExp: Expression{
 				Expression.CopyArgs cargs={preserveSemantic: true};
 				auto r=id.copy(cargs);
 				r.moved=false;
-				r.setConstLookup(true);
+				if(id.type&&!id.type.isClassical()) r.constLookup=true; // (a borrow, which the substitution keeps for the `const` uses, e.g., of a closure that captures a quantum value, and turns into an implicit `dup` for the others, see `Identifier.substituteImpl`)
+				else r.setConstLookup(true);
 				reads[id.id]=r;
 			}
 			return reads.length?x.substitute(reads):x;
