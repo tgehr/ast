@@ -5118,7 +5118,7 @@ class NestedScope: Scope{
 		if(remove){
 			assert(odecl is ndecl);
 			auto bs=cast(BlockScope)this;
-			auto divergingPath=(diverges||LastUse.isBranch(this)&&(bs&&(bs.abortsOnEveryPath||bs.returnsBeforeContinuation)||onDivergingPath))&&(!quantumControlled||diverges&&continuedAfterDivergence(this)||passesThrough(this)); // (the consumption is on a path that does not reach the end of this branch, also in a nested conditional, e.g., `x:=(a,true)` in `if l { if m { x:=(a,true); assert(false); } }`)
+			auto divergingPath=(diverges||bs&&bs.abortsEveryIteration||LastUse.isBranch(this)&&(bs&&(bs.abortsOnEveryPath||bs.returnsBeforeContinuation)||onDivergingPath))&&(!quantumControlled||diverges&&continuedAfterDivergence(this)||passesThrough(this)); // (the consumption is on a path that does not reach the end of this branch, also in a nested conditional, e.g., `x:=(a,true)` in `if l { if m { x:=(a,true); assert(false); } }`)
 			Declaration consumeInParent(){
 				auto prev=parent.consumedOnDivergingPath;
 				parent.consumedOnDivergingPath=divergingPath;
@@ -5631,6 +5631,7 @@ class BlockScope: NestedScope{
 	bool returnsOnSomePath=false; // (no eager merges, see `eagerIds` in `Scope.merge`)
 	bool abortsOnEveryPath=false; // (by `assert(false)`, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`, or under quantum control, where the code generator does not split what only it consumes, see `Scope.passesThrough`: its consumptions of variables from outside do not change the dependencies in the other branch, as at its abort, see `splitForDivergingSibling`)
 	bool returnsBeforeContinuation=false; // (on every path, under classical control, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`: as for `abortsOnEveryPath`, its consumptions of variables from outside do not change the dependencies in the other branch)
+	bool abortsEveryIteration=false; // (a loop body that aborts on every path, decided before its analysis, not of a `do`-`while` loop, see `ast.semantic_.FixedPointIterState.makeScopes`: as for `abortsOnEveryPath`, its consumptions of variables from outside do not change the dependencies for the code after the loop, which only runs where the loop does not run its body)
 	bool returningBeforeContinuation=false; // (it returns on every path, or aborts on every path, see `ast.semantic_.statementSemanticImpl(IteExp)`, and the code after the conditional continues the other branch, see `NestedScope.continuedLog`; or a loop body that aborts on every path, see `ast.semantic_.finalizeLoopIteration`)
 	bool returns=false; // (on every path, see `returnsOnEveryPath`)
 	static if(language==silq) AbortingBranchEnd loweredLoopEnd; // (the end of the branch after a loop that does not exit normally, as without its lowering, see `restoreBeforeLoop` and `abortingBranchEnd`)

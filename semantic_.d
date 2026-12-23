@@ -2777,7 +2777,7 @@ struct FixedPointIterState{
 		prevBdy=nextBdy;
 	}
 	Q!(BlockScope,BlockScope)[] earlierScopes; // (the scopes of the earlier iterations, see `pinnedLoopMergeForgetCandidates`)
-	BlockScope makeScopes(Scope sc){
+	BlockScope makeScopes(Scope sc,CompoundExp bdy=null){ // (`bdy`: of a loop other than a `do`-`while` loop, see `BlockScope.abortsEveryIteration`)
 		foreach(s;only(loopScope,forgetScope)) if(s) s.supersededIteration=true; // (the next iteration replaces the copy of the body)
 		if(loopScope&&forgetScope) earlierScopes~=q(loopScope,forgetScope);
 		auto restriction_=prevFlags&StmFlags.quantumReturn?Annotation.mfree:Annotation.none;
@@ -2787,6 +2787,7 @@ struct FixedPointIterState{
 		forgetScope.isLoopEntry=true;
 		loopScope=new BlockScope(sc,restriction_,restrictionCause);
 		loopScope.isLoopBody=true;
+		static if(language==silq) loopScope.abortsEveryIteration=bdy&&definitelyReturns(bdy)&&!containsReturn(bdy)&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks(); // (as `returningBeforeContinuation` after its analysis, see `finalizeLoopIteration`, e.g., for `while n>0 { y:=dup(o); x:=H(x); forget(y); assert(false); }` after `o:=dup(x);`, where the consumption of `x` made `o` unforgettable after the loop)
 		forgetScope.loopChanged=loopScope.loopChanged=loopChanged;
 		return loopScope;
 	}
@@ -2996,6 +2997,28 @@ Declaration[] loopConstForgetCandidates(Scope sc,NestedScope bodyScope){ // (tho
 	}
 	return result;
 }
+Declaration[] abortingLoopBodyForgetCandidates(Scope sc,BlockScope bodyScope){ // (after the merge of a loop whose body aborts on every path, see `BlockScope.returningBeforeContinuation`: also the variables whose versions the body forgets or consumes, e.g., `o` in `while c { y:=dup(o); x:=H(x); forget(y); assert(false); }` after `o:=dup(x);`, as the code after the loop continues the path that does not run the body, where the loop is the last use of the version before it)
+	Declaration[] result;
+	if(!bodyScope||!bodyScope.returningBeforeContinuation) return result;
+	Q!(size_t,Declaration)[] used;
+	foreach(cdecl,lu;bodyScope.lastUses.entries){
+		size_t pos;
+		if(!sc.rnsymtab.tryGetPosition(cdecl.getId,pos)) continue;
+		auto decl=sc.rnsymtab.get(cdecl.getId,null);
+		auto origin=cdecl;
+		while(origin.splitFrom&&origin.scope_ is bodyScope) origin=origin.splitFrom;
+		if(decl is origin||decl.isDerivedFrom(origin)) used~=q(pos,decl);
+	}
+	sort!"a[0]<b[0]"(used);
+	foreach(i,e;used){
+		if(i&&used[i-1][0]==e[0]) continue;
+		auto decl=e[1];
+		if(cast(DeadDecl)decl||decl.isSemError()||decl.isToplevelDeclaration()) continue;
+		if(!typeForDecl(decl)||!sc.canSplit(decl)||!sc.dependencyTracked(decl)||sc.getDependency(decl).isTop) continue; // (uncomputation would not be possible here either)
+		result~=decl;
+	}
+	return result;
+}
 
 // anchor variables that are redefined within a loop body by giving them a last use just after the loop terminates
 Declaration[] pinnedLoopMergeForgetCandidates(Scope sc,BlockScope loopScope,BlockScope forgetScope,Q!(BlockScope,BlockScope)[] earlier=null){
@@ -3084,6 +3107,7 @@ Expression anchorLoopConstForgets(Scope sc,Expression loopExp,scope Declaration[
 	}
 	foreach(decl;candidates) anchor(decl);
 	foreach(decl;pinnedLoopMergeForgetCandidates(sc,loopScope,forgetScope,earlier)) anchor(decl);
+	foreach(decl;abortingLoopBodyForgetCandidates(sc,loopScope)) anchor(decl);
 	if(lowered) foreach(decl;discardedLoopForgetCandidates(sc)) anchor(decl);
 	return wrapper?wrapper:loopExp;
 }
@@ -3242,7 +3266,8 @@ void runFinalLoopIteration(T)(
 	auto dummyData=prepareDummyAnalysis(sc,candidates);
 	Expression.CopyArgs cargs={preserveSemantic: true};
 	bdy=loop.bdy.copy(cargs);
-	auto lsc=bdy.blscope_=state.makeScopes(sc);
+	static if(is(T==DoWhileExp)) auto lsc=bdy.blscope_=state.makeScopes(sc);
+	else auto lsc=bdy.blscope_=state.makeScopes(sc,bdy);
 	lsc.loopFinalPass=true;
 	if(setupIter) setupIter(lsc);
 	bdy=compoundExpSemantic(bdy,sc,flags);
@@ -3382,7 +3407,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	while(!converged){ // TODO: limit number of iterations?
 		state.beginIteration();
 		bdy=fe.bdy.copy(cargs);
-		auto fesc=bdy.blscope_=state.makeScopes(sc);
+		auto fesc=bdy.blscope_=state.makeScopes(sc,bdy);
 		iterations.setup(fesc);
 		setupForIter(fesc);
 		bdy=compoundExpSemantic(bdy,sc,flags);
@@ -3477,7 +3502,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	while(!converged){ // TODO: limit number of iterations?
 		state.beginIteration();
 		bdy=we.bdy.copy(cargs);
-		auto wesc=bdy.blscope_=state.makeScopes(sc);
+		auto wesc=bdy.blscope_=state.makeScopes(sc,bdy);
 		iterations.setup(wesc);
 		setupWhileIter(wesc,ncond);
 		bdy=compoundExpSemantic(bdy,sc,flags);
@@ -3565,7 +3590,7 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	while(!converged){ // TODO: limit number of iterations?
 		state.beginIteration();
 		bdy=re.bdy.copy(cargs);
-		bdy.blscope_=state.makeScopes(sc);
+		bdy.blscope_=state.makeScopes(sc,bdy);
 		iterations.setup(bdy.blscope_);
 		bdy=compoundExpSemantic(bdy,sc,flags);
 		auto returns=finalizeLoopIteration(state,sc,flags,bdy,re,"repeat",constForgets,anyDeferredSpecificityCheck);
