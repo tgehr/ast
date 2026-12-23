@@ -1624,6 +1624,11 @@ bool mentionsMergeWitnesses(Expression e){ // (see `CallExp.mergeWitnessArgument
 	}
 	return false;
 }
+bool evaluatedAfterArguments(Expression callee,Expression arg){ // (the function of a call can be evaluated after its arguments, see `CallExp.argumentsFirst`: its evaluation has no effects, and the arguments do not consume what it reads, e.g., `f`, or the lambda that the analysis makes for `reverse(f)` of a generic function, see `reverseCallRewriter`)
+	if(cast(Identifier)callee) return true;
+	if(cast(LambdaExp)callee) return !consumesRead(arg,callee);
+	return false;
+}
 bool consumesRead(Expression e,Expression read){ // (`e` consumes a variable that `read` mentions)
 	foreach(x;e.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&!id.constLookup&&!id.implicitDup)
 		foreach(r;read.freeIdentifiers) if(r.meaning&&r.meaning.canonicalSource is id.meaning.canonicalSource) return true;
@@ -10622,7 +10627,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 						bool argumentsFirst=false;
 						bool evaluationOrder(){ // (the arguments are evaluated first if the inferred arguments read the witnesses of opened arguments)
 							argumentsFirst=readsOpenedWitnesses(garg,ce.arg);
-							if(!argumentsFirst||cast(Identifier)ce.e&&!consumesRead(ce.arg,garg)) return true;
+							if(!argumentsFirst||evaluatedAfterArguments(ce.e,ce.arg)&&!consumesRead(ce.arg,garg)) return true;
 							tt=null;
 							return false;
 						}
