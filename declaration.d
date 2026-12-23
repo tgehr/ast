@@ -322,7 +322,9 @@ class Parameter: VarDecl{
 	override Parameter copyImpl(CopyArgs args){
 		auto ofType=sstate==SemState.evaluated&&vtype is dtype; // (a parameter of a function type, see `productTy`)
 		enforce(!args.preserveSemantic||ofType||util.among(sstate,SemState.initial,SemState.error),"TODO");
-		auto r=new Parameter(isConst,copyNameImpl(args),dtype?dtype.copy(args):dtype);
+		auto type=dtype;
+		static if(language==silq) if(args.analyzedLambdas&&sstate==SemState.completed&&vtype) type=vtype; // (the analyzed type, e.g., `!𝔹^n₍₅₎` for `y:!𝔹^(x.length)`, where the copy may be analyzed without `x`, see `LambdaExp.copyImpl`)
+		auto r=new Parameter(isConst,copyNameImpl(args),type?type.copy(args):type);
 		if(args.preserveSemantic&&ofType) r.vtype=r.dtype;
 		r.witnessNames=witnessNames;
 		return r;
@@ -443,7 +445,9 @@ class FunctionDef: FixedPointDeclaration{
 				if(auto nfd=cast(FunctionDef)cpy) nestedDefs~=nfd;
 			};
 		}
-		auto r=new FunctionDef(copyNameImpl(args),params.map!(p=>p.copy(args)).array,isTuple,rret?rret.copy(args):null,body_?body_.copy(args):null);
+		auto rtype=rret;
+		static if(language==silq) if(args.analyzedLambdas&&rret&&sstate==SemState.completed&&ret) rtype=ret; // (the analyzed return type, as for the parameters, see `Parameter.copyImpl`)
+		auto r=new FunctionDef(copyNameImpl(args),params.map!(p=>p.copy(args)).array,isTuple,rtype?rtype.copy(args):null,body_?body_.copy(args):null);
 		r.copyIntrinsicFieldsFrom(this);
 		foreach(id;selfReferences) id.meaning=r;
 		if(selfReferences.length){
