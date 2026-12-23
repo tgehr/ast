@@ -1674,6 +1674,7 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 	override Expression combineTypesImpl(Expression rhs,bool meet,EqualityContext* here){
 		if(isSubtype(rhs,this,here)) return meet?rhs:this;
 		if(isSubtype(this,rhs,here)) return meet?this:rhs;
+		if(!meet) if(auto r=joinInstances(rhs,here)) return r;
 		if(!meet){ // (the generalization of the members and `rhs`, which keeps the relations between the lengths of their vectors, e.g., `⋃[m:!ℕ]. (!ℕ^m)^2` for `⋃[n:!ℕ]. (!ℕ^(n+2))^2` and `(!ℕ^1)^2`, see `generalize`)
 			auto n=freshName(rhs),lc=relabel(n).cod;
 			Expression rc=rhs;
@@ -1701,6 +1702,33 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		}
 		return null;
 	}
+	private Expression joinInstances(Expression rhs,EqualityContext* here){ // (the generalization of the members of all layers and of `rhs` that keeps the lengths of the vectors of the members that mention the bound variables of the layers where the lengths of `rhs` at the same positions are their values for values of those variables that unification finds, e.g., `⋃[t:!ℕ^3]. 𝔹^t[0] × 𝔹[]` for `⋃[t:!ℕ^3]. ⋃[w:!ℕ^3]. 𝔹^t[0] × 𝔹^w[1]` and `𝔹^s[0] × 𝔹[]`, where the generalization of the lengths alone gives `⋃[m:!ℕ]. 𝔹^m × 𝔹[]`, whose annotation to the union of the first components fails; or `null`)
+		Instances instances;
+		Expression body=this;
+		for(auto u=cast(UnionTy)body;u;u=cast(UnionTy)body){
+			auto n=u.freshName(rhs);
+			while(instances.layers.canFind(n)) n=n.apos;
+			instances.layers~=n;
+			instances.doms~=u.dom;
+			body=u.relabel(n).cod;
+		}
+		Id[] rlayers; // (of `rhs`, which the result does not mention)
+		Expression rbody=rhs;
+		for(auto u=cast(UnionTy)rbody;u;u=cast(UnionTy)rbody){
+			auto n=u.freshName(body);
+			while(instances.layers.canFind(n)||rlayers.canFind(n)) n=n.apos;
+			rlayers~=n;
+			rbody=u.relabel(n).cod;
+		}
+		Expression[2][] lengths;
+		Id[] names;
+		auto g=generalize(body,rbody,lengths,names,[body,rbody],here,&instances);
+		if(!g||!instances.used||rlayers.any!(n=>g.hasFreeVar(n))) return null; // (otherwise as below)
+		foreach_reverse(name;names) g=unionOf(name,ℕt(true),g);
+		foreach_reverse(i,n;instances.layers) g=unionOf(n,instances.doms[i],g);
+		if(isSubtype(this,g,here)&&isSubtype(rhs,g,here)) return g;
+		return null;
+	}
 	override Expression getClassical(){
 		auto ncod=cod.getClassical();
 		return ncod?unionOf(name,dom,ncod):null;
@@ -1716,13 +1744,35 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 	}
 }
 
-private Expression generalize(Expression a,Expression b,ref Expression[2][] lengths,ref Id[] names,Expression[] avoid,EqualityContext* here){ // (a type whose instances are `a` and `b`, with a variable for each pair of different lengths of their vectors, the same variable for the same pair; or `null`, see `UnionTy.combineTypesImpl`; `here`: see `combineTypes`)
+private struct Instances{ // (the bound variables of the layers of a union, and the values for them that unification finds from the lengths of the vectors of the other type at the positions of those of the members that mention them, the first one for each, see `UnionTy.joinInstances`)
+	Id[] layers;
+	Expression[] doms;
+	MapSX!(Id,Expression) values;
+	bool used; // (whether a length of the other type is an instance)
+	bool instance(Expression la,Expression lb,EqualityContext* here){ // (`lb` is `la` for the values of the bound variables)
+		if(layers.any!(n=>n !in values&&la.hasFreeVar(n))){
+			MapSX!(Id,Expression.UnificationResult) subst;
+			foreach(n;layers) if(n !in values) subst[n]=Expression.UnificationResult.init;
+			la.substitute(values).eval().unify(lb,subst,false); // (its bounds are candidates also where it fails, see `unionWitness`)
+			foreach(i,n;layers){
+				if(n in values) continue;
+				auto w=subst[n].bound(false);
+				if(w&&w.type&&isSubtype(w.type,doms[i].substitute(values))) values[n]=w;
+			}
+		}
+		if(!values.length||!sameLengths(la.substitute(values).eval(),lb,here)) return false;
+		used=true;
+		return true;
+	}
+}
+private Expression generalize(Expression a,Expression b,ref Expression[2][] lengths,ref Id[] names,Expression[] avoid,EqualityContext* here,Instances* instances=null){ // (a type whose instances are `a` and `b`, with a variable for each pair of different lengths of their vectors, the same variable for the same pair; or `null`, see `UnionTy.combineTypesImpl`; `here`: see `combineTypes`; `instances`: the lengths of `a` whose instances those of `b` are are kept)
 	if(a==b) return a;
 	auto va=cast(VectorTy)a,vb=cast(VectorTy)b;
 	if(va&&vb){
-		auto next=generalize(va.next,vb.next,lengths,names,avoid,here);
+		auto next=generalize(va.next,vb.next,lengths,names,avoid,here,instances);
 		if(!next) return null;
 		Expression num=sameLengths(va.num,vb.num,here)?va.num:null;
+		if(!num&&instances&&instances.instance(va.num,vb.num,here)) num=va.num;
 		foreach(i,p;lengths) if(!num&&p[0]==va.num&&p[1]==vb.num) num=varTy(names[i],ℕt(true));
 		if(!num){
 			auto name=Id.intern("m");
@@ -1735,14 +1785,14 @@ private Expression generalize(Expression a,Expression b,ref Expression[2][] leng
 	}
 	auto aa=cast(ArrayTy)a,ab=cast(ArrayTy)b;
 	if(aa&&ab){
-		auto next=generalize(aa.next,ab.next,lengths,names,avoid,here);
+		auto next=generalize(aa.next,ab.next,lengths,names,avoid,here,instances);
 		return next?arrayTy(next):null;
 	}
 	auto ta=a.isTupleTy(),tb=b.isTupleTy();
 	if(ta&&tb&&ta.length==tb.length&&(cast(TupleTy)a||cast(TupleTy)b)){
 		Expression[] types;
 		foreach(i;0..ta.length){
-			auto t=generalize(ta[i],tb[i],lengths,names,avoid,here);
+			auto t=generalize(ta[i],tb[i],lengths,names,avoid,here,instances);
 			if(!t) return null;
 			types~=t;
 		}
