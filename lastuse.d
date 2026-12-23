@@ -834,7 +834,10 @@ final class LastUse{
 							if(nestedScopes.any!(b=>nsc.isNestedIn(b))) continue; // (a branch of a conditional in a branch of the merge: decided by the enclosing branch)
 							return;
 						}
-					}else if(nsc.getSiblingScopes().any!(b=>scope_.isNestedIn(b))) return; // (in a branch of the conditional, before its merge)
+					}else{
+						if(nsc.getSiblingScopes().any!(b=>scope_.isNestedIn(b))) return; // (in a branch of the conditional, before its merge)
+						if(dep.isTop&&dep.lostAt&&dep.lostAt.scope_&&!nsc.getSiblingScopes().any!(b=>dep.lostAt.scope_.isNestedIn(b))) continue; // (the dependency at the start is unknown by a consumption after the merge, not by the merge, e.g., of `a` in `if c { a:=move(a); assert(false); } else { m:=measure(v1); … }` after `if k { t:=measure(v1); } else { a:=X(a); return …; }` with `v0:=dup(a); v1:=dup(v0);`, which is not on the path of the use)
+					}
 					auto blu=nsc.lastUses.here(versionIn(decl,nsc));
 					while(blu&&blu.forwardTo) blu=blu.forwardTo;
 					if(!blu||blu.dep.isTop||blu.time>time) return;
