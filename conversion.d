@@ -889,7 +889,7 @@ private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression fr
 		if(isEmpty(from)) return new ExplosionConversion(from,to);
 		if(isNoOpConversion(from,to)) return new NoOpConversion(from,to);
 		if(isTypeTy(from)&&isTypeTy(to)&&isSubtype(from,to)) return new TypeConversion(from,to);
-	}else if(isSubtype(from,to)) return true;
+	}else if(isEmpty(from)||isSubtype(from,to)) return true; // (as the conversion, also to a union whose witness a value of an empty type does not give, e.g., `⋃[t:!ℕ^2]. 𝔹^t[0]`)
 	{ // (also where the check for a conversion does not compute it, e.g., for `x coerce !ℕ^k` with `x:⋃[n:!ℕ]. !ℕ^(n+1)`)
 		if(auto fu=cast(UnionTy)from){
 			if(auto tu=cast(UnionTy)to) if(isSubtype(fu.dom,tu.dom)){ // (the members at the same value, see `UnionTy.isSubtypeImpl`)
