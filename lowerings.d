@@ -237,6 +237,7 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 	Expression paramType(Expression type,Expression unfolded){
 		if(!closed) return type.copy(cargs);
 		Expression.CopyArgs pcargs={ preserveMeanings: true };
+		static if(language==silq) pcargs.analyzedLambdas=true; // (a lambda in the type is copied from its analyzed definition, whose captures of the mentioned variables are renamed as well, e.g., `c₍₀₎` in `!ℕ^((λ(m:!ℕ)⇒m+c₍₀₎)(n))` after `a:=g(n,move(c));` with `def g(n:!ℕ,c:!ℕ)⇒… coerce !ℕ^((λ(m:!ℕ)⇒m+c)(n))`, which is not available at the comparison: the copy of its source looks it up there)
 		pcargs.mapExp=(Expression e,ref Expression.CopyArgs args){
 			auto id=cast(Identifier)e;
 			if(!id||!id.meaning) return null;
