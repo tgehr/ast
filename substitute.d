@@ -1350,6 +1350,10 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 		foreach(t;twinned) if(s is t||t&&s.isNestedIn(t)) return true;
 		return false;
 	}
+	bool uncopied(Scope s){ // (within a nested function that the copy does not contain, e.g., one that a substitution of the statements replaced by a twin of its own, see substStm(FunctionDef))
+		for(;s&&s !is root;s=s.parentScope()) if(cast(FunctionScope)s&&s !in smap) return true;
+		return false;
+	}
 	static struct Bookkeeping{ BlockScope tpl,twin; }
 	Bookkeeping[] bookkeeping; // (filled in once the twins of nested definitions exist)
 	Scope mapScope(Scope s){ return s is null?null:smap.get(s,s); }
@@ -1372,6 +1376,7 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 		if(fd&&d is fd) return r;
 		if(auto p=dmap.getPtr(d)) return *p;
 		if(!cast(FunctionDef)d&&d.scope_&&inTwinned(d.scope_)){
+			if(uncopied(d.scope_)) return null;
 			auto vd=cast(VarDecl)d;
 			assert(vd,"rescopeTwin: unexpected declaration in substituted function body");
 			for(Declaration a=d;a;a=a.splitFrom?a.splitFrom:(a.mergedFrom.length?a.mergedFrom[0]:null)){
@@ -1714,6 +1719,7 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 		}
 	}
 	SetX!Declaration seen;
+	Declaration[] replacedSplits; // (versions of the template that are split into nested functions that the copy does not contain, see `uncopied`)
 	size_t numFilled=0;
 	for(bool progress=true;progress;){
 		progress=false;
@@ -1727,7 +1733,10 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			if(td.mergedInto) if(auto m=mapDecl(td.mergedInto)) nd.mergedInto=m;
 			if(td.splitInto.length){
 				Declaration[] si;
-				foreach(x;td.splitInto) if(auto m=mapDecl(x)) si~=m;
+				foreach(x;td.splitInto){
+					if(x.scope_&&uncopied(x.scope_)){ replacedSplits~=td; continue; }
+					if(auto m=mapDecl(x)) si~=m;
+				}
 				nd.splitInto=si;
 			}
 			if(td.mergedFrom.length){
@@ -1736,6 +1745,11 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 				nd.mergedFrom=mf;
 			}
 		}
+	}
+	foreach(td;replacedSplits){ // (instead, the versions in the functions of the copy that replaced them, which the twins of these functions split from the template, but which the template does not split into, as it keeps its own, e.g., the version of a captured variable `t` in the twin of `q` in `let { t:=m+c; def q()⇒(λ()⇒move(t))(); } in q()`, see substStm(FunctionDef))
+		import std.algorithm: canFind;
+		auto nd=dmap[td];
+		foreach(y,ny;dmap) if(y.splitFrom is td&&cast(FunctionScope)y.scope_&&!td.splitInto.canFind(y)&&!nd.splitInto.canFind(ny)) nd.splitInto~=ny;
 	}
 	// uses of a nested function substituted by name refer to its maximally split version
 	foreach(use;functionUses){
