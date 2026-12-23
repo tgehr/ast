@@ -1118,7 +1118,35 @@ private Expression substStm(ReturnExp re,ref BlockSubst ctx){
 	return finishStatement(r,re,ctx);
 }
 private Expression substStm(ForgetExp fe,ref BlockSubst ctx){
-	auto nvar=substituteLValue(fe.var,ctx);
+	auto var=fe.var;
+	if(!fe.val){ // (a forgotten variable that the substitution replaces by its value is not forgotten by the copy, which does not have it, e.g., `m` in the forget of `m` at the end of `let { t:=m+1; } in t` within `let { m:=k+0; } in …`, where `m` is `k`: the copy forgot `k`, which the value of the outer `let` expression would consume, see `blockFreeVarsImpl`; not a renaming of the variable, see `bindVar`)
+		import std.algorithm: all, any, filter, map;
+		import std.array: array;
+		bool gone(Expression v){
+			auto id=cast(Identifier)v;
+			if(!id||!id.meaning||cast(FunctionDef)id.meaning) return false;
+			auto p=ctx.subst.getPtr(id.id);
+			if(!p) return false;
+			auto nid=cast(Identifier)*p;
+			return !(nid&&nid.meaning&&nid.meaning.canonicalSource is id.meaning.canonicalSource);
+		}
+		auto tpl=cast(TupleExp)var;
+		auto vars=tpl?tpl.e:[var];
+		if(vars.any!gone){
+			auto kept=vars.filter!(v=>!gone(v)).array;
+			if(!tpl&&kept.length==1) var=kept[0];
+			else{
+				auto ntpl=new TupleExp(kept);
+				ntpl.loc=var.loc;
+				if(var.isSemCompleted()&&kept.all!(v=>v.type)){
+					ntpl.type=tupleTy(kept.map!(v=>v.type).array);
+					ntpl.setSemCompleted();
+				}
+				var=ntpl;
+			}
+		}
+	}
+	auto nvar=substituteLValue(var,ctx);
 	void keepMoved(Expression ovar,Expression nvar){ // (forgotten variables are consumed, not implicitly duplicated)
 		if(ovar is nvar) return;
 		if(auto oid=cast(Identifier)ovar){
@@ -1128,7 +1156,7 @@ private Expression substStm(ForgetExp fe,ref BlockSubst ctx){
 				foreach(i,x;otpl.e) if(i<ntpl.e.length) keepMoved(x,ntpl.e[i]);
 		}
 	}
-	keepMoved(fe.var,nvar);
+	keepMoved(var,nvar);
 	auto nval=fe.val?useSubstitute(fe.val,ctx):null;
 	if(nvar is fe.var&&nval is fe.val) return fe;
 	auto r=new ForgetExp(nvar,nval);
@@ -1574,6 +1602,32 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			}
 			nestedTwins~=nfd;
 			return nfd;
+		}
+		if(auto fe=cast(ForgetExp)e) if(!fe.val){ // (a forgotten variable that the substitution replaces by its value is not forgotten by the copy, which does not have it, e.g., `m` in the forget of `m` at the end of `let { t:=m+1; } in t` within `let { m:=k+0; } in …`, where `m` is `k`: the copy forgot `k`, which the value of the outer `let` expression would consume, see `blockFreeVarsImpl`)
+			import std.algorithm: any, filter, map;
+			import std.array: array;
+			bool gone(Expression v){
+				auto id=cast(Identifier)v;
+				return id&&id.meaning&&!cast(FunctionDef)id.meaning&&id.meaning.getId in bctx.subst&&!mapDecl(id.meaning);
+			}
+			auto tpl=cast(TupleExp)fe.var;
+			auto vars=tpl?tpl.e:[fe.var];
+			if(vars.any!gone){
+				auto kept=vars.filter!(v=>!gone(v)).map!(v=>v.copy(args)).array;
+				Expression nvar;
+				if(!tpl&&kept.length==1) nvar=kept[0];
+				else{
+					auto ntpl=new TupleExp(kept);
+					ntpl.loc=fe.var.loc;
+					ntpl.type=tupleTy(kept.map!(v=>v.type).array);
+					ntpl.setSemCompleted();
+					nvar=ntpl;
+				}
+				auto r=new ForgetExp(nvar,null);
+				r.written=fe.written;
+				fixup(r,fe);
+				return r;
+			}
 		}
 		if(auto ce=cast(CompoundExp)e){
 			if(!ce.blscope_) return null;
