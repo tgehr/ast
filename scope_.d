@@ -4137,7 +4137,7 @@ abstract class Scope{
 			}
 			return true;
 		}
-		if(names.length&&!joinNames()) names=null; // (merged as the others)
+		if(names.length&&!joinNames()){ names=null; branchTypes=null; joined=null; layerValues=null; } // (merged as the others, without the partial results of `joinNames`)
 		Expression[] otherTypes; // (the joins of the types of `others`)
 		Expression[][] otherBranchTypes;
 		foreach(id;others){
