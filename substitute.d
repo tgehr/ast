@@ -412,8 +412,11 @@ private int stmtBoundVars(T)(T stmt,scope int delegate(Identifier) dg)
 	return 0; // these statement kinds bind no names in the enclosing block
 }
 static if(language==silq)
-private int stmtBoundVars(WithExp we,scope int delegate(Identifier) dg){
-	return 0; // names bound by a `with` block are local to the construct
+private int stmtBoundVars(WithExp we,scope int delegate(Identifier) dg){ // (the definitions of the body, which the code after the statement sees, e.g., `r` after `with { w:=dup(n); } do { r:=dup(w); }`; not the locals of the transformation, which its inverse consumes)
+	SetX!Id transLocals;
+	foreach(x;we.trans.s) statementBoundVarsImpl(x,(id){ transLocals[id.id]=[]; return 0; });
+	foreach(x;we.bdy.s) if(auto r=statementBoundVarsImpl(x,(id)=>id.id in transLocals?0:dg(id))) return r;
+	return 0;
 }
 static if(language==silq)
 private int stmtBoundVars(DoWhileExp dw,scope int delegate(Identifier) dg){
