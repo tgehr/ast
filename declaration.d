@@ -646,6 +646,7 @@ class FunctionDef: FixedPointDeclaration{
 
 	FunctionDef reversed=null;
 	FunctionDef classicalSlice=null; // (see `ast.reverse.classicalSlice`; the function itself if there is none)
+	static if(language==silq) ubyte effects=0; // (whether a call may print or exit: 0 unknown, 1 no, 2 yes, 3 being determined, see `ast.semantic_.mayHaveEffects`)
 	bool isMain=false;
 }
 

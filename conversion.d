@@ -998,6 +998,9 @@ Ret!witness explicitConversion(bool witness=false)(Expression expr,Expression ty
 		else return true;
 	}
 	if(auto r=typeExplicitConversion!witness(expr.type,type,annotationType,stated)) return r;
+	return componentwiseExplicitConversion!witness(expr,type,annotationType);
+}
+private Ret!witness componentwiseExplicitConversion(bool witness)(Expression expr,Expression type,TypeAnnotationType annotationType){ // (of the components of a tuple or vector, see `explicitConversion`: in a function of its own, as its closures make it allocate its frame, also for each component, e.g., for the entries of a large table)
 	Expression[] es;
 	bool isVec=false;
 	if(auto tpl1=cast(TupleExp)expr) es=tpl1.e;

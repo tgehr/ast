@@ -1301,7 +1301,7 @@ abstract class Scope{
 			return false;
 		});
 	}
-	final void filterTypeConstBlocks(size_t save,bool delegate(Declaration) keep)in{
+	final void filterTypeConstBlocks(size_t save,scope bool delegate(Declaration) keep)in{
 		assert(save<=typeConstBlockLog.length);
 	}do{
 		size_t j=save;
@@ -1583,7 +1583,8 @@ abstract class Scope{
 			auto nconstBlock=lookupSnapshot(decl);
 			if(prop.constBlock.length&&prop.constBlock!=nconstBlock){
 				auto reads=prop.constBlock;
-				recordOuterConstReads(decl,reads.filter!(read=>!nconstBlock.canFind(read)));
+				static Identifier[] ended(Identifier[] reads,Identifier[] nconstBlock){ Identifier[] r; foreach(read;reads) if(!nconstBlock.canFind(read)) r~=read; return r; } // (not a closure: this function would allocate its frame for each expression that the analysis resets, e.g., for each entry of a large table)
+				recordOuterConstReads(decl,ended(reads,nconstBlock));
 				prop.constBlock=nconstBlock; // (the forget after the last use follows the reads that end here, e.g., both in `t⊕t`)
 				if(nconstBlock.length) declProps.noteBlocked(decl);
 				recordResetConst(decl,reads[$-1],parent,isStatement,inType);

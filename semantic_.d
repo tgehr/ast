@@ -1398,7 +1398,7 @@ Expression openExitArrays(T)(T loop,Expression result,ref LoopExitFacts exitFact
 	auto r=new CompoundExp([result]);
 	r.loc=result.loc;
 	foreach(d;opened){
-		auto lhs=new Identifier(d.getName),rhs=new Identifier(d.getName);
+		auto lhs=new Identifier(d.name.name),rhs=new Identifier(d.name.name); // (by the name in the program, which the lookup knows, not by the name of the version, e.g., `S'` for the version of `S` that a branch in the loop defines, which the scope renames as `S` is visible there)
 		lhs.loc=rhs.loc=d.loc; // (where the diagnostics about the variable after the loop point to, e.g., that it is not consumed)
 		auto de=mk!DefineExp(d.loc,lhs,rhs);
 		de.exitOpening=true;
@@ -1601,7 +1601,9 @@ Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression wh
 		foreach(id;e.freeVars) if(id.meaning) foreach(c;whole.freeVars) if(consuming(c)&&c.meaning.canonicalSource is id.meaning.canonicalSource) return true;
 		return false;
 	}
-	if(e.getAnnotation()>=pure_&&!consumes&&!readsConsumed()){ // (`qfree` in Silq, `pure` in PSI)
+	bool effects=false; // (a part whose evaluation may print or exit is opened as well, as the evaluation of a type that mentions it would repeat that, e.g., `g()` in `vector(g(),0:!𝔹)` for `def g(){ print(1); return 3; }`, which the run printed twice)
+	static if(language==silq) effects=mayHaveEffects(e);
+	if(e.getAnnotation()>=pure_&&!consumes&&!readsConsumed()&&!effects){ // (`qfree` in Silq, `pure` in PSI)
 		static if(language==silq) markAssumedAnnotations(e,sc);
 		return e;
 	}
@@ -4115,6 +4117,36 @@ Dependency getDependencyImpl(CallExp ce,Scope sc){
 	return result;
 }
 
+static if(language==silq){
+private int effectAssumptions=0; // (recursive calls that `mayHaveEffects` takes to have no effects while it determines those of their function)
+bool mayHaveEffects(FunctionDef fd){ // (whether a call of `fd` may print or exit, through primitives in its body or in the functions that it calls; calls of function values, e.g., of parameters, are not followed)
+	switch(fd.effects){
+		case 1: return false;
+		case 2: return true;
+		case 3: effectAssumptions++; return false; // (a recursive call: the rest of the body decides)
+		default: break;
+	}
+	if(util.among(isPrimitive(fd),"print","dump","exit")){ fd.effects=2; return true; }
+	if(!fd.body_) return false;
+	auto assumptions=effectAssumptions;
+	fd.effects=3;
+	bool r=mayHaveEffects(fd.body_);
+	fd.effects=r?2:effectAssumptions==assumptions&&fd.isSemCompleted()?1:0; // (not known yet if it assumed that a recursive call has none, or if the analysis of the body is not complete, e.g., during the analysis of a later function that calls it)
+	return r;
+}
+bool mayHaveEffects(Expression e){ // (whether the evaluation of `e` may print or exit, see `mayHaveEffects(FunctionDef)`; the bodies of functions that it defines run where it calls them, and the bodies of closures where they are called, which this does not follow, e.g., the closure that a call with generic arguments returns, as for `print[!𝔹]`: they are taken to run)
+	if(cast(FunctionDef)e) return false;
+	if(auto le=cast(LambdaExp)e) return le.fd&&mayHaveEffects(le.fd); // (also a primitive, e.g., the one that `impl[τ']` returns in `print`)
+	if(auto ce=cast(CallExp)e){
+		auto f=unwrap(ce.e);
+		while(auto fce=cast(CallExp)f) if(fce.isSquare) f=unwrap(fce.e); else break; // (the function of a call with generic arguments, e.g., `print[ℕ]`)
+		if(auto id=cast(Identifier)f) if(auto fd=cast(FunctionDef)id.meaning) if(mayHaveEffects(fd)) return true;
+	}
+	if(auto vfe=cast(VectorForExp)e) if(vfe.fd&&mayHaveEffects(vfe.fd.body_)) return true;
+	foreach(c;e.components) if(c&&mayHaveEffects(c)) return true;
+	return false;
+}
+}
 bool hasOnlyQfreeCalls(Expression e){
 	if(auto ce=cast(CallExp)e){
 		if(auto ft=cast(ProductTy)ce.e.type)
@@ -10967,7 +10999,9 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			switch(id.name){
 				static if(language==silq){
 					case "__show":
-						ce.arg=expressionSemantic(ce.arg,context.nestConst);
+						auto dcontext=context.nestConst;
+						dcontext.diagnostic=true;
+						ce.arg=expressionSemantic(ce.arg,dcontext);
 						if(auto s=ce.arg.asStringConstant()) sc.message(s.get(),ce.loc);
 						else sc.message(text(ce.arg),ce.loc);
 						ce.type=unit;
@@ -11065,6 +11099,7 @@ struct ExpSemContext{
 	Scope typeRoot=null; // (the scope in which the analysis of the enclosing type started)
 	bool condition=false; // (the expression is a condition, see `conditionSemantic`)
 	bool unliftedIndex=false; // (in the index of an erroneous expression without a type, see `expressionSemanticImpl(IndexExp)`)
+	static if(language==silq) bool diagnostic=false; // (in the argument of `__show`, which the analysis prints: string literals are supported there, see `expressionSemanticImpl(LiteralExp)`)
 	bool loweringOfAnalyzed=false; // (the lowering of an analyzed expression, see `ast.lowerings.makeFunctionCall`: the analysis of that expression checked whether it is lifted or tracked it as a temporary, with the dependencies of its scope, which the scope of the lowering may not have, e.g., in the checker or the code generator)
 	static ExpSemContext forType(Scope sc) {
 		return ExpSemContext(sc, ConstResult.yes, InType.yes, InConst.yes, sc);
@@ -11078,6 +11113,7 @@ auto nest(ref ExpSemContext context,ConstResult newConstResult){
 	auto r=expSemContext(context.sc,newConstResult,context.inType,context.inConst);
 	r.typeRoot=context.typeRoot;
 	r.unliftedIndex=context.unliftedIndex;
+	static if(language==silq) r.diagnostic=context.diagnostic;
 	return r;
 }
 auto nestScope(ref ExpSemContext context,Scope sc,ConstResult constResult,InConst inConst=InConst.no){ // (e.g., for a branch of an `if` expression within a type)
@@ -11266,6 +11302,11 @@ Expression expressionSemanticImpl(LiteralExp le,ExpSemContext context){
 		return le;
 	}
 	if(auto v = le.asStringConstant()) {
+		static if(language==silq) if(!context.diagnostic){ // (neither the run nor the code generator has values of type `string`)
+			context.sc.error("string literals not supported yet",le.loc);
+			le.setSemError();
+			return le;
+		}
 		if(!le.type)
 			le.type = stringTy(true);
 		return le;
@@ -14343,6 +14384,7 @@ Expression expressionSemanticImpl(TupleTy ex, ExpSemContext context){
 	if(!ex.isSemError()) {
 		ex.type = typeOfTupleTy(ex.types);
 	}
+	static if(language==silq) if(!context.inType&&!ex.isSemError()) context.sc.pinMentions(ex); // (the value of the type reads the variables that its components mention, also those that the parameter types and result types of function types among them mention, which their analysis as types does not pin, e.g., `n` and `m` in `(𝔹^(n+m)→!𝔹)×𝔹`, see `ProductTy`)
 	return ex;
 }
 
@@ -15061,7 +15103,11 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		fd.ret=bottom;
 		setFtype(fd,true);
 	}
-	if(fd.body_&&!fd.origBody_) fd.origBody_=fd.body_.copy();
+	if(fd.body_&&!fd.origBody_){ // (the copies of the original body that are analyzed copy it again: the original can share the literals, which the analysis of the body only annotates, and whose copies are fresh, e.g., the entries of a large table)
+		Expression.CopyArgs oargs;
+		oargs.mapExp=(Expression e,ref Expression.CopyArgs args)=>cast(LiteralExp)e&&!e.type?e:null;
+		fd.origBody_=fd.body_.copy(oargs);
+	}
 	auto fsc=fd.fscope_;
 	assert(!!fsc,text(fd));
 	assert(fsc.allowsLinear());

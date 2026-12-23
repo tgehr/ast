@@ -622,7 +622,9 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		}
 		nval.type=fe.val.type;
 		nval.loc=fe.val.loc;
-		if(nval.type!=fe.var.type){
+		bool opens=false; // (a value of a union type of which the type of the variable is a member, or which it contains: the definition opens it again, as the definition that the forget follows did, e.g., `w:=g(3,x)` with `g(3,x):⋃[n:!ℕ]. 𝔹^(n+1)`, for which the type of `w` is `𝔹^(n₍₀₎+1)`, with the witness of that opening; the reversal does not have that witness, so a coercion to that type, which it generalizes to `𝔹[]`, would lose the union, which the reversal of the definition packs again)
+		static if(language==silq) opens=cast(UnionTy)nval.type&&fe.var.type&&(isSubtype(fe.var.type,nval.type)||isSubtype(nval.type,fe.var.type));
+		if(nval.type!=fe.var.type&&!opens){
 			nval=new TypeAnnotationExp(nval,fe.var.type,TypeAnnotationType.coercion);
 			nval.type=fe.var.type;
 			nval.loc=fe.val.loc;
@@ -2739,6 +2741,20 @@ FunctionDef classicalSlice(FunctionDef fd){
 		if(!src||!src.isSemCompleted()&&src.sstate!=SemState.passive) return null;
 		bfd=src;
 	}
+	static bool hasBlock(Expression[] s){ // (blocks with scopes of their own, which `mergeCompound` does not merge, e.g., the rest of a body that returns early in a quantum branch, which the analysis continues in a block: such a body has no classical slice, as it returns early)
+		foreach(e;s){
+			if(auto ce=cast(CompoundExp)e){
+				static if(language==silq) if(ce.loweredFrom) continue;
+				if(ce.blscope_||hasBlock(ce.s)) return true;
+			}else if(auto ce=cast(CommaExp)e){
+				if(hasBlock([ce.e1,ce.e2])) return true;
+			}else if(auto ite=cast(IteExp)e){
+				if(ite.then&&hasBlock(ite.then.s)||ite.othw&&hasBlock(ite.othw.s)) return true;
+			}
+		}
+		return false;
+	}
+	if(hasBlock(bfd.body_.s)) return null;
 	auto ss=mergeCompound(bfd.body_.s);
 	auto ret=ss.length?cast(ReturnExp)ss[$-1]:null;
 	if(!ret||ss[0..$-1].any!(s=>!!mayReturn(s))) return null;
