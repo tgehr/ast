@@ -4429,7 +4429,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(c;n.a~n.b) r~=omittedLoopStateTypes(c,before~r);
 			return r;
 		}
-		static if(language==silq) Expression[] mergedTypes(SliceNode n,IteExp ite,Id[Id] names){ // (the recomputed variables that the branches of a recomputed conditional define get the types that the merge of the analysis gives them where these differ from those of the branches: the branches read values from the logs that the analysis knew, e.g., `y` in `if d { n1:=y.length; y:=y coerce 𝔹^n1; }` with `y:𝔹^s` before the conditional, which the merge gives the type `𝔹^s`, as `n1` is `s`, while the merge of the recomputation, where `n1` is a logged value, gives it a type with a new witness)
+		static if(language==silq) Expression[] mergedTypes(SliceNode n,IteExp ite,Id[Id] names,SetX!Id before){ // (the recomputed variables that the branches of a recomputed conditional define get the types that the merge of the analysis gives them where these differ from those of the branches: the branches read values from the logs that the analysis knew, e.g., `y` in `if d { n1:=y.length; y:=y coerce 𝔹^n1; }` with `y:𝔹^s` before the conditional, which the merge gives the type `𝔹^s`, as `n1` is `s`, while the merge of the recomputation, where `n1` is a logged value, gives it a type with a new witness; `before`: the witnesses of the body that the recomputation declares before the conditional, see `declaredWitnesses`)
 			Expression[] r;
 			SetX!Id defined;
 			bool reads=false;
@@ -4441,8 +4441,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			foreach(c;n.a~n.b) collect(c);
 			if(!reads) return r;
-			bool fromBefore(Expression type){ // (not a witness of the body, e.g., of a merge)
-				return type.freeIdentifiers.all!(id=>id.meaning&&!(id.meaning.scope_&&loop.bdy.blscope_&&id.meaning.scope_.isNestedIn(loop.bdy.blscope_)));
+			bool fromBefore(Expression type){ // (not a witness of the body, e.g., of a merge, unless the recomputation declares it before the conditional, e.g., `n₍₂₎` in `𝔹^(n₍₂₎+1)` after `y:=same(y);` with `y:𝔹[]`, which opens the array)
+				return type.freeIdentifiers.all!(id=>id.meaning&&(!(id.meaning.scope_&&loop.bdy.blscope_&&id.meaning.scope_.isNestedIn(loop.bdy.blscope_))||isUnionWitness(id.meaning)&&id.id in before));
 			}
 			foreach(v;sorted(defined)){ // (also the copies of the variables of other classes that the recomputation needs, e.g., of `y` for `z:=dup(y);`)
 				Expression type=null;
@@ -4538,7 +4538,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							nite.erpId=ite.erpId; // (as above)
 						}
 						r~=nite;
-						static if(language==silq) r~=mergedTypes(n,ite,names);
+						static if(language==silq) r~=mergedTypes(n,ite,names,outer);
 						break;
 					}
 					case K.loop:{
