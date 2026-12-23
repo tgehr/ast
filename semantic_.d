@@ -11535,6 +11535,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 			}
 		}
 		classicalForget(fe.var);
+		static if(language==silq) if(!inType&&fe.var.type) holdValue(fe.var,sc,(Expression weak)=>false); // (the value cannot consume the variables that the type of the forgotten value mentions, as the forget converts the value to that type after it evaluates it, e.g., `m` in `forget(z=vector(move(m)+1,false));` with `z:!𝔹^(m+1)`: the forgotten value is held as in a tuple, see `holdValue`, but its type cannot be weakened, as the forget compares the value with it)
 		if(fe.var.type){
 			Expression.CopyArgs cargs={ preserveMeanings: true }; // (the variables mentioned by the type are accessed in this scope)
 			auto nval=mk!TypeAnnotationExp(fe.val.loc,fe.val,fe.var.type.copy(cargs),TypeAnnotationType.coercion);
