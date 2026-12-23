@@ -4630,6 +4630,20 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		if(parametrized(type)) // (the recomputation may express the type in terms of logged values)
 			stmts~=coerced(v,type);
 	}
+	static if(isDoWhile&&language==silq){ // (the other definitions of the body whose types mention the recomputed variables, e.g., `z` for `z:=vector(x.length,0:!𝔹)` with a recomputed `x`: the main loop gives their types witnesses of its own, which the recomputed values do not relate to)
+		Q!(Id,Expression)[] others;
+		foreach(d;loop.exitScope.mergedVars){
+			auto decl=d.mergedInto;
+			if(!decl||!decl.name) continue;
+			auto v=decl.name.id;
+			if(v in liftedNames||v in exitLifted||v in redefinedExits||others.canFind!(o=>o[0]==v)) continue;
+			auto type=typeForDecl(decl);
+			if(!type||!coercible(type)||!type.freeIdentifiers.any!(id=>id.meaning&&id.meaning.name&&(id.meaning.name.id in liftedNames||id.meaning.name.id in exitLifted))) continue;
+			others~=q(v,type);
+		}
+		others.sort!((a,b)=>a[0].str<b[0].str);
+		foreach(o;others) stmts~=coerced(o[0],o[1]);
+	}
 	static if(isDoWhile) foreach(r;replays) if(r[0] in redefinedExits){ // (see `redefinedExits`)
 		Expression value=r[1];
 		if(auto fd=cast(FunctionDef)value){
