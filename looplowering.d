@@ -4423,6 +4423,12 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			return r;
 		}
+		static if(language==silq) Expression[] omittedLoopStateTypes(SliceNode n,Expression[] before){ // (of the loops that an omitted node contains, e.g., in the branches of a conditional whose condition is measured)
+			if(n.kind==K.loop) return entryStateTypes(n,loopBody(n.e),before);
+			Expression[] r;
+			foreach(c;n.a~n.b) r~=omittedLoopStateTypes(c,before~r);
+			return r;
+		}
 		Expression[] emitS(SliceNode[] ns,Id[Id] names,Id[Id]* namesAfter=null){ // (`namesAfter`: the names at the end, e.g., for the reset of a `do`-`while` loop)
 			Expression[] r;
 			names=names.dup;
@@ -4441,7 +4447,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					}else r~=forgetOf(names.get(u,u));
 				}
 				scope(success) foreach(u;sorted(S.dispAfter[n.id])) r~=forgetOf(names.get(u,u));
-				static if(language==silq) if(!S.kept[n.id]&&n.kind==K.loop) r~=entryStateTypes(n,loopBody(n.e),r); // (a nested loop that the recomputation omits weakens the types of the lifted variables as well, see `entryStateTypes`)
+				static if(language==silq) if(!S.kept[n.id]) r~=omittedLoopStateTypes(n,r); // (a nested loop that the recomputation omits weakens the types of the lifted variables as well, see `entryStateTypes`, also within an omitted conditional)
 				if(!S.kept[n.id]) continue;
 				final switch(n.kind){
 					case K.atom:{
