@@ -2638,6 +2638,22 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(u;ainfos[a].consumed) consumedInStm.insert(u);
 				foreach(d;ainfos[a].defs) capturedAway.remove(d);
 				foreach(u;ainfos[a].capturedAway) capturedAway.insert(u);
+				foreach(l;logs) if(l.stm==i&&l.dst==X&&l.rAt==a&&!l.alias_&&!l.access&&l.ite==size_t.max&&l.var!=Id.init&&l.type){ // (a logged value whose type here mentions values that the atom reads from other logs, e.g., the witness `n₍₄₎` of `y:𝔹^n₍₄₎` after `y:=y~vector(1,1:𝔹);`, which the log does not keep, see `carriedType`)
+					auto ty=ainfos[a].types.get(l.var,null);
+					if(!ty||ty==l.type) continue;
+					Id[Id] names;
+					foreach(m;logs) if(m.stm==i&&m.dst==X&&m.rAt==a&&!m.access&&m.ite==size_t.max&&m.var!=Id.init&&m.var!=l.var) names[m.var]=m.tmp; // (also an alias, which reads an earlier entry of the log at the top level, see `addLog`)
+					bool typeVarsKnown=true,mentions=false;
+					ty.freeVarsImpl((Identifier id){
+						if(varName(id) in names) mentions=true;
+						else if(varName(id) in changedInLoop||id.meaning&&id.meaning.scope_&&loop.bdy.blscope_&&id.meaning.scope_.isNestedIn(loop.bdy.blscope_)) typeVarsKnown=false;
+						return 0;
+					});
+					if(!typeVarsKnown||!mentions||!typeExplicitConversion(l.type,ty,TypeAnnotationType.coercion)) continue;
+					auto use=mkId(l.tmp);
+					use.moved=true;
+					emit(define(mkId(l.tmp),mk!TypeAnnotationExp(loc,use,renameVariables(ty.copy(),names),TypeAnnotationType.coercion)));
+				}
 				emit(cp(atoms[a].e));
 			}
 			auto next=atoms.length-atoms.find!(t=>t.stm>i).length; // (the first atom of the next statement)
