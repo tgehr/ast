@@ -14338,7 +14338,7 @@ Expression expressionSemantic(Expression expr,ExpSemContext context){
 			}
 			expr.setSemCompleted();
 		}else expr.constLookup=context.constResult!=ConstResult.no;
-		if(expr.type&&unrealizable(expr.type)){
+		if(expr.type&&!expr.isSemError()&&unrealizable(expr.type)){ // (the type of an erroneous expression can be no type, e.g., a failed annotation with a variable that a `with` body redefines)
 			sc.error(format("instances of type `%s` not realizable (did you mean to use `%s`?)",expr.type,expr.type.getClassical()),expr.loc);
 			expr.setSemForceError();
 		}
