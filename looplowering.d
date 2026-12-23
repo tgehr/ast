@@ -6149,6 +6149,8 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		return finish(stmts);
 	}
 	bool hasEarlyReturns=false;
+	static if(isDoWhile) auto returnsValues=containsValueReturn(loop.bdy)||loop.reset&&containsValueReturn(loop.reset);
+	else auto returnsValues=containsValueReturn(loop.bdy);
 	Expression inj(Expression e,bool isRet){ // TODO: use sum type
 		auto wrap=new VectorExp([e]);
 		wrap.loc=e.loc;
@@ -6189,6 +6191,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	}
 	void adjustEarlyReturns(Expression e){
 		if(auto ret=cast(ReturnExp)e){
+			if(!returnsValues) return; // (the values of all returns diverge, e.g., `(0,)[1]`: the function of the loop does not return them, as the code after the call would not unwrap them, whose type would be empty, as the returned type of the function would be)
 			hasEarlyReturns=true;
 			ret.e=inj(ret.e,true);
 		}else if(auto ce=cast(CompoundExp)e){
@@ -6649,6 +6652,11 @@ Expression[] withoutForgets(Expression[] stms,ref SetX!Id names,bool returning){
 bool containsReturn(Expression e){
 	bool r=false;
 	visitStm(e,(Expression x){ if(cast(ReturnExp)x) r=true; });
+	return r;
+}
+bool containsValueReturn(Expression e){ // (a `return` whose value may not diverge, by the analysis, e.g., not `return (0,)[1];`, whose value has type `⊥`)
+	bool r=false;
+	visitStm(e,(Expression x){ if(auto re=cast(ReturnExp)x) if(!re.e||!re.e.type||!isEmpty(re.e.type)) r=true; });
 	return r;
 }
 // The function of a loop captures the variables from before the loop that the types of its parameters mention and that the
