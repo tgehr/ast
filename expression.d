@@ -2081,6 +2081,7 @@ class SliceExp: Expression{
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		auto sl=cast(SliceExp)rhs;
+		if(!sl) return false;
 		return e.unify(sl.e,subst,meet)&&l.unify(sl.l,subst,meet)&&r.unify(sl.r,subst,meet);
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
