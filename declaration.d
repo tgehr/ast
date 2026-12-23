@@ -230,6 +230,7 @@ class VarDecl: Declaration{
 	}
 	Expression initializer;
 	Expression knownValue; // (see `knownValueOf`)
+	bool knownValuePending; // (`knownValueOf` is computing it, also further up the stack, e.g., through the comparisons of the values of merged versions with facts that mention it, see `ast.expression.knownValuesEqual`)
 	DefineExp definition;
 	Expression typeSource; // (for diagnostics) the loop or assignment that determines the type of the variable, e.g., `x = n/2`
 	VarDecl loweredFrom; // (for diagnostics, and for redefinitions, see `ast.scope_.Scope.keptAtLoopExit`) the variable after the loop in the analysis before the loop was lowered
@@ -246,7 +247,10 @@ Expression knownValueOf(Declaration d){ // (the value that the definition of a c
 		if(!vd) return null;
 		if(vd.knownValue||vd.initializer) return vd.knownValue;
 		if(d in memo) return memo[d];
+		if(vd.knownValuePending) return null; // (unknown while it is computed, as for `memo`)
 		memo[d]=null;
+		vd.knownValuePending=true;
+		scope(exit) vd.knownValuePending=false;
 		Expression r=null;
 		auto source=vd.canonicalSource;
 		if(source !is vd){ // (no path changes it, e.g., in a branch, or after a loop that does not change it)
