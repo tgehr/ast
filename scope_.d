@@ -2350,7 +2350,8 @@ abstract class Scope{
 			auto unreachable=!erroneous&&inUnreachableCode(); // (it does not run: without errors, as the code after it, which does not run either, may use the variables that it cannot forget, e.g., `y` for `assert(false); y:=H(1:𝔹); return 0; measure(y);`)
 			erroneous|=unreachable;
 			auto dropsClassical=!codeAfterStatement&&dropsClassicalAtReturn(); // (the unreachable code after the `return` sees the variables that it does not consume, see `hiddenAfterReturn`)
-			bool dropped(Declaration d){ return dropsClassical&&d.scope_ !is this&&isClassicalValue(d); } // (forgetting it has no effect, while consuming it would split it into the other branches; dropping it does not change what blocks the others)
+			SetX!Declaration kept; // (see `blockedList`)
+			bool dropped(Declaration d){ return dropsClassical&&d.scope_ !is this&&isClassicalValue(d)&&d !in kept; } // (forgetting it has no effect, while consuming it would split it into the other branches; dropping it does not change what blocks the others, unless its type mentions them, see `blockedList`)
 			if(dropsClassical) returnDropped=true;
 			if(dropsClassical&&logSinceNesting&&rnsymtab.isLogging) pending=rnsymtab.liveValues(SymbolProperty.notFixedClassical,rnsymtab.changeLog,SymbolProperty.live); // (the others are classical variables from outside, which are dropped: those of this scope are among its changes)
 			else pending=rnsymtab.liveValues();
@@ -2359,7 +2360,19 @@ abstract class Scope{
 			pending=rnsymtab.liveValues();
 		}
 		SetX!Declaration blockedAtStart; // (forgotten after the live variables whose types mention them, e.g., `n` after `y:=vector(n,0:!𝔹)`)
-		foreach(d;pending) if(!cast(DeadDecl)d&&!d.isSemError()&&!dropped(d)&&typeConstBlocked(d,this)) blockedAtStart.insert(d);
+		Declaration[] blockedList;
+		foreach(d;pending) if(!cast(DeadDecl)d&&!d.isSemError()&&!dropped(d)&&typeConstBlocked(d,this)){ blockedAtStart.insert(d); blockedList~=d; }
+		static if(is(T==ReturnExp)&&language==silq) if(dropsClassical){ // (the classical variables from outside whose types mention them are consumed rather than dropped, as they would block forgetting them, e.g., `z` for `t` in `z:=vector(t.length,0:!𝔹); if c { return (t,z:!𝔹[]); }`, where the value copies `t`)
+			import ast.semantic_: liveTypeDependents;
+			for(size_t i=0;i<blockedList.length;i++){
+				foreach(e;liveTypeDependents(blockedList[i],this)){
+					if(!dropped(e)||rnsymtab.get(e.getId,null) !is e) continue;
+					kept.insert(e);
+					if(!pending.canFind(e)) pending~=e;
+					if(typeConstBlocked(e,this)){ blockedAtStart.insert(e); blockedList~=e; }
+				}
+			}
+		}
 		for(bool deferBlocked=true,firstPass=true;pending.length;firstPass=false){
 			Declaration[] blocked;
 			bool forgot=false;
