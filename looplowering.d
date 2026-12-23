@@ -6532,34 +6532,56 @@ void erpAssignIds(Expression a,Expression b){
 // (variables that a statement consumes, syntactically: forgets, assignments and moves; `other`: those that it consumes
 // otherwise than by plain forgets, `forget(x)`, or defines)
 void consumedNames(Expression e,ref SetX!Id consumed,ref SetX!Id other){
-	void add(Expression x,bool plainForget){
-		if(auto id=cast(Identifier)x){
-			consumed.insert(varName(id));
-			if(!plainForget) other.insert(varName(id));
-		}else if(auto tpl=cast(TupleExp)x) foreach(c;tpl.e) add(c,plainForget);
-		else if(auto vec=cast(VectorExp)x) foreach(c;vec.e) add(c,plainForget);
-		else if(auto tae=cast(TypeAnnotationExp)x) add(tae.e,plainForget);
-		else if(auto idx=cast(IndexExp)x) add(idx.e,false);
-		else if(auto sl=cast(SliceExp)x) add(sl.e,false);
-	}
-	visitStm(e,(Expression x){
-		if(auto fe=cast(ForgetExp)x) add(fe.var,!fe.val);
-		else if(auto ae=cast(AAssignExp)x) add(ae.e1,false);
-		else if(auto de=cast(DefineExp)x){
-			void target(Expression z){ // (the variables that the left-hand side defines, not those that its types read, e.g., `xs` in `(a coerce !ℕ^1) ~ (b coerce !ℕ^(xs.length sub 1)) := dup(xs)`)
-				if(auto id=cast(Identifier)z) other.insert(varName(id));
-				else if(auto tae=cast(TypeAnnotationExp)z) target(tae.e);
-				else if(auto tpl=cast(TupleExp)z) foreach(c;tpl.e) target(c);
-				else if(auto vec=cast(VectorExp)z) foreach(c;vec.e) target(c);
-				else if(auto cat=cast(CatExp)z){ target(cat.e1); target(cat.e2); }
-				else visitStm(z,(Expression y){ if(auto id=cast(Identifier)y) other.insert(varName(id)); });
-			}
-			target(de.e1);
+	void visit(Expression e,FunctionDef closure){ // (`closure`: the outermost closure whose body `e` is in, which consumes the variables from outside that it changes by capturing them, e.g., `s` for `(λ(){ return move(s); })()` or `g:=λ(){ s+=1; return s; };`)
+		bool outside(Identifier id){
+			if(!closure) return true;
+			auto source=id.meaning?id.meaning.canonicalSource:null; // (the versions of a capture in the closure come from it)
+			return source&&source.scope_&&closure.fscope_&&!source.scope_.isNestedIn(closure.fscope_);
 		}
-		else if(auto ce=cast(CallExp)x){
-			if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") add(ce.arg,false);
-		}else if(auto id=cast(Identifier)x) if(id.moved) add(id,false);
-	});
+		void add(Expression x,bool plainForget){
+			if(auto id=cast(Identifier)x){
+				if(!outside(id)) return;
+				consumed.insert(varName(id));
+				if(!plainForget) other.insert(varName(id));
+			}else if(auto tpl=cast(TupleExp)x) foreach(c;tpl.e) add(c,plainForget);
+			else if(auto vec=cast(VectorExp)x) foreach(c;vec.e) add(c,plainForget);
+			else if(auto tae=cast(TypeAnnotationExp)x) add(tae.e,plainForget);
+			else if(auto idx=cast(IndexExp)x) add(idx.e,false);
+			else if(auto sl=cast(SliceExp)x) add(sl.e,false);
+		}
+		visitStm(e,(Expression x){
+			if(auto fe=cast(ForgetExp)x) add(fe.var,!fe.val);
+			else if(auto ae=cast(AAssignExp)x) add(ae.e1,false);
+			else if(auto de=cast(DefineExp)x){
+				void target(Expression z){ // (the variables that the left-hand side defines, not those that its types read, e.g., `xs` in `(a coerce !ℕ^1) ~ (b coerce !ℕ^(xs.length sub 1)) := dup(xs)`)
+					if(auto id=cast(Identifier)z){ if(!closure) other.insert(varName(id)); } // (a definition in a closure defines a variable of the closure)
+					else if(auto tae=cast(TypeAnnotationExp)z) target(tae.e);
+					else if(auto tpl=cast(TupleExp)z) foreach(c;tpl.e) target(c);
+					else if(auto vec=cast(VectorExp)z) foreach(c;vec.e) target(c);
+					else if(auto cat=cast(CatExp)z){ target(cat.e1); target(cat.e2); }
+					else visitStm(z,(Expression y){ if(auto id=cast(Identifier)y) if(outside(id)) other.insert(varName(id)); });
+				}
+				target(de.e1);
+			}
+			else if(auto ce=cast(CallExp)x){
+				if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") add(ce.arg,false);
+			}else if(auto id=cast(Identifier)x){ if(id.moved) add(id,false); }
+			else if(auto we=cast(WithExp)x){
+				if(we.isIndices) foreach(st;we.trans.s) if(auto de=cast(DefineExp)st){ // (the inverse transformation writes the components back, e.g., `t[0] := __tmp` for `t[0]+=1`, which `trans` borrows as `__tmp := t[0]`)
+					import ast.semantic_:unwrap,getIdFromComponent;
+					if(auto id=getIdFromComponent(unwrap(de.e2))) add(id,false);
+				}
+			}else if(cast(LambdaExp)x||cast(FunctionDef)x){
+				auto fd=cast(FunctionDef)x;
+				if(auto le=cast(LambdaExp)x) fd=le.fd;
+				if(!fd) return;
+				import ast.semantic_:closureUpdates;
+				foreach(id;closureUpdates(x)) add(id,false); // (as its code shows, e.g., for a copy that is not analyzed)
+				if(fd.body_&&fd.fscope_) visit(fd.body_,closure?closure:fd);
+			}
+		});
+	}
+	visit(e,null);
 }
 // (`stms` without the plain forgets of the variables `names` that are followed by a `return` on all paths; `returning`:
 // whether the code after `stms` returns)
@@ -6610,9 +6632,10 @@ private void copyChangedCaptures(CompoundExp orig,CompoundExp cpy,ref SetX!Id ca
 		if(auto tae=cast(TypeAnnotationExp)lhs) return targets(tae.e,dg);
 		if(auto id=cast(Identifier)componentRoot(lhs)) dg(id);
 	}
-	static void visitDeep(Expression e,Id v,scope void delegate(Expression) dg){ // (as `visitStm`, also in the nested functions that do not have a parameter called `v`: in their parameter types, return types and bodies)
+	static void visitDeep(Expression e,Id v,scope void delegate(Expression) dg){ // (as `visitStm`, also in the nested functions that do not have a parameter called `v`: in their parameter types, return types and bodies, and in the inverse transformations of `with` statements that write back components, see `WithExp.isIndices`)
 		visitStm(e,(Expression x){
 			dg(x);
+			if(auto we=cast(WithExp)x) if(we.isIndices&&we.itrans) visitDeep(we.itrans,v,dg);
 			FunctionDef fd=cast(FunctionDef)x;
 			if(auto le=cast(LambdaExp)x) fd=le.fd;
 			if(!fd||fd.params.any!(p=>p.name&&p.name.id==v)) return;
@@ -6628,11 +6651,21 @@ private void copyChangedCaptures(CompoundExp orig,CompoundExp cpy,ref SetX!Id ca
 			if(auto de=cast(DefineExp)x) targets(de.e1,&target);
 			else if(auto ae=cast(AAssignExp)x) targets(ae.e1,&target);
 			else if(auto fe=cast(ForgetExp)x) targets(fe.var,&target);
-			else if(auto id=cast(Identifier)x) if(id.moved) target(id);
+			else if(auto id=cast(Identifier)x){ if(id.moved) target(id); }
+			else if(auto we=cast(WithExp)x){ // (the inverse transformation writes back the components that `trans` borrows, e.g., `t[0] := __tmp` for `t[0]+=1`)
+				import ast.semantic_:unwrap,getIdFromComponent;
+				if(we.isIndices) foreach(st;we.trans.s) if(auto de=cast(DefineExp)st) if(auto id=getIdFromComponent(unwrap(de.e2))) target(id);
+			}
 		});
 		if(!r) visitDeep(e,v,(Expression x){ // (also a nested function that consumes it, e.g., `λ()⇒move(m)`, also where its copy is made from the definition, which is not analyzed)
 			if(auto ce=cast(CallExp)x) if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") visitStm(ce.arg,(Expression y){ if(auto id=cast(Identifier)y) target(id); });
 			if(auto id=cast(Identifier)x) if(id.moved) target(id);
+		});
+		if(!r) visitStm(e,(Expression x){ // (or that updates it, e.g., `λ(){ m+=1; return m; }` or `λ(){ t[1]=1; return t; }`, see `consumedNames`)
+			if(!cast(LambdaExp)x&&!cast(FunctionDef)x) return;
+			SetX!Id consumed,other;
+			consumedNames(x,consumed,other);
+			if(v in consumed||v in other) r=true;
 		});
 		return r;
 	}
