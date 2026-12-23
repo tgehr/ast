@@ -4429,6 +4429,38 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			foreach(c;n.a~n.b) r~=omittedLoopStateTypes(c,before~r);
 			return r;
 		}
+		static if(language==silq) Expression[] mergedTypes(SliceNode n,IteExp ite,Id[Id] names){ // (the recomputed variables that the branches of a recomputed conditional define get the types that the merge of the analysis gives them where these differ from those of the branches: the branches read values from the logs that the analysis knew, e.g., `y` in `if d { n1:=y.length; y:=y coerce 𝔹^n1; }` with `y:𝔹^s` before the conditional, which the merge gives the type `𝔹^s`, as `n1` is `s`, while the merge of the recomputation, where `n1` is a logged value, gives it a type with a new witness)
+			Expression[] r;
+			SetX!Id defined;
+			bool reads=false;
+			void collect(SliceNode m){
+				if(!S.kept[m.id]) return;
+				if(S.reads[m.id].length) reads=true;
+				foreach(d;m.defs) defined.insert(d);
+				foreach(c;m.a~m.b) collect(c);
+			}
+			foreach(c;n.a~n.b) collect(c);
+			if(!reads) return r;
+			bool fromBefore(Expression type){ // (not a witness of the body, e.g., of a merge)
+				return type.freeIdentifiers.all!(id=>id.meaning&&!(id.meaning.scope_&&loop.bdy.blscope_&&id.meaning.scope_.isNestedIn(loop.bdy.blscope_)));
+			}
+			foreach(v;sorted(defined)){ // (also the copies of the variables of other classes that the recomputation needs, e.g., of `y` for `z:=dup(y);`)
+				Expression type=null;
+				bool differs=false;
+				foreach(b;[ite.then,ite.othw]) if(b&&b.blscope_) foreach(m;b.blscope_.mergedVars){
+					if(!m.name||m.name.id!=v||!m.mergedInto) continue;
+					auto mtype=typeForDecl(m.mergedInto),btype=typeForDecl(m);
+					if(!mtype||!btype) continue;
+					type=mtype;
+					if(btype!=mtype) differs=true;
+				}
+				if(!type||!differs||type.isClassical()||mentions(type,true)||!fromBefore(type)||type.subexpressions.any!(x=>!!cast(UnionTy)x)) continue;
+				auto use=mkId(names.get(v,v));
+				use.moved=true;
+				r~=define(mkId(names.get(v,v)),setLoc(new TypeAnnotationExp(use,cp(type,names),TypeAnnotationType.coercion)));
+			}
+			return r;
+		}
 		Expression[] emitS(SliceNode[] ns,Id[Id] names,Id[Id]* namesAfter=null){ // (`namesAfter`: the names at the end, e.g., for the reset of a `do`-`while` loop)
 			Expression[] r;
 			names=names.dup;
@@ -4506,6 +4538,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							nite.erpId=ite.erpId; // (as above)
 						}
 						r~=nite;
+						static if(language==silq) r~=mergedTypes(n,ite,names);
 						break;
 					}
 					case K.loop:{
