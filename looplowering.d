@@ -348,6 +348,35 @@ private void restoreShadowedMeanings(T)(Expression e,T loop,ref FixedPointIterSt
 	visit(e,false);
 }
 
+private Expression defaultValue(Expression ty,Location loc){ // (a value of type `ty` for code that does not run, see `splitLoop` and `lowerLoopImpl`)
+	if(!ty) return null;
+	if(isQuantum(ty)&&!ty.isClassical()) return mk!CallExp(loc,mk!Identifier(loc,Id.s!"__dummy"),ty,false,false);
+	if(auto vt=cast(VectorTy)ty){
+		auto e=defaultValue(vt.next,loc);
+		if(!e) return null;
+		auto args=new TupleExp([vt.num.copy(),e]);
+		args.loc=loc;
+		auto r=mk!CallExp(loc,mk!Identifier(loc,Id.s!"vector"),args,false,false);
+		return r;
+	}
+	if(auto tpl=ty.isTupleTy()){
+		Expression[] es;
+		foreach(j;0..tpl.length){
+			auto e=defaultValue(tpl[j],loc);
+			if(!e) return null;
+			es~=e;
+		}
+		auto r=mk!TupleExp(loc,es);
+		return r;
+	}
+	if(cast(ArrayTy)ty){
+		auto r=new VectorExp([]);
+		r.loc=loc;
+		return mk!TypeAnnotationExp(loc,r,ty,TypeAnnotationType.annotation);
+	}
+	if(ty.isClassical()&&(isNumericTy(ty)!=NumericType.none||isFixedIntTy(ty))) return mk!TypeAnnotationExp(loc,LiteralExp.makeInteger(0),ty,TypeAnnotationType.annotation);
+	return null;
+}
 Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFlags flags){
 	static if(is(T==ForExp)){
 		auto range=loop.aggr.isRange;
@@ -2008,35 +2037,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		auto r=mk!CallExp(loc,mkId(Id.s!"__dummy"),ty,false,false);
 		return r;
 	}
-	Expression defaultOf(Expression ty){ // (a value of type `ty` for a path that the original loop does not continue on)
-		if(!ty) return null;
-		if(isQuantum(ty)&&!ty.isClassical()) return dummyOf(ty);
-		if(auto vt=cast(VectorTy)ty){
-			auto e=defaultOf(vt.next);
-			if(!e) return null;
-			auto args=new TupleExp([vt.num.copy(),e]);
-			args.loc=loc;
-			auto r=mk!CallExp(loc,mkId(Id.s!"vector"),args,false,false);
-			return r;
-		}
-		if(auto tpl=ty.isTupleTy()){
-			Expression[] es;
-			foreach(j;0..tpl.length){
-				auto e=defaultOf(tpl[j]);
-				if(!e) return null;
-				es~=e;
-			}
-			auto r=mk!TupleExp(loc,es);
-			return r;
-		}
-		if(cast(ArrayTy)ty){
-			auto r=new VectorExp([]);
-			r.loc=loc;
-			return annot(r,ty);
-		}
-		if(ty.isClassical()&&(isNumericTy(ty)!=NumericType.none||isFixedIntTy(ty))) return annot(LiteralExp.makeInteger(0),ty);
-		return null;
-	}
+	Expression defaultOf(Expression ty){ return defaultValue(ty,loc); } // (a value of type `ty` for a path that the original loop does not continue on)
 	Expression dupOf(Expression e){
 		auto r=mk!CallExp(loc,mkId(Id.s!"dup"),e,false,false);
 		return r;
@@ -5364,12 +5365,16 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	if(result.isSemError()) sc.note("loop not yet supported by loop lowering pass",result.loc);
 	return result;
 }
+private bool isLetBody(Scope sc){ // (the statements of a `let` expression, whose value follows them)
+	auto bs=cast(BlockScope)sc;
+	return bs&&bs.isLetBody;
+}
 Expression lowerLoop(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags,scope Declaration[] constForgets)in{
 	assert(loop.isSemCompleted());
 }do{
-	static if(language==silq){ // (the code after a loop that does not exit normally is dropped, see `restoreBeforeLoop`)
+	static if(language==silq){ // (the code after a loop that does not exit normally is dropped, see `restoreBeforeLoop`; not in the body of a `let` expression, whose value comes after it, see `lowerLoopImpl`)
 		auto restriction=sc.loopContinuation.restriction,resetConst=sc.loopContinuation.resetConst;
-		if(auto stms=isEmpty(loop)?sc.loopContinuation.take(loop):null)
+		if(auto stms=isEmpty(loop)&&!isLetBody(sc)?sc.loopContinuation.take(loop):null)
 			state.unreachable=new UnreachableCode(stms,constForgets.dup,restriction,resetConst,flags);
 	}
 	auto firstFresh=freshNameCount();
@@ -6469,7 +6474,17 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		if(loopContainsReturn(loop)){
 			auto fret=mk!ReturnExp(loop.loc,ce2);
 			stmts~=fret;
-		}else stmts~=ce2; // (the call does not return either, so it does not consume the other variables)
+		}else{
+			stmts~=ce2; // (the call does not return either, so it does not consume the other variables)
+			static if(language==silq) if(auto bs=cast(BlockScope)sc) if(bs.isLetBody&&bs.letExp){ // (the code after the loop in the body of a `let` expression and its value do not run either, but the lowering cannot drop the value: the variables that the call consumes and that they mention are defined again, by values of their types after the loop, e.g., `a` in `let { a:=n; while true { a+=1; } } in a`)
+				SetX!Id mentioned;
+				void mention(Expression e){ visitStm(e,(Expression x){ if(auto id=cast(Identifier)x) mentioned.insert(varName(id)); }); }
+				mention(bs.letExp.e);
+				if(sc.loopContinuation.target is loop) foreach(st;sc.loopContinuation.stms) mention(st);
+				foreach(p;movedParams) if(p[1].name&&p[1].name.id in mentioned) if(auto value=defaultValue(p[2].copy(cargsDefault),loop.loc))
+					stmts~=mk!DefineExp(loop.loc,mk!Identifier(p[1].loc,p[1].name.id),value);
+			}
+		}
 	}else if(defTpl.e.length||replaysAfter){
 		defineLocals(stmts,ce2);
 	}else{
