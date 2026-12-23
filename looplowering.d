@@ -6508,7 +6508,17 @@ void consumedNames(Expression e,ref SetX!Id consumed,ref SetX!Id other){
 	visitStm(e,(Expression x){
 		if(auto fe=cast(ForgetExp)x) add(fe.var,!fe.val);
 		else if(auto ae=cast(AAssignExp)x) add(ae.e1,false);
-		else if(auto de=cast(DefineExp)x) visitStm(de.e1,(Expression y){ if(auto id=cast(Identifier)y) other.insert(varName(id)); });
+		else if(auto de=cast(DefineExp)x){
+			void target(Expression z){ // (the variables that the left-hand side defines, not those that its types read, e.g., `xs` in `(a coerce !ℕ^1) ~ (b coerce !ℕ^(xs.length sub 1)) := dup(xs)`)
+				if(auto id=cast(Identifier)z) other.insert(varName(id));
+				else if(auto tae=cast(TypeAnnotationExp)z) target(tae.e);
+				else if(auto tpl=cast(TupleExp)z) foreach(c;tpl.e) target(c);
+				else if(auto vec=cast(VectorExp)z) foreach(c;vec.e) target(c);
+				else if(auto cat=cast(CatExp)z){ target(cat.e1); target(cat.e2); }
+				else visitStm(z,(Expression y){ if(auto id=cast(Identifier)y) other.insert(varName(id)); });
+			}
+			target(de.e1);
+		}
 		else if(auto ce=cast(CallExp)x){
 			if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") add(ce.arg,false);
 		}else if(auto id=cast(Identifier)x) if(id.moved) add(id,false);
