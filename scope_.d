@@ -2481,7 +2481,7 @@ abstract class Scope{
 	bool codeAfterStatement=false; // (other statements follow the statement that is being analyzed in this scope, see `compoundExpSemantic`)
 	final bool returnEndsBranch(){ return !codeAfterStatement&&dropsClassicalAtReturn(); } // (a `return` here ends a branch outside of loops and other nested scopes)
 	final bool hiddenAfterReturn(Declaration d){
-		return returnDropped&&d.scope_&&d.scope_ !is this&&d.scope_.getFunction() is getFunction()&&isClassicalValue(d);
+		return returnDropped&&!d.revealedAfterReturn&&d.scope_&&d.scope_ !is this&&d.scope_.getFunction() is getFunction()&&isClassicalValue(d);
 	}
 	private bool dropsClassicalAtReturn(){ // (a `return` in a branch outside of loops and other nested scopes: the branch diverges)
 		for(Scope s=this;;){

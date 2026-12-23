@@ -1266,30 +1266,38 @@ FunctionDef reverseFunction(FunctionDef fd)in{
 	if(fd.reversed) return fd.reversed;
 	auto sc=fd.scope_, ft=fd.ftype;
 	auto asc=sc;
-	static if(language==silq){ // (the function is defined before a `return` of its scope, which hides the classical variables from outside from the code after it, see `Scope.hiddenAfterReturn`, while the run reverses it later, e.g., `s` in `def g(φ:𝔹)mfree{ if s==2 { φ:=X(φ); } return φ; } φ:=reverse(g)(φ); return measure(φ);` in a branch next to one that aborts)
-		Scope[] dropped;
-		for(Scope c=sc;c;c=c.parentScope()) if(c.returnDropped){ c.returnDropped=false; dropped~=c; }
-		scope(exit) foreach(c;dropped) c.returnDropped=true;
+	static if(language==silq){ // (the function is defined before a `return` of its scope, which hides the classical variables from outside from the code after it, see `Scope.hiddenAfterReturn`, while the run reverses it later, e.g., `s` in `def g(φ:𝔹)mfree{ if s==2 { φ:=X(φ); } return φ; } φ:=reverse(g)(φ); return measure(φ);` in a branch next to one that aborts: its captures are visible to the analysis of the reversed body, but no other hidden variables, e.g., not the version of `s` that the code after a conditional continues from a branch that consumes `s` and aborts, while the other branch defines `g` with its own version of `s`, see `ast.semantic_.continueAbortingBranches`)
+		foreach(meaning;fd.capturedDecls) if(meaning) meaning.revealedAfterReturn=true;
+		scope(exit) foreach(meaning;fd.capturedDecls) if(meaning) meaning.revealedAfterReturn=false;
+	}
+	static void keepName(Scope scope_,Declaration decl,Identifier prev){ // (the context of the closure holds its captures by their names, which the reversed function keeps: the insertion renames a capture whose name a variable of an enclosing scope has, e.g., the version of `s` of a branch whose sibling consumes `s` and aborts, which the code after the conditional continues as another version of `s`, see `ast.semantic_.continueAbortingBranches`)
+		if(!prev||!decl.rename||decl.rename.id==prev.id||decl.scope_ !is scope_||scope_.rnsymtab.get(prev.id,null)) return;
+		scope_.symtabRemove(decl);
+		decl.rename=prev;
+		scope_.symtabInsert(decl);
 	}
 	foreach(meaning;fd.capturedDecls){ // TODO: this is a bit hacky
 		if(meaning&&meaning.scope_&&meaning.scope_.canInsert(meaning.name.id)){
-			auto scope_=meaning.scope_;
+			auto scope_=meaning.scope_,prev=meaning.rename;
 			meaning.scope_=null;
 			meaning.rename=null;
 			scope_.clearConsumed(); // TODO: get rid of this
 			if(!scope_.insert(meaning,true))
 				fd.setSemError();
+			else keepName(scope_,meaning,prev);
 		}
 	}
 	void resurrect(Declaration decl){ // TODO: this is a bit hacky
 		if(!decl||!decl.name||!decl.name.id) return;
 		auto scope_=decl.scope_;
 		if(!scope_||!scope_.canInsert(decl.name.id)) return;
+		auto prev=decl.rename;
 		decl.scope_=null;
 		decl.rename=null;
 		scope_.clearConsumed(); // TODO: get rid of this
 		if(!scope_.insert(decl,true))
 			fd.setSemError();
+		else keepName(scope_,decl,prev);
 	}
 	resurrect(fd);
 	for(auto c=sc;c;c=c.parentScope())

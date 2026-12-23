@@ -78,6 +78,7 @@ abstract class Declaration: Expression{
 	// semantic information
 	Scope scope_;
 	Identifier rename=null;
+	bool revealedAfterReturn=false; // (a capture of a function that the run reverses: visible to the analysis of the reversed body also where a `return` hides the classical variables from outside, see `Scope.hiddenAfterReturn`, `ast.reverse.reverseFunction`)
 	Declaration splitFrom=null;
 	Declaration[] splitInto=[];
 	Declaration[] mergedFrom=[];
