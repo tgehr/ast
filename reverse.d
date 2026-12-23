@@ -3743,6 +3743,7 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 		foreach(e;middle) foreach(id;definedIdentifiers(e)) if(checked.canFind(nameOf(id))){
 			id.implicitDup=true;
 			id.byRef=false; // (a read, as in `lowerDefine`)
+			id.moved=false; // (the classical value is checked, it remains available, as in `lowerDefine`, e.g., `m` of `(x,move(m)):=…` in the reversal of `return (x,move(m));`)
 		}
 		auto undone=new bool[](statements.length); // (the reversal of an earlier statement reads the version before the change, also that of an update that is reversed itself)
 		for(bool more=true;more;){
