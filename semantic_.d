@@ -1601,9 +1601,7 @@ Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression wh
 		foreach(id;e.freeVars) if(id.meaning) foreach(c;whole.freeVars) if(consuming(c)&&c.meaning.canonicalSource is id.meaning.canonicalSource) return true;
 		return false;
 	}
-	bool effects=false; // (a part whose evaluation may print or exit is opened as well, as the evaluation of a type that mentions it would repeat that, e.g., `g()` in `vector(g(),0:!𝔹)` for `def g(){ print(1); return 3; }`, which the run printed twice)
-	static if(language==silq) effects=mayHaveEffects(e);
-	if(e.getAnnotation()>=pure_&&!consumes&&!readsConsumed()&&!effects){ // (`qfree` in Silq, `pure` in PSI)
+	if(e.getAnnotation()>=pure_&&!consumes&&!readsConsumed()){ // (`qfree` in Silq, `pure` in PSI)
 		static if(language==silq) markAssumedAnnotations(e,sc);
 		return e;
 	}
@@ -4117,36 +4115,6 @@ Dependency getDependencyImpl(CallExp ce,Scope sc){
 	return result;
 }
 
-static if(language==silq){
-private int effectAssumptions=0; // (recursive calls that `mayHaveEffects` takes to have no effects while it determines those of their function)
-bool mayHaveEffects(FunctionDef fd){ // (whether a call of `fd` may print or exit, through primitives in its body or in the functions that it calls; calls of function values, e.g., of parameters, are not followed)
-	switch(fd.effects){
-		case 1: return false;
-		case 2: return true;
-		case 3: effectAssumptions++; return false; // (a recursive call: the rest of the body decides)
-		default: break;
-	}
-	if(util.among(isPrimitive(fd),"print","dump","exit")){ fd.effects=2; return true; }
-	if(!fd.body_) return false;
-	auto assumptions=effectAssumptions;
-	fd.effects=3;
-	bool r=mayHaveEffects(fd.body_);
-	fd.effects=r?2:effectAssumptions==assumptions&&fd.isSemCompleted()?1:0; // (not known yet if it assumed that a recursive call has none, or if the analysis of the body is not complete, e.g., during the analysis of a later function that calls it)
-	return r;
-}
-bool mayHaveEffects(Expression e){ // (whether the evaluation of `e` may print or exit, see `mayHaveEffects(FunctionDef)`; the bodies of functions that it defines run where it calls them, and the bodies of closures where they are called, which this does not follow, e.g., the closure that a call with generic arguments returns, as for `print[!𝔹]`: they are taken to run)
-	if(cast(FunctionDef)e) return false;
-	if(auto le=cast(LambdaExp)e) return le.fd&&mayHaveEffects(le.fd); // (also a primitive, e.g., the one that `impl[τ']` returns in `print`)
-	if(auto ce=cast(CallExp)e){
-		auto f=unwrap(ce.e);
-		while(auto fce=cast(CallExp)f) if(fce.isSquare) f=unwrap(fce.e); else break; // (the function of a call with generic arguments, e.g., `print[ℕ]`)
-		if(auto id=cast(Identifier)f) if(auto fd=cast(FunctionDef)id.meaning) if(mayHaveEffects(fd)) return true;
-	}
-	if(auto vfe=cast(VectorForExp)e) if(vfe.fd&&mayHaveEffects(vfe.fd.body_)) return true;
-	foreach(c;e.components) if(c&&mayHaveEffects(c)) return true;
-	return false;
-}
-}
 bool hasOnlyQfreeCalls(Expression e){
 	if(auto ce=cast(CallExp)e){
 		if(auto ft=cast(ProductTy)ce.e.type)
@@ -12011,6 +11979,14 @@ void markTypeCopy(Expression e){ // (a copy of an analyzed type with its meaning
 	foreach(id;e.freeIdentifiers) id.typeCopy=true;
 }
 static if(language==silq)
+bool readsLengthOfValue(Expression e,Expression type,VectorTy vt,ExpSemContext context){ // (whether `e.length`, for `e` of the vector type `type`, which is `vt`, reads the length of the value of `e` instead of being the length in the type, as that calls functions that `e` does not, e.g., `a.length` for `a:=vector(f())`, of type `!ℕ^(f()[0])`: the length in the type would call `f` again; the evaluation of `e.length` still folds it to the length in the type, see `FieldExp.evalImpl`, so that it is equal to it, also in the types that mention it; not in a type, and not for a quantum vector, as the length of its value would be a use of it, see `lengthWithoutUse`)
+	static bool callsFunctions(Expression e){
+		foreach(x;e.subexpressions) if(auto ce=cast(CallExp)x) if(!isType(ce)) return true;
+		return false;
+	}
+	return !context.inType&&type&&type.isClassical()&&callsFunctions(vt.num)&&!callsFunctions(e);
+}
+static if(language==silq)
 Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` for a variable `x` of a vector type is the length in its type, which the analysis analyzes as if the program had written it there: it is not a use of `x`, e.g., `n` for `q.length` with `q:𝔹^n`, which then does not keep `q` alive, also in a type, e.g., of a parameter of a closure, which then does not capture `q`)
 	if(fe.f.name!="length") return null;
 	auto id=cast(Identifier)fe.e;
@@ -12025,6 +12001,7 @@ Expression lengthWithoutUse(FieldExp fe,ExpSemContext context){ // (`x.length` f
 	auto ty=vd?typeForDecl(vd):null;
 	auto vt=ty?cast(VectorTy)unfoldTypeVariable(ty):null;
 	if(!vt||mentionsMergeWitnesses(vt.num)) return null; // (see below)
+	if(readsLengthOfValue(fe.e,ty,vt,context)) return null; // (a use of `x`, see below)
 	Expression.CopyArgs cargs={ preserveMeanings: true }; // (as below)
 	auto len=vt.num.copy(cargs);
 	markTypeCopy(len);
@@ -12089,6 +12066,7 @@ Expression expressionSemanticImpl(FieldExp fe,ExpSemContext context){
 			auto ety=unfoldTypeVariable(fe.e.type); // (the structure of the value of a type variable)
 			if(auto vt=cast(VectorTy)ety){
 				if(mentionsMergeWitnesses(vt.num)) return r; // (the copies of the analyzed code declare the witness of a merge, or its version after a conditional whose other branch returns, only where they merge the value, e.g., `y` before `s+=y.length` in a loop body that the removal of loops copies: the evaluation folds the length, see `FieldExp.evalImpl`)
+				static if(language==silq) if(readsLengthOfValue(fe.e,fe.e.type,vt,context)) return r;
 				if(isArrayLengthView(fe.e)) return arrayLength(cast(Identifier)fe.e,sc,fe.loc);
 				Expression.CopyArgs cargs={ preserveMeanings: true };
 				auto len=vt.num.copy(cargs);

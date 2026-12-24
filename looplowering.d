@@ -653,7 +653,19 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}else if(auto ae=cast(AAssignExp)x){
 				Expression lhs=componentRoot(ae.e1);
 				if(auto id=cast(Identifier)lhs) strongDef(vname(id));
-				else addDefs(ae.e1,false);
+				else{
+					addDefs(ae.e1,false);
+					static if(language==silq) foreach(r;ae.replacements) if(r.previous&&r.previous.name) if(auto t=typeForDecl(r.previous)) if(!t.isClassical()){ // (the assignment consumes the previous versions of the quantum variables of the tuple, which it forgets, as for an assignment of a single variable, whose identifier the visit counts as a use below: the part of the split with the assignment keeps the definitions of those versions, e.g., `twice:=false:𝔹;` before `(n,twice)=clickedTwice(n,k,…);`, see `sliceLoop` for the slices)
+						visitStm(ae.e1,(Expression y){
+							auto id=cast(Identifier)y;
+							if(!id||id.constLookup||varName(id)!=r.previous.name.id) return;
+							auto n=vname(id);
+							info.uses.insert(n);
+							info.nonConst.insert(n);
+							info.consumed.insert(n);
+						});
+					}
+				}
 			}else if(auto ce=cast(CallExp)x){
 				if(auto ft=cast(FunTy)ce.e.type)
 					if(!ft.isSquare&&ft.annotation<Annotation.qfree) info.nonQfree=true;
@@ -6037,6 +6049,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		}
 		sort!((a,b)=>a[0].id.str<b[0].id.str)(exitLocals);
 		Q!(Id,Expression,Expression)[] strongerExits; // (parameters that the body defines with a stronger type: name, type, type in the result of the function)
+		static if(language==silq) Expression[] exitLengthDefs; // (definitions before the return at the exit of the lengths of vectors that are witnesses that merges of the body declare, which the function returns instead of the witnesses: the copy of the body in the function may not declare such a witness, where its analysis finds the lengths in the branches equal, e.g., `n₍₉₈₎` for `q:𝔹^n₍₉₈₎` after `if c { } else { q:=q:𝔹[]; }` in the recomputation of a sliced loop, where the decay in the second branch, for the update of a variable whose value the recomputation reads from the log, keeps the length of the first)
 		if(auto xsc=loop.exitScope) foreach(d;xsc.mergedVars){
 			auto name=d.mergedInto.name;
 			if(!name||name.id in replayedParams) continue;
@@ -6086,8 +6099,32 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			r=new TypeAnnotationExp(id,s.front[2].copy(cargsDefault),weakeningAnnotation(s.front[1],s.front[2]));
 			r.loc=id.loc;
 		}
+		static if(language==silq) Expression mergeWitnessLength(Id w){ // (the length of a vector at the exit that `w` is, if `w` is a witness that a merge of the body declares, see `exitLengthDefs`)
+			auto xsc=loop.exitScope;
+			if(!xsc) return null;
+			bool isMergeWitness(Declaration d){
+				if(!d.mergedInto||!d.mergedInto.name||d.mergedInto.name.id!=w||!isUnionWitness(d.mergedInto)) return false;
+				foreach(x;chain(only(d),d.derivedSequence)) if(auto vd=cast(VarDecl)x) if(vd.mergeWitness) return true;
+				return false;
+			}
+			if(!xsc.mergedVars.any!(d=>isMergeWitness(d))) return null;
+			bool isW(Expression n){
+				auto id=cast(Identifier)n;
+				return id&&(id.meaning&&id.meaning.name?id.meaning.name.id:id.id)==w;
+			}
+			Id var=Id.init;
+			foreach(x;strongerExits) if(auto vt=cast(VectorTy)x[1]) if(isW(vt.num)){ var=x[0]; break; }
+			if(var==Id.init) foreach(x;exitLocals) if(x[0].id!=w) if(auto vt=cast(VectorTy)x[1]) if(isW(vt.num)){ var=x[0].id; break; }
+			if(var==Id.init) return null;
+			return mk!FieldExp(loop.loc,mk!Identifier(loop.loc,var),new Identifier(Id.s!"length"));
+		}
 		foreach(e;exitLocals){ // (types mentioning local values of the function are weakened, see `exitCoercions`)
 			Expression r=e[0].copy(cargsDefault);
+			static if(language==silq) if(!continuation) if(auto len=mergeWitnessLength(e[0].id)){ // (a witness that a merge of the body declares for the length of a vector at the exit is returned as that length, which the function computes before the return, see `exitLengthDefs`)
+				auto t=mk!Identifier(e[0].loc,freshName());
+				exitLengthDefs~=mk!DefineExp(e[0].loc,t,len);
+				r=t.copy(cargsDefault);
+			}
 			if(e[2] !is e[1]) r=new TypeAnnotationExp(r,e[2].copy(cargsDefault),weakeningAnnotation(e[1],e[2]));
 			r.loc=e[0].loc;
 			returnTpl.e~=r;
@@ -6506,6 +6543,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 					Expression retexp=returnTpl;
 					if(hasEarlyReturns) retexp=inj(retexp,false);
 					exit=[at(new ReturnExp(retexp))];
+					static if(language==silq) exit=exitLengthDefs~exit;
 				}
 				auto ite=at(new IteExp(ncond,at(new CompoundExp([])),at(new CompoundExp(exit))));
 				nbdy.s~=[cast(Expression)ite]~nrst.s~next;
@@ -6798,7 +6836,15 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	}
 	static if(isDoWhile) bool replaysAfter=!!replays.length; // (definitions of the body that are available after the loop, which the call does not return, e.g., `y:=dup(x)` in `do{ y:=dup(x); }while c<3;`)
 	else enum replaysAfter=false;
-	static if(language==silq) if(continuation||hasEarlyReturns||isInfinite||!defTpl.e.length&&!replaysAfter) stmts~=consumedMentionWeakenings(); // (the call does not define the variables that it consumes, see `defineLocals`)
+	static if(language==silq) bool definesConsumedMentions(){ // (whether the definition of the results of the call defines the variables that it consumes that the types of the `const` arguments that the loop does not change mention, so that it decays those types first, see `consumedMentionWeakenings`; not a variable whose result the call defines as a temporary, e.g., `t` in `do{ k+=1; t[0]=1; w:=dup(z); forget(w); }while k<2;` with `z:𝔹^t[0]`, whose stronger type after the loop the definition after the call coerces back, see `strongerExits`)
+		bool defined(Id name){ return defTpl.e.any!((d){ auto id=cast(Identifier)d; return id&&id.id==name; }); }
+		foreach(p;constParams.filter!(p=>!p[3])){
+			auto type=state.origStateSnapshot.typeOf(p[0]);
+			if(type) foreach(id;type.freeIdentifiers) if(id.meaning) foreach(o;movedParams) if(o[0]==id.meaning.getId&&!defined(o[0])) return false;
+		}
+		return true;
+	}
+	static if(language==silq) if(continuation||hasEarlyReturns||isInfinite||!defTpl.e.length&&!replaysAfter||!definesConsumedMentions()) stmts~=consumedMentionWeakenings(); // (the call does not define the variables that it consumes, see `defineLocals`)
 	if(continuation){
 		auto fret=mk!ReturnExp(loop.loc,ce2);
 		stmts~=fret;

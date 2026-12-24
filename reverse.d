@@ -629,7 +629,18 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			nval.type=fe.var.type;
 			nval.loc=fe.val.loc;
 		}
-		auto def=lowerDefine!(flags&~LowerDefineFlags.reverseMode)(fe.var,nval,loc,sc,unchecked,noImplicitDup,defer);
+		Expression var=fe.var;
+		static if(language==silq) if(opens) if(auto id=cast(Identifier)fe.var) if(id.byRef){ // (the variable of an implicit forget refers to the declaration that it forgets, see `ast.lastuse`, which keeps its type: the definition defines the variable anew, from a value that it opens)
+			auto nid=new Identifier(id.id);
+			nid.loc=id.loc;
+			var=nid;
+		}
+		auto def=lowerDefine!(flags&~LowerDefineFlags.reverseMode)(var,nval,loc,sc,unchecked,noImplicitDup,defer);
+		static if(language==silq) if(opens) if(auto names=reopenedWitnessNames(fe.var.type,cast(UnionTy)nval.type)){ // (the definition declares the witnesses of its opening under the names of those of the definition that the forget follows, which the reversed code mentions, e.g., `n₍₀₎` in `w[n₍₀₎+1-1]`, the analyzed `w[w.length-1]`, see `ast.semantic_.lengthWithoutUse`)
+			auto de=cast(DefineExp)def;
+			if(!de) if(auto ce=cast(CompoundExp)def) foreach(st;ce.s) if(auto cde=cast(DefineExp)st) if(auto id=cast(Identifier)cde.e1) if(auto vid=cast(Identifier)fe.var) if(id.id==vid.id){ de=cde; break; }
+			if(de&&!de.witnessNames.length) de.witnessNames=names;
+		}
 		auto arhs=rhs;
 		if(orhs.type!=unit){
 			arhs=new TypeAnnotationExp(arhs,unit,TypeAnnotationType.annotation);
@@ -1216,6 +1227,20 @@ private bool hasLoop(Expression e){
 	return false;
 }
 
+static if(language==silq)
+Id[] reopenedWitnessNames(Expression vtype,UnionTy ut){ // (the names of the witnesses of the opening of a value of the union type `ut` that gave a variable its type `vtype`, layer by layer, e.g., `n₍₀₎` for `𝔹^(n₍₀₎+1)` and `⋃[n:!ℕ]. 𝔹^(n+1)`; null if they are not all witnesses of unions)
+	Id[] names;
+	Expression cur=ut;
+	while(auto u=cast(UnionTy)cur){
+		UnionTy relabeled;
+		auto w=unionWitness(vtype,u,relabeled);
+		auto id=cast(Identifier)w;
+		if(!id||!id.meaning||!isUnionWitness(id.meaning)||!relabeled) return null;
+		names~=id.meaning.getId;
+		cur=relabeled.name?relabeled.cod.substitute(relabeled.name,w):relabeled.cod;
+	}
+	return names;
+}
 static if(language==silq)
 private void eliminateLocalWitnesses(Expression e,Scope sc){ // (the types in the reversed statements of a function that mention witnesses of unions that the function opens, e.g., `𝔹^n₍₀₎` for the reversal of `[]:=ys` after `ys:=ys:𝔹[]`: the reversal runs before the definitions that declare them, so they become the types that do not mention them, e.g., `𝔹[]`, as for `eliminateVariables`; `sc`: the scope of the function, where the witnesses of enclosing functions are available)
 	bool local(Identifier id){
