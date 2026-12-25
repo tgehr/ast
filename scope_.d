@@ -5711,6 +5711,7 @@ class BlockScope: NestedScope{
 	CompoundExp block; // (its statements, see `continuesToNextIteration`)
 	CompoundExp[] outerForgetBlocks; // (of a reset: the blocks from the forgets of variables from outside the loop to the reset, see `statementSemanticImpl(DoWhileExp)`)
 	bool restrictOuterForgets=false; // (of a reset, see `tryUncomputeTypeDependents`)
+	BlockScope firstIteration=null; // (of the analysis of the body of a loop: the scope of the first iteration, see `ast.declaration.loopWithBody`)
 	bool supersededIteration=false; // (of an iteration of the analysis of a loop body before the last one, see `LastUse.fromDiscardedAnalysis`)
 	bool isBranch=false; // (of a conditional, see `LastUses.dependencyAtSplit`)
 	Expression conditional; // (of a branch, for diagnostics, see `cancelDup`)
@@ -5741,6 +5742,8 @@ class BlockScope: NestedScope{
 	SetX!Id loopChanged; // (of the body of a loop and of its entry scope: the names of the variables that the loop may change, see `ast.semantic_.loopChangedNames`, whose facts from outside of the loop do not hold in it, as its body sees the versions that it changes as those from before the loop, see `visibleFacts`)
 	bool loopFinalPass=false;
 	bool speculative=false,cutShort=false;
+	bool skipsNeverTaken=false,skippedNeverTaken=false,dropsNeverTaken=false; // (an iteration of the analysis of a loop body that can skip, or has skipped, branches that cannot run in it, see `ast.semantic_.skipNeverTaken`; one after those that analyze all branches, see `ast.semantic_.LoopIterations`)
+	bool neverTaken=false; // (it has branches that cannot run in it, which it did not skip)
 	bool loopDeferredSpecificityCheck=false;
 	override @property bool inferenceMode(){
 		if(isLoopBody && !loopFinalPass) return true;

@@ -193,12 +193,26 @@ private bool isSubtypeShallow(Expression lhs,Expression rhs,EqualityContext* ctx
 	return lhs.isSubtypeImpl(rhs,ctx);
 }
 
+bool mentionsNegative(Expression type){ // (a difference in a size of `type` that is negative by the known values: only code that does not run can have such a type, see `ast.semantic_.contradicted`, and code that runs cannot evaluate it, so that a merge takes the type of the other branch, e.g., `𝔹^1` and not `𝔹^((1-2)+2)`)
+	foreach(x;type.subexpressions){
+		Expression e1=null,e2=null;
+		if(auto se=cast(SubExp)x){ if(se.type&&isSubtype(se.type,ℕt(true))) e1=se.e1,e2=se.e2; }
+		else if(auto nse=cast(NSubExp)x) e1=nse.e1,e2=nse.e2;
+		else if(auto tae=cast(TypeAnnotationExp)x){ // (its evaluated form, `-1 coerce !ℕ`)
+			if(tae.type&&isSubtype(tae.type,ℕt(true))) if(auto c=tae.e.asIntegerConstant()) if(c.get()<0) return true;
+		}
+		if(!e1) continue;
+		auto a=knownForm(e1,null).eval().asIntegerConstant(),b=knownForm(e2,null).eval().asIntegerConstant();
+		if(a&&b&&a.get()<b.get()) return true;
+	}
+	return false;
+}
 private bool combiningTypes=false; // (no witnesses that are `0` without need, as for `⋃[a:!ℕ]. 𝔹^(n+a)` and `⋃[a:!ℕ][b:!ℕ][c:!ℕ]. 𝔹^(n+a+b·c)`, whose join has fewer witnesses: otherwise, the types of a loop could get more of them with each iteration of the analysis, see `BinaryExp.unifySum`)
 Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext* here=null,bool allowQNumeric=false){ // TODO: more general solution // TODO: ⊤/⊥? (`here`: the types are at the same point, where the values in them compare also by the known values of the variables that they mention and the facts, e.g., the lengths of vectors, see `ast.expression.knownValuesEqual`; otherwise by the laws of arithmetic alone, as for merges, where those of the branches do not hold, see `sameLengths`)
 	if(!lhs||!rhs) return null;
 	if(isEmpty(lhs)) return meet?lhs:rhs;
 	if(isEmpty(rhs)) return meet?rhs:lhs;
-	if(lhs == rhs) return lhs;
+	if(lhs == rhs) return !meet&&lhs !is rhs&&mentionsNegative(lhs)?rhs:lhs;
 	auto combining=combiningTypes;
 	combiningTypes=true;
 	scope(exit) combiningTypes=combining;
@@ -653,6 +667,7 @@ class ArrayTy: Type{
 			if(combinedNext) return arrayTy(combinedNext);
 		}
 		if(auto rvec=cast(VectorTy)r){
+			if(!meet&&isZero(rvec.num)) return this; // (as for subtyping, e.g., `!𝔹[]` with `𝔹^0`)
 			auto nnext=combineTypes(next,rvec.next,meet,here);
 			if(nnext){
 				if(meet) return vectorTy(nnext,rvec.num);
@@ -792,6 +807,7 @@ class VectorTy: Type, ITupleTy{
 	}
 	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
 		if(auto rarr=cast(ArrayTy)r){
+			if(!meet&&isZero(num)) return rarr;
 			auto nnext=combineTypes(next,rarr.next,meet,here);
 			if(nnext){
 				if(meet) return vectorTy(nnext,num);
@@ -800,6 +816,7 @@ class VectorTy: Type, ITupleTy{
 		}
 		auto lvec=this,rvec=cast(VectorTy)r;
 		if(rvec){
+			if(!meet&&isZero(num)!=isZero(rvec.num)&&!sameLengths(num,rvec.num,here)) return arrayTy(isZero(num)?rvec.next:next); // (the items of a vector of length `0` do not matter, as for arrays, e.g., `!𝔹[]` for `𝔹^0` and `!𝔹^n`)
 			auto nnext=combineTypes(lvec.next,rvec.next,meet,here);
 			if(!nnext) return null;
 			if(sameLengths(num,rvec.num,here)){
@@ -1861,7 +1878,9 @@ private Expression generalize(Expression a,Expression b,ref Expression[2][] leng
 	}
 	auto va=cast(VectorTy)a,vb=cast(VectorTy)b;
 	if(va&&vb){
-		auto next=generalize(va.next,vb.next,lengths,names,doms,avoid,here,instances);
+		Expression next=null;
+		if(isZero(va.num)!=isZero(vb.num)) next=isZero(va.num)?vb.next:va.next; // (as for joins, see `VectorTy.combineTypesImpl`)
+		if(!next||next.freeIdentifiers.any!(id=>true)) next=generalize(va.next,vb.next,lengths,names,doms,avoid,here,instances);
 		if(!next) return null;
 		return vectorTy(next,length(va.num,vb.num));
 	}

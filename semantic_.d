@@ -1292,6 +1292,8 @@ Expression openUnions(Expression lhs,Expression rhs,ref VarDecl[] witnesses,ref 
 		if(cast(WildcardExp)e) return true;
 		if(auto tpl=cast(TupleExp)e) return tpl.e.all!pattern;
 		if(auto vec=cast(VectorExp)e) return vec.e.all!pattern;
+		if(auto tae=cast(TypeAnnotationExp)e) return pattern(tae.e);
+		if(auto cat=cast(CatExp)e) return pattern(cat.e1)&&pattern(cat.e2);
 		return false;
 	}
 	if(!pattern(lhs)) return type;
@@ -1358,18 +1360,47 @@ Expression openedAsUnion(Expression rhs,Expression openedUnion,ExpSemContext con
 	auto tae=mk!TypeAnnotationExp(rhs.loc,rhs,type,TypeAnnotationType.annotation);
 	return expressionSemantic(tae,context);
 }
+private FieldExp lengthOfVariable(Identifier x){ // (`x.length`, as analyzed where `x` is)
+	Expression.CopyArgs cargs={preserveSemantic: true};
+	auto base=cast(Identifier)x.copy(cargs);
+	if(!base) return null;
+	base.constLookup=true;
+	auto len=new FieldExp(base,new Identifier(Id.s!"length"));
+	len.loc=x.loc;
+	len.type=ℕt(true);
+	len.setSemCompleted();
+	return len;
+}
+static if(language==silq)
+private Expression coercedToLength(Expression a,Expression num,ExpSemContext context){ // (`a`, a variable that is an array or has a type of vectors of unknown lengths, as a vector of length `num`, if this is its length by the facts visible here, or else `null`)
+	auto id=cast(Identifier)a;
+	auto next=id&&id.meaning&&a.type?itemsOfUnknownNumber(a.type):null;
+	auto len=next?lengthOfVariable(id):null;
+	if(!len||!isEqual(len,num,null)) return null;
+	Expression.CopyArgs cargs={preserveMeanings: true};
+	auto type=vectorTy(next,num).copy(cargs);
+	markTypeCopy(type);
+	auto r=expressionSemantic(mk!TypeAnnotationExp(a.loc,a,type,TypeAnnotationType.coercion),context);
+	return r.isSemError()?null:r;
+}
+static if(language==silq)
+private Expression itemsOfUnknownNumber(Expression type){ // (the type of the items of an array, or of a union of vectors that have the same items, e.g., `𝔹` for `⋃[n:!ℕ]. 𝔹^(n+1)`)
+	if(auto at=cast(ArrayTy)type) return at.next;
+	SetX!Id bound;
+	if(!cast(UnionTy)type) return null;
+	for(auto ut=cast(UnionTy)type;ut;ut=cast(UnionTy)type){
+		if(ut.name) bound.insert(ut.name);
+		type=ut.cod;
+	}
+	auto vt=cast(VectorTy)type;
+	return vt&&!vt.next.freeVars.any!(id=>!!(id.id in bound))?vt.next:null;
+}
 private void openingFact(DefineExp be,Scope sc){ // (the witness of the length of an array that a definition after a loop opens is its length, e.g., `n₍₁₎=x.length` for the version of `x` after `while x.length≠n { … }`, which relates it to the facts after the loop, see `openExitArrays`, also in a copy of the analyzed code, whose facts after the loop mention the version that it opens)
 	auto bs=cast(BlockScope)sc;
 	auto rhs=cast(Identifier)be.e2;
 	if(!bs||!rhs||!rhs.meaning||!be.witnesses.length||!cast(ArrayTy)be.opened[be.witnesses.length-1]) return;
-	Expression.CopyArgs cargs={preserveSemantic: true};
-	auto base=cast(Identifier)rhs.copy(cargs);
-	if(!base) return;
-	base.constLookup=true;
-	auto len=new FieldExp(base,new Identifier(Id.s!"length"));
-	len.loc=rhs.loc;
-	len.type=ℕt(true);
-	len.setSemCompleted();
+	auto len=lengthOfVariable(rhs);
+	if(!len) return;
 	auto a=factAtom(len);
 	if(!a) return;
 	bs.facts~=Fact([cast(Expression)witnessUse(be.witnesses[$-1],sc),a],true);
@@ -1843,25 +1874,54 @@ bool readsOnlyLength(Expression e,Id name){ // (whether the expression `e`, whic
 	return lengths&&reads==lengths;
 }
 static if(language==silq)
-Id[] consumedWithLength(Expression e,Scope sc){ // (the variables that the statement `e`, which is not analyzed yet, consumes and whose lengths it reads, e.g., `z` in `(a,b):=split[1,z.length-1](z);`)
-	SetX!Id lengths,consumed;
-	ProductTy functionType(Expression f){ // (if it is known already)
-		auto ce=cast(CallExp)f;
-		auto idx=cast(IndexExp)f; // (e.g., `split[1,n]`)
-		if(ce||idx){
-			auto ft=idx?functionType(idx.e):ce.isSquare?functionType(ce.e):null;
-			return ft&&ft.isSquare?cast(ProductTy)ft.cod:null;
-		}
-		auto id=cast(Identifier)f;
-		auto decl=id?id.meaning?id.meaning:sc.lookup(mk!Identifier(e.loc,id.id),false,true,Lookup.probing,null):null;
-		if(auto fd=cast(FunctionDef)decl) return cast(ProductTy)fd.ftype;
-		return decl?cast(ProductTy)typeForDecl(decl):null;
+private ProductTy knownFunctionType(Expression f,Scope sc){ // (of a function that is not analyzed yet, if its type is known already)
+	auto ce=cast(CallExp)f;
+	auto idx=cast(IndexExp)f; // (e.g., `split[1,n]`)
+	if(ce||idx){
+		auto ft=idx?knownFunctionType(idx.e,sc):ce.isSquare?knownFunctionType(ce.e,sc):null;
+		return ft&&ft.isSquare?cast(ProductTy)ft.cod:null;
 	}
+	auto id=cast(Identifier)f;
+	auto decl=id?id.meaning?id.meaning:sc.lookup(mk!Identifier(f.loc,id.id),false,true,Lookup.probing,null):null;
+	if(auto fd=cast(FunctionDef)decl) return cast(ProductTy)fd.ftype;
+	return decl?cast(ProductTy)typeForDecl(decl):null;
+}
+static if(language==silq)
+private Id[] constVectorsOfReversedCalls(Expression lhs,Scope sc){ // (the variables that are `const` arguments of the reversed calls in `lhs`, which is not analyzed yet, for parameters that are vectors, e.g., `y` in `copy(y):=x;` with `copy[n:!ℕ](const x:𝔹^n)`)
+	Id[] r;
+	void scan(Expression e){
+		while(auto tae=cast(TypeAnnotationExp)e) e=tae.e;
+		if(auto tpl=cast(TupleExp)e){ foreach(x;tpl.e) scan(x); return; }
+		if(auto cat=cast(CatExp)e){ scan(cat.e1); scan(cat.e2); return; }
+		auto ce=cast(CallExp)e;
+		if(!ce||ce.isSquare) return;
+		auto ft=knownFunctionType(ce.e,sc);
+		if(ft&&ft.isSquare) ft=cast(ProductTy)ft.cod; // (the analysis infers the arguments)
+		if(!ft||ft.isSquare) return;
+		auto tpl=cast(TupleExp)ce.arg;
+		if(ft.isTuple&&!(tpl&&tpl.length==ft.nargs)) return;
+		foreach(i;0..ft.isTuple?ft.nargs:1){
+			auto a=ft.isTuple?tpl.e[i]:ce.arg;
+			if(!ft.isConst[i]){ scan(a); continue; }
+			auto id=cast(Identifier)a;
+			Expression type=ft.dom;
+			if(ft.isTuple) type=ft.argTy(i);
+			if(id&&!id.meaning&&!r.canFind(id.id)&&cast(VectorTy)type) r~=id.id;
+		}
+	}
+	scan(lhs);
+	return r;
+}
+static if(language==silq)
+Id[] consumedWithLength(Expression e,Scope sc,bool inSquare=false){ // (the variables that the statement `e`, which is not analyzed yet, consumes and whose lengths it reads, e.g., `z` in `(a,b):=split[1,z.length-1](z);`; `inSquare`: within the square-bracket arguments of a call)
+	SetX!Id lengths,consumed;
+	size_t square=0;
+	ProductTy functionType(Expression f){ return knownFunctionType(f,sc); }
 	void scan(Expression x,bool consumes){
 		if(!x||cast(LambdaExp)x||cast(FunctionDef)x||cast(LetExp)x||cast(IteExp)x) return;
 		if(auto id=cast(Identifier)x){ if(consumes&&!id.meaning) consumed.insert(id.id); return; }
 		if(auto fe=cast(FieldExp)x) if(auto id=cast(Identifier)fe.e){
-			if(fe.f.name=="length"&&!id.meaning) lengths.insert(id.id);
+			if(fe.f.name=="length"&&!id.meaning&&(square||!inSquare)) lengths.insert(id.id);
 			return;
 		}
 		if(auto tae=cast(TypeAnnotationExp)x){ scan(tae.e,consumes); scan(tae.t,false); return; }
@@ -1869,7 +1929,9 @@ Id[] consumedWithLength(Expression e,Scope sc){ // (the variables that the state
 		if(auto vec=cast(VectorExp)x){ foreach(c;vec.e) scan(c,consumes); return; }
 		if(auto cat=cast(CatExp)x){ scan(cat.e1,consumes); scan(cat.e2,consumes); return; }
 		if(auto ce=cast(CallExp)x){
+			square+=!ce.isSquare;
 			scan(ce.e,false);
+			square-=!ce.isSquare;
 			auto ft=ce.isSquare?null:functionType(ce.e);
 			auto tpl=cast(TupleExp)ce.arg;
 			if(ft&&ft.isTuple&&tpl&&tpl.length==ft.nargs) foreach(i,c;tpl.e) scan(c,!ft.isConst[i]);
@@ -1878,8 +1940,15 @@ Id[] consumedWithLength(Expression e,Scope sc){ // (the variables that the state
 		}
 		foreach(c;x.components) scan(c,false);
 	}
-	if(auto de=cast(DefineExp)e) scan(de.e2,true);
-	else if(auto ae=cast(AAssignExp)e) scan(ae.e2,!!cast(AssignExp)ae);
+	void scanTypes(Expression lhs){ // (of the parts of a concatenation, e.g., `y.length` in `(a:𝔹^n)~(b:𝔹^(y.length sub n)):=y;`)
+		if(auto cat=cast(CatExp)lhs){ scanTypes(cat.e1); scanTypes(cat.e2); }
+		else if(auto tpl=cast(TupleExp)lhs) foreach(x;tpl.e) scanTypes(x);
+		else if(auto tae=cast(TypeAnnotationExp)lhs){ scanTypes(tae.e); square++; scan(tae.t,false); square--; }
+	}
+	if(auto de=cast(DefineExp)e){
+		scan(de.e2,true);
+		scanTypes(de.e1);
+	}else if(auto ae=cast(AAssignExp)e) scan(ae.e2,!!cast(AssignExp)ae);
 	else if(auto ret=cast(ReturnExp)e) scan(ret.e,true);
 	else if(cast(CallExp)e) scan(e,false);
 	return lengths.array.filter!(name=>name in consumed).array.sort!((a,b)=>a.str<b.str).array;
@@ -1892,9 +1961,11 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 	else if(auto we=cast(WithExp)e) if(we.isIndices) foreach(s;we.trans.s) if(auto de=cast(DefineExp)s) lhss~=de.e2;
 	Expression[] opens;
 	SetX!Id opened;
+	static if(language==silq) Id[] replacedArrays; // (the arrays whose components `e` replaces and whose lengths it reads, e.g., `y` in `y[y.length-1]:=X(y[y.length-1])`: it cannot read them while it replaces the components)
 	foreach(lhs;lhss){
 		while(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
 		if(!cast(IndexExp)lhs&&!cast(SliceExp)lhs&&!((isOpAssignExp(e)||cast(ForgetExp)e)&&cast(Identifier)lhs)) continue;
+		static if(language==silq) auto component=!cast(Identifier)lhs;
 		for(;;){
 			if(auto idx=cast(IndexExp)lhs) lhs=idx.e;
 			else if(auto sl=cast(SliceExp)lhs) lhs=sl.e;
@@ -1904,7 +1975,16 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 		if(!id||id.meaning||id.id in opened) continue;
 		auto probe=mk!Identifier(id.loc,id.id);
 		auto decl=cast(VarDecl)sc.lookup(probe,false,true,Lookup.probing,null);
-		if(!decl||decl.isConst||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()||!cast(UnionTy)typeForDecl(decl)) continue;
+		if(!decl||decl.isConst||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()) continue;
+		static if(language==silq) if(cast(ArrayTy)typeForDecl(decl)&&component&&e.subexpressions.any!((x){
+			auto fe=cast(FieldExp)x;
+			auto y=fe&&fe.f.name=="length"?cast(Identifier)fe.e:null;
+			return y&&!y.meaning&&y.id==id.id;
+		})){
+			opened.insert(id.id);
+			replacedArrays~=id.id;
+		}
+		if(!cast(UnionTy)typeForDecl(decl)) continue;
 		opened.insert(id.id);
 		auto lhsId=new Identifier(id.id), rhsId=new Identifier(id.id);
 		lhsId.loc=rhsId.loc=id.loc;
@@ -1915,18 +1995,28 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 		}
 	}
 	static if(language==silq) VarDecl declOf(Id name){ return cast(VarDecl)sc.lookup(mk!Identifier(e.loc,name),false,true,Lookup.probing,null); }
-	static if(language==silq) void openArray(Id name){
+	static if(language==silq) void openArray(Id name,bool classical=false){
 		auto decl=declOf(name);
 		if(!decl||decl.isConst||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()) return;
 		auto type=typeForDecl(decl);
-		if(!type||type.isClassical()||!cast(ArrayTy)type&&!cast(UnionTy)type) return;
+		if(!type||type.isClassical()!=classical||!cast(ArrayTy)type&&!cast(UnionTy)type) return;
 		auto lhsId=mk!Identifier(e.loc,name),rhsId=mk!Identifier(e.loc,name);
 		rhsId.moved=true;
-		opens~=mk!DefineExp(e.loc,lhsId,rhsId);
+		auto de=mk!DefineExp(e.loc,lhsId,rhsId);
+		de.exitOpening=classical; // (with the fact that the witness is the length, which relates it to the facts about the length, e.g., of `if y.length>1 { … }`, see `openingFact`; for quantum arrays, the conditional opens them)
+		opens~=de;
 	}
 	static if(language==silq) static Expression lengthsOpened; // (the statement whose variables are opened now: only once, as below)
+	static if(language==silq) if(e !is lengthsOpened){
+		auto names=replacedArrays;
+		if(auto de=cast(DefineExp)e) names~=constVectorsOfReversedCalls(de.e1,sc);
+		foreach(name;names){ openArray(name); openArray(name,true); }
+	}
 	static if(language==silq) if(e !is lengthsOpened&&(cast(DefineExp)e||cast(AAssignExp)e||cast(ReturnExp)e||cast(CallExp)e))
+	{
 		foreach(name;consumedWithLength(e,sc)) openArray(name);
+		foreach(name;consumedWithLength(e,sc,true)) openArray(name,true); // (the type of the parameter mentions the length, which the witness replaces, e.g., in a loop, whose body does not open the classical arrays that it changes)
+	}
 	static if(language==silq) if(auto ite=cast(IteExp)e) if(!ite.cond.isSemFinal()&&!ite.opensArrays){
 		ite.opensArrays=true; // (once, as the definition of a variable may be erroneous)
 		bool quantum(Id name){
@@ -1934,8 +2024,10 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 			return type&&!type.isClassical();
 		}
 		auto quantumCond=ite.cond.freeVars.any!(id=>quantum(id.id)&&!readsOnlyLength(ite.cond,id.id));
-		foreach(name;loopChangedNames(ite.then,ite.othw).array.sort!((a,b)=>a.str<b.str))
+		foreach(name;loopChangedNames(ite.then,ite.othw).array.sort!((a,b)=>a.str<b.str)){
 			if(ite.cond.freeVars.any!(id=>id.id==name)?readsOnlyLength(ite.cond,name):quantumCond) openArray(name); // (also where the condition reads the length, which its facts are about, e.g., for `if z.length>1 { (a,b):=split[1,z.length-1](z); z:=b~a; }`)
+			if(quantumCond) openArray(name,true); // (the merge gives the variable a quantum type, which has to have a known length, e.g., `y` in `if q { y:=flip(y); }` with `y:!𝔹[]`)
+		}
 	}
 	if(!opens.length) return null;
 	auto r=new CompoundExp(opens.map!(open=>statementSemantic(open,sc,flags,resetConst)).array);
@@ -2298,6 +2390,7 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 		enum quantumControl=false;
 		enum restriction_=Annotation.none;
 	}
+	if(!quantumControl) skipNeverTaken(ite,sc);
 	// initialize scopes, to allow captures to be inserted
 	auto restrictionCause=RestrictionCause(quantumControl?ite:null);
 	if(!ite.then.blscope_) ite.then.blscope_=new BlockScope(sc,restriction_,restrictionCause);
@@ -2962,8 +3055,10 @@ struct FixedPointIterState{
 		restrictionCause.laterIterations=true;
 		forgetScope=new BlockScope(sc,restriction_,restrictionCause);
 		forgetScope.isLoopEntry=true;
+		auto firstIteration=loopScope?loopScope.firstIteration:null;
 		loopScope=new BlockScope(sc,restriction_,restrictionCause);
 		loopScope.isLoopBody=true;
+		loopScope.firstIteration=firstIteration?firstIteration:loopScope;
 		static if(language==silq) loopScope.completesNoIteration=bdy&&definitelyReturns(bdy)&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks(); // (as `returningBeforeContinuation` after its analysis, see `finalizeLoopIteration`, e.g., for `while n>0 { y:=dup(o); x:=H(x); forget(y); assert(false); }` after `o:=dup(x);`, where the consumption of `x` made `o` unforgettable after the loop)
 		forgetScope.loopChanged=loopScope.loopChanged=loopChanged;
 		static if(language==silq) annotationsBefore=inferredAnnotations(sc);
@@ -3345,6 +3440,8 @@ struct LoopIterations{
 	bool nested;
 	bool cutShort; // (stopped before the fixed point, in such an iteration)
 	int n=0;
+	bool complete=false; // (the iterations do not skip branches any more, see `skipNeverTaken`)
+	bool dropping=false; // (after them, if branches cannot run in any iteration, another one skips them again, so that the loop does not have them any more, e.g., for the lowering, which would log values whose types have impossible lengths)
 	BlockScope lsc;
 	this(Scope sc,Expression bdy){
 		this.sc=sc;
@@ -3357,6 +3454,8 @@ struct LoopIterations{
 	void setup(BlockScope lsc){
 		this.lsc=lsc;
 		lsc.speculative=outer||nested&&n++==0;
+		lsc.skipsNeverTaken=!complete||dropping;
+		lsc.dropsNeverTaken=dropping;
 	}
 	void adjust(ref bool converged,bool error,bool deferred){
 		if(outer){
@@ -3371,6 +3470,11 @@ struct LoopIterations{
 		}else if(nested&&n==1){
 			if(lsc.cutShort&&!error) converged=false;
 			n++;
+		}
+		if(converged&&!error&&(complete?!dropping&&lsc.neverTaken:lsc.skippedNeverTaken)&&!skipsNeverTaken(sc)){ // (not within an iteration of another loop that can skip branches as well)
+			if(complete) dropping=true;
+			complete=true;
+			converged=false;
 		}
 	}
 }
@@ -3454,10 +3558,12 @@ void runFinalLoopIteration(T)(
 	state.beginIteration();
 	auto dummyData=prepareDummyAnalysis(sc,candidates);
 	Expression.CopyArgs cargs={preserveSemantic: true};
+	auto drops=state.loopScope&&state.loopScope.dropsNeverTaken;
 	bdy=loop.bdy.copy(cargs);
 	static if(is(T==DoWhileExp)) auto lsc=bdy.blscope_=state.makeScopes(sc);
 	else auto lsc=bdy.blscope_=state.makeScopes(sc,bdy);
 	lsc.loopFinalPass=true;
+	lsc.skipsNeverTaken=lsc.dropsNeverTaken=drops; // (see `LoopIterations`)
 	if(setupIter) setupIter(lsc);
 	bdy=compoundExpSemantic(bdy,sc,flags);
 	assert(!!bdy);
@@ -4495,9 +4601,14 @@ struct DefineLhsContext{
 	Expression type;
 	Expression initializer;
 }
+private Expression withoutLets(Expression e){ // (`e` with the values of its `let` expressions if the evaluation determines them, also of those that the analysis adds for the forgets of variables after their last uses in `e`, e.g., in `n:=xs.length-1`, see `ast.lastuse`)
+	return e.subexpressions.any!(x=>!!cast(LetExp)x)?e.eval():e;
+}
 Expression definedValue(Expression e){ // (the known value of a variable that `e` defines, a deterministic classical number, in terms of variables without known values, see `knownValueOf`)
 	static if(language==psi) e=withoutForwarding(e);
-	if(!hasKnownValueType(e)||e.getAnnotation()<deterministic||hasBinders(e)) return null;
+	if(!hasKnownValueType(e)||e.getAnnotation()<deterministic) return null;
+	e=withoutLets(e);
+	if(hasBinders(e)) return null;
 	auto r=knownForm(e,null);
 	return r is e?e.eval():r;
 }
@@ -4514,6 +4625,7 @@ private Expression unwrapValue(Expression e){ // (as `unwrap`, but not through a
 private Expression factAtom(Expression e,bool raw=false){ // (the side of a fact for `e`, a deterministic classical integer, see `Fact`: its known form, if that is a variable without a known value or an integer constant, or else another expression, e.g., `m+1` or `f(m)` for a deterministic function `f`; `raw`: `e`, not its known form, e.g., at the end of the body of a `do`-`while` loop, whose versions have the values at its exit, see `statementSemanticImpl(DoWhileExp)`)
 	if(!e||!e.isSemCompleted()||e.isSemError()||!hasKnownValueType(e)) return null;
 	if(e.subexpressions.any!(x=>!!cast(FieldExp)x)) e=e.eval(); // (with the lengths that the types give, e.g., `n₍₁₎` for `w.length` with `w:𝔹^n₍₁₎` after a merge)
+	else e=withoutLets(e);
 	if(!e.isDeterministic()||hasBinders(e)) return null;
 	auto k=unwrapValue(raw?e:knownForm(e,null));
 	if(k.isSemError()) return null;
@@ -4531,12 +4643,63 @@ private Expression factAtomType(Expression a){ // (of the values of a side of a 
 	if(auto id=cast(Identifier)a) return typeForDecl(id.meaning);
 	return a.type;
 }
+private Fact contradiction(){ // (of code that does not run, as the known values of variables contradict its condition, e.g., `n>0` after `n:=0`, see `contradicted`: a fact without variables that does not hold)
+	return Fact([makeIntConstant(ℤ(1),ℕt(true)),makeIntConstant(ℤ(0),ℕt(true))],false,Fact.Order.less);
+}
+private bool isContradiction(Fact f){
+	if(f.order!=Fact.Order.less) return false;
+	auto a=f.sides[0].asIntegerConstant(),b=f.sides[1].asIntegerConstant();
+	return a&&b&&!(a.get()<b.get());
+}
+private bool contradicted(Scope sc){ // (the code at `sc` does not run, see `contradiction`)
+	return sc.visibleFacts().any!isContradiction;
+}
+bool skipsNeverTaken(Scope sc){ // (the analysis at `sc` is part of an iteration of the analysis of a loop that can skip branches, see `skipNeverTaken`)
+	for(auto s=sc;s;s=s.parentScope()){
+		if(cast(FunctionScope)s) break;
+		if(auto bs=cast(BlockScope)s) if(bs.isLoopBody&&bs.skipsNeverTaken) return true;
+	}
+	return false;
+}
+private void skipNeverTaken(IteExp ite,Scope sc){ // (an early iteration of the analysis of a loop knows more about the variables that the loop changes than later ones, so that it can know that a branch does not run, e.g., that of `if y.length=3` while `y` has the type `𝔹^1` from before the loop: the statements of the branch may not type-check with these types, but they do not run with them, so that the iteration skips them; a later iteration analyzes all branches, see `LoopIterations`)
+	auto skips=skipsNeverTaken(sc);
+	if(!skips&&!insideLoopBody(sc)) return;
+	foreach(i,b;[ite.then,ite.othw]){
+		if(!b||!b.s.length||isFalseAssert(b.s[0])||!conditionFacts(ite.cond,!i).any!isContradiction) continue;
+		if(!skips){
+			for(auto s=sc;s;s=s.parentScope()) if(auto bs=cast(BlockScope)s) if(bs.isLoopBody){ bs.neverTaken=true; break; }
+			continue;
+		}
+		auto no=LiteralExp.makeBoolean(false);
+		no.loc=b.loc;
+		auto abort=mk!AssertExp(b.loc,no);
+		b.s=[cast(Expression)abort];
+		for(auto s=sc;s;s=s.parentScope()){
+			if(cast(FunctionScope)s) break;
+			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody) bs.skippedNeverTaken=true;
+		}
+	}
+}
+static if(language==silq)
+private Fact[] openingFacts(Expression e){ // (the lengths of the variables that `e` opens, in terms of the witnesses of their openings, e.g., `y.length=n₍₁₎%2+1` for `y.length` with `y:⋃[n:!ℕ]. 𝔹^(n%2+1)`, which relates the facts of a condition to the other uses of the variable, which open it separately, see `coerceArguments`)
+	Fact[] r;
+	foreach(x;e.subexpressions){
+		auto oe=cast(OpenExp)x;
+		auto id=oe?cast(Identifier)oe.e:null;
+		auto vt=id&&id.meaning&&oe.type?cast(VectorTy)oe.type:null;
+		auto len=vt?lengthOfVariable(id):null;
+		if(!len) continue;
+		auto a=factAtom(len),b=factAtom(vt.num);
+		if(a&&b) r~=Fact([a,b],true);
+	}
+	return r;
+}
 Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the facts that hold where the classical condition `cond` has the value `polarity`, e.g., `n=m` in the `then` branch of `if n=m`: of the operands of a conjunction where it holds, of those of a disjunction where it does not; `raw`: see `factAtom`)
 	cond=unwrap(cond);
 	if(!cond.type||!cond.type.isClassical()||cond.isSemError()) return null;
-	if(cast(CallExp)cond&&cond.isSemCompleted()&&cond.isDeterministic()){ // (a call of a simple value alias, e.g., `n=0` for `isZero(n)` after `def isZero(n:!ℕ)⇒n=0;`, see `ast.expression.valueAliasBody`)
+	if((cast(CallExp)cond||cast(LetExp)cond)&&cond.isSemCompleted()&&cond.isDeterministic()){ // (a call of a simple value alias, e.g., `n=0` for `isZero(n)` after `def isZero(n:!ℕ)⇒n=0;`, see `ast.expression.valueAliasBody`; or a `let` expression, see `withoutLets`)
 		auto v=unwrap(cond.eval());
-		if(!cast(CallExp)v) return conditionFacts(v,polarity,raw);
+		if(!cast(CallExp)v&&!cast(LetExp)v) return conditionFacts(v,polarity,raw);
 	}
 	if(auto ne=cast(UNotExp)cond) return conditionFacts(ne.e,!polarity,raw);
 	if(polarity){
@@ -4556,16 +4719,25 @@ Fact[] conditionFacts(Expression cond,bool polarity,bool raw=false){ // (the fac
 	else if(auto le=cast(LeExp)cond){ sides=polarity?[le.e1,le.e2]:[le.e2,le.e1]; order=polarity?Fact.Order.lessEqual:Fact.Order.less; }
 	else if(auto ge=cast(GeExp)cond){ sides=polarity?[ge.e2,ge.e1]:[ge.e1,ge.e2]; order=polarity?Fact.Order.lessEqual:Fact.Order.less; }
 	else return null;
+	Fact[] openings;
+	static if(language==silq) foreach(s;sides) openings~=openingFacts(s);
 	foreach(ref s;sides){
 		s=factAtom(s,raw);
 		if(!s) return null;
 	}
 	auto c0=sides[0].asIntegerConstant(),c1=sides[1].asIntegerConstant();
-	if(c0&&c1) return null; // (no variable)
+	if(c0&&c1){ // (no variable)
+		auto a=c0.get(),b=c1.get();
+		bool holds=equal?a==b:order==Fact.Order.less?a<b:order==Fact.Order.lessEqual?a<=b:a!=b;
+		if(holds) return null;
+		auto r=[contradiction()];
+		if(!raw) r~=conditionFacts(cond,polarity,true).filter!(f=>!isContradiction(f)).array; // (as the types in the branch may need the condition, e.g., for `if n=2 { y:=swap(y); }` with `def swap(x:𝔹^2):𝔹^2` and `y:𝔹^n` after `n:=1`)
+		return r;
+	}
 	auto r=[Fact(sides,equal,order)]; // (also of values of different types, e.g., `i:!𝔹` and `n:!ℕ` in the first iteration of the analysis of the body of `while i<n` after `i:=0`: comparisons substitute the variables of a class only by representatives of their own types, see `FactClasses.representative`)
 	if(!equal&&!order) foreach(k;0..2) if(auto c=k?c1:c0) if(c.get()==0&&isSubtype(factAtomType(sides[1-k]),ℕt(true))) r~=Fact([sides[k],sides[1-k]],false,Fact.Order.less); // (a natural number other than `0` is positive, e.g., `0<n` for `n≠0` in the `else` branch of `if n=0`, which orders `1` and `n`, see `naturalDifference`)
 	if(order&&!c0&&c1&&isSubtype(factAtomType(sides[0]),ℕt(true))) if(c1.get()==(order==Fact.Order.less?1:0)) r~=Fact([sides[0],makeIntConstant(ℤ(0),sides[1].type)],true); // (a natural number that is not positive is `0`, e.g., `n=0` for `n<1` or in the `else` branch of `if n>0`, which makes `𝔹^n` a unit type, see `classicalUnderFacts`)
-	return r;
+	return r~openings;
 }
 LoweredForRange forRangeShape(ForRange range){ // (how the function of a `for` loop over `range` of `--remove-loops` bounds its parameter for the loop variable, see `makeForCond` and `modMatchName` in `ast.looplowering`, without the names of its bounds)
 	LoweredForRange r;
@@ -5216,9 +5388,19 @@ private bool scopedFacts(Scope s,Scope target){ // (facts visible at `s` that ar
 	}
 	return false;
 }
-Expression sanitize(Expression t,Scope target){ // (`t`, a type from a scope nested in `target` that leaves it, e.g., the type of a merged variable or the return type of a function, with the uses at scopes that have facts at `target` instead, as those facts do not hold for all of its values there, see `factSubstitution`)
+private bool leavesLoops(Identifier id,Scope target){ // (a use in the bodies of loops nested in `target` of a variable from outside of them that they do not change: it is the same as one at `target`, see `ast.expression.unchangedInLoopsEqual`)
+	auto d=id.meaning;
+	if(!d||!d.scope_||!d.name||!target.isNestedIn(d.scope_)) return false;
+	bool leaves=false;
+	for(auto s=id.scope_;s&&s !is target;s=s.parentScope()) if(auto bs=cast(BlockScope)s) if(bs.isLoopBody){
+		if(d.name.id in bs.loopChanged) return false;
+		leaves=true;
+	}
+	return leaves;
+}
+Expression sanitize(Expression t,Scope target){ // (`t`, a type from a scope nested in `target` that leaves it, e.g., the type of a merged variable or the return type of a function, with the uses at scopes that have facts at `target` instead, as those facts do not hold for all of its values there, see `factSubstitution`; also those in the bodies of loops, whose comparisons with uses outside of them do not use known values, see `leavesLoops`)
 	if(!t||!target||!t.isSemCompleted()||t.isSemError()||t.isLeafType()) return t;
-	return withScope(t,target,(Identifier id)=>id.scope_&&id.scope_ !is target&&id.scope_.isNestedIn(target)&&scopedFacts(id.scope_,target));
+	return withScope(t,target,(Identifier id)=>id.scope_&&id.scope_ !is target&&id.scope_.isNestedIn(target)&&(scopedFacts(id.scope_,target)||leavesLoops(id,target)));
 }
 struct FactContext{ // (see `factSubstitution`)
 	Expression delegate(Identifier) representative; // (of a variable that facts equate to other values; `null` without facts)
@@ -5450,7 +5632,7 @@ struct LoopExitFacts{ // (the facts that the condition of a loop has after it, w
 }
 Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ // (the first of `types`, the types of a value in the branches of a conditional, that is the type of the values of all of them under the facts of their branches and mentions only variables visible at `parent`, e.g., `𝔹^m` for `𝔹^n` where `n=m` and `𝔹^m` in a branch without that fact, see `BlockScope.facts`; or `null`)
 	if(!branches.any!(b=>b.visibleEqualities().length)) return null;
-	foreach(c;types){
+	foreach(c;chain(types.filter!(t=>!t||!mentionsNegative(t)),types.filter!(t=>t&&mentionsNegative(t)))){
 		if(!c||!outsideBranches(c,branches)) continue;
 		auto pc=sanitize(c,parent);
 		if(iota(types.length).all!(i=>types[i]&&(types[i]==c||isEqual(rescope(pc,branches[i]),types[i],null)))) return pc;
@@ -5459,7 +5641,8 @@ Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ /
 }
 Expression knownBranchType(Expression[] types,Scope[] branches,Scope parent,scope bool delegate(Declaration) gone=null,scope bool delegate(Declaration) merged=null){ // (the first of `types`, the types of a value in the branches of a merge, that is the type of the values of all of them by the known values of the variables that they mention and the laws of arithmetic, see `knownForm` and `sameByArithmetic`, and mentions only variables visible at `parent`, e.g., `!𝔹^k` for `!𝔹^k` after `k:=n` and `!𝔹^n`, or `!𝔹^n` for `!𝔹^m` after `m:=n` in one branch and `!𝔹^n` in the other, where `m` is a local of the branch, which the merge does not keep; not by facts, which do not hold for all of the values there, see `commonBranchType`; or `null`)
 	if(types.any!(t=>!t||!t.isSemCompleted()||t.isSemError())) return null;
-	auto i=types.countUntil!(t=>outsideBranches(t,branches));
+	auto i=types.countUntil!(t=>outsideBranches(t,branches)&&!mentionsNegative(t));
+	if(i<0) i=types.countUntil!(t=>outsideBranches(t,branches));
 	Scope loop=null; // (the body of the loop that the merge merges, or the innermost loop body around it: not with the known values of the variables from outside of it, which `--remove-loops` passes to the function of the loop, which knows no values for them, also where the types mention them outside of it, e.g., `!𝔹^k` after `k:=n` before the loop and `!𝔹^n` at the end of its body, see `acrossLoop`; or the scope of the function of a loop of `--remove-loops`, which merges as the loop, e.g., where the witness of the merge of the loop is a result of the function, as for `y` in `if !d { n1:=y.length; y:=y coerce !𝔹^n1; } else { n2:=y.length; y:=y coerce !𝔹^n2; }` with `y:!𝔹^s`)
 	foreach(b;branches) if(auto bs=cast(BlockScope)b) if(bs.isLoopBody) loop=b;
 	if(!loop) for(Scope s=parent;s;s=s.parentScope()){
@@ -10959,6 +11142,38 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			}else ce.arg=arg;
 			return false;
 		}
+		static if(isRhs&&language==silq)
+		bool coerceArguments(ProductTy pft,scope bool delegate() retry){ // (where the call does not match otherwise, arrays whose lengths are those of the parameters by the facts visible here, e.g., `xs` in `if xs.length=2 { sum(xs); }` with `def sum(x:!ℕ^2)⇒x[0]+x[1];`: the copies that the lowering of loops makes keep the coercion where they do not have the facts)
+			if(context.inType||ce.isSquare||!ce.arg.isSemCompleted()) return false;
+			auto arg=ce.arg;
+			auto tpl=cast(TupleExp)arg;
+			auto separate=pft.isTuple&&tpl&&tpl.length==pft.nargs;
+			if(!separate&&pft.isTuple) return false;
+			auto originals=separate?tpl.e.dup:[];
+			auto originalType=arg.type;
+			bool coerced=false;
+			Expression coerce(Expression a,Expression paramTy,bool isConst){
+				auto id=cast(Identifier)a;
+				auto vt=cast(VectorTy)paramTy;
+				auto next=vt&&id&&id.meaning&&a.type?itemsOfUnknownNumber(a.type):null;
+				if(!next||vt.num.hasAnyFreeVar(pft.names)||ft.isSquare&&vt.num.hasAnyFreeVar(ft.names)||!(ft.isSquare&&vt.next.hasAnyFreeVar(ft.names))&&!isSubtype(next,vt.next)) return a;
+				auto r=coercedToLength(a,vt.num,context.nest(isConst?ConstResult.yes:ConstResult.no));
+				if(!r) return a;
+				coerced=true;
+				return r;
+			}
+			if(separate){
+				foreach(i,ref a;tpl.e) a=coerce(a,pft.argTy(i),pft.isConst[i]);
+				if(coerced) tpl.type=tupleTy(tpl.e.map!(e=>e.type).array);
+			}else ce.arg=coerce(arg,pft.dom,pft.isConst.length?pft.isConst[0]:pft.isSquare);
+			if(!coerced) return false;
+			if(retry()) return true;
+			if(separate){
+				tpl.e=originals;
+				tpl.type=originalType;
+			}else ce.arg=arg;
+			return false;
+		}
 		bool tryCall(){
 			if(!ce.isSquare && ft.isSquare){
 				auto nft=inferenceType();
@@ -11012,7 +11227,11 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 							return false;
 						}
 						if(tt) evaluationOrder();
-						else openArguments(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc); return tt&&evaluationOrder(); },true);
+						else{
+							static if(language==silq) auto matched=coerceArguments(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc); return tt&&evaluationOrder(); });
+							else enum matched=false;
+							if(!matched) openArguments(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc); return tt&&evaluationOrder(); },true);
+						}
 					}
 					if(!tt) return false;
 					Expression.CopyArgs cargs={ preserveMeanings: true };
@@ -11023,7 +11242,10 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					static if(isRhs) nnce.argumentsFirst=argumentsFirst;
 					// TODO: this semantic analysis is out-of-order with the one for the arguments
 					static if(isRhs) nnce=cast(CallExp)callSemantic(nnce,context);
-					else nnce=cast(CallExp)callSemantic(nnce,context.expSem);
+					else{
+						nnce=cast(CallExp)callSemantic(nnce,context.expSem);
+						static if(language==silq) if(nnce&&!nnce.isSemError()&&nnce.arg.isSemCompleted()) if(auto called=cast(ProductTy)nnce.e.type) if(auto type=called.tryApply(nnce.arg,false,sc)) nnce.type=type; // (of the value that the reversed call takes, as with explicit arguments: not classical because of classical arguments, unlike the result of a call)
+					}
 					assert(!!nnce);
 					static if(isRhs) nnce.argumentsFirst=argumentsFirst;
 					static if(language==silq) nnce.mergeWitnessArguments=mentionsMergeWitnesses(garg);
@@ -11039,6 +11261,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			static if(isRhs){
 				ce.type=ft.tryApply(ce.arg,ce.isSquare,context.sc);
 				if(!ce.type) openArguments(ft,(){ ce.type=ft.tryApply(ce.arg,ce.isSquare,context.sc); return !!ce.type; });
+				static if(language==silq) if(!ce.type) coerceArguments(ft,(){ ce.type=ft.tryApply(ce.arg,ce.isSquare,context.sc); return !!ce.type; });
 				return !!ce.type;
 			}else{
 				auto targs=cast(TupleExp)ce.arg;
@@ -11814,6 +12037,18 @@ bool typeMentionedWitness(Expression var,Expression[] forgotten,Scope sc){ // (i
 	bool isForgotten(Declaration d){ return forgotten.any!((x){ auto fid=cast(Identifier)x; return fid&&(fid.id==d.getId||d.name&&fid.id==d.name.id); }); }
 	return liveTypeDependents(decl,sc).any!(d=>!isForgotten(d));
 }
+static if(language==silq)
+private Expression quantumLike(Expression type,Expression other){ // (`type` with the quantum versions of the classical components that are quantum in `other`, or `null` if there are none)
+	if(other.isClassical()) return null;
+	auto tt=type.isTupleTy(),ot=other.isTupleTy();
+	if(tt&&ot&&tt.length==ot.length){
+		auto types=iota(tt.length).map!(i=>quantumLike(tt[i],ot[i])).array;
+		if(!types.any) return null;
+		foreach(i,ref t;types) if(!t) t=tt[i];
+		return tupleTy(types);
+	}
+	return type.isClassical()?type.getQuantum():null;
+}
 Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 	auto sc=context.sc, inType=context.inType;
 	if(!fe.val){
@@ -11951,6 +12186,15 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 		}
 		classicalForget(fe.var);
 		static if(language==silq) if(!inType&&fe.var.type) holdValue(fe.var,sc,(Expression weak)=>false); // (the value cannot consume the variables that the type of the forgotten value mentions, as the forget converts the value to that type after it evaluates it, e.g., `m` in `forget(z=vector(move(m)+1,false));` with `z:!𝔹^(m+1)`: the forgotten value is held as in a tuple, see `holdValue`, but its type cannot be weakened, as the forget compares the value with it)
+		static if(language==silq) if(!inType&&fe.var.type&&!fe.var.isSemError()){ // (a classical value can be the one of a quantum expression, e.g., for `forget(t=dup(q))` after `t:=1`: it is promoted, as for `t:𝔹`)
+			fe.val=expressionSemantic(fe.val,context.nestConst); // (as for the coercion below)
+			if(fe.val.type&&!fe.val.isSemError()) if(auto promoted=quantumLike(fe.var.type,fe.val.type)){
+				Expression.CopyArgs cargs={ preserveMeanings: true };
+				promoted=promoted.copy(cargs);
+				markTypeCopy(promoted);
+				fe.var=expressionSemantic(mk!TypeAnnotationExp(fe.var.loc,fe.var,promoted,TypeAnnotationType.annotation),context.nestConsumed);
+			}
+		}
 		if(fe.var.type){
 			Expression.CopyArgs cargs={ preserveMeanings: true }; // (the variables mentioned by the type are accessed in this scope)
 			auto type=fe.var.type.copy(cargs);
@@ -13696,10 +13940,18 @@ Expression expressionSemanticImpl(TypeAnnotationExp tae,ExpSemContext context){
 	}
 	static if(language==silq) if(tae.annotationType==TypeAnnotationType.coercion&&tae.type&&!tae.isSemError()){
 		if(auto v=classicalIntConstant(tae.e))
-			if(isNumericTy(tae.type)==NumericType.ℕt&&!fitToType(v.get,tae.type))
+			if(isNumericTy(tae.type)==NumericType.ℕt&&!fitToType(v.get,tae.type)&&!contradicted(sc))
 				specificityErrorOrDefer(sc,format("coercion of `%s` to `%s` always fails",v.get,tae.type),tae.loc,tae);
 	}
 	auto stated=statedType(tae.e);
+	static if(language==silq) if(!context.inType&&!explicitConversion(tae.e,tae.type,tae.annotationType,stated)){ // (an array whose length is known here, as for arguments, see `coerceArguments`, e.g., `y as uint[n]` after `n:=y.length`)
+		auto vt=cast(VectorTy)tae.type;
+		auto it=isFixedIntTy(tae.type);
+		if(auto c=vt||it?coercedToLength(tae.e,vt?vt.num:it.bits,context):null){
+			auto cstated=statedType(c);
+			if(explicitConversion(c,tae.type,tae.annotationType,cstated)) tae.e=c, stated=cstated;
+		}
+	}
 	if(!explicitConversion(tae.e,tae.type,tae.annotationType,stated)){
 		final switch(tae.annotationType){
 			case TypeAnnotationType.annotation:
@@ -14158,7 +14410,7 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 
 private bool naturalDifference(Expression e1,Expression e2,Expression type,Scope sc){ // (the difference of classical natural numbers that are ordered, a natural number as well, e.g., `n-1` in the `else` branch of `if n=0`, by the facts there, see `BlockScope.facts`, or by the laws of arithmetic, e.g., `(n+1)-1`)
 	if(!type||type!=ℤt(true)||!isSubtype(e1.type,ℕt(true))||!isSubtype(e2.type,ℕt(true))) return false;
-	return factsOrdered(e2,e1,false,sc);
+	return factsOrdered(e2,e1,false,sc)||contradicted(sc); // (any difference in code that does not run, e.g., `n-1` in the branch of `if n>0` after `n:=0`, also where only an iteration of the analysis of a loop knows that value)
 }
 private template binaryOperator(T,string name_,alias type_){ // (a binary operator: the kind of expression, how diagnostics call it, and the type of its result for the types of its operands)
 	alias Exp=T;

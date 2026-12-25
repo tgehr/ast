@@ -269,24 +269,28 @@ Expression knownValueOf(Declaration d){ // (the value that the definition of a c
 	return rec(d);
 }
 
-bool loopContext(Scope use,Scope decl,out Scope[] loops){ // (the bodies of the loops that contain `use` but not `decl`, or `false` if the scopes are not related)
+Scope loopWithBody(Scope sc){ // (the loop whose body is `sc`, as the scope of the first iteration of its analysis, as the types of the variables that the loop changes can keep uses at the scope of an earlier iteration; or the body of the function of a loop of `--remove-loops`, which knows what the body of the loop knows, e.g., not the value `0` of `n` after `n:=0` for `if n>0 { x:=vector(n-1,y); }`, unlike the types of its parameters; `null` for other scopes)
+	auto bs=cast(BlockScope)sc;
+	if(!bs) return null;
+	if(bs.isLoopBody) return bs.firstIteration?bs.firstIteration:bs;
+	static if(language==silq) if(auto fsc=cast(FunctionScope)bs.parent) if(fsc.fd&&fsc.fd.lowersLoop&&fsc.fd.body_&&fsc.fd.body_.blscope_ is bs) return bs;
+	return null;
+}
+bool insideLoop(Scope sc,Scope loop){ // (see `loopWithBody`)
+	for(;sc;sc=sc.parentScope()) if(loopWithBody(sc) is loop) return true;
+	return false;
+}
+bool loopContext(Scope use,Scope decl,out Scope[] loops){ // (the loops whose bodies contain `use` but not `decl`, see `loopWithBody`, or `false` if the scopes are not related)
 	if(!use||!decl) return false;
 	Scope[] ancestors;
 	for(auto sc=decl;sc;sc=sc.parentScope()) ancestors~=sc;
-	static bool isLoopBody(Scope sc){ // (or the body of the function of a loop of `--remove-loops`, which knows what the body of the loop knows, e.g., not the value `0` of `n` after `n:=0` for `if n>0 { x:=vector(n-1,y); }`, unlike the types of its parameters)
-		auto bs=cast(BlockScope)sc;
-		if(!bs) return false;
-		if(bs.isLoopBody) return true;
-		static if(language==silq) if(auto fsc=cast(FunctionScope)bs.parent) return fsc.fd&&fsc.fd.lowersLoop&&fsc.fd.body_&&fsc.fd.body_.blscope_ is bs;
-		return false;
-	}
 	for(auto sc=use;sc;sc=sc.parentScope()){
 		auto i=ancestors.countUntil!(x=>x is sc);
 		if(i>=0){
-			loops~=ancestors[0..i].filter!isLoopBody.array;
+			foreach(x;ancestors[0..i]) if(auto l=loopWithBody(x)) loops~=l;
 			return true;
 		}
-		if(isLoopBody(sc)) loops~=sc;
+		if(auto l=loopWithBody(sc)) loops~=l;
 	}
 	return false;
 }

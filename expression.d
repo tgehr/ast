@@ -1237,9 +1237,9 @@ bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (wi
 	return ctx.congruent(a,b,ctx);
 }
 private bool unchangedInLoopsEqual(Expression a,Expression b,Expression ka,Expression kb,scope Expression delegate(Identifier) representative,bool delegate(Expression,Expression,ref EqualityContext) congruent,ref EqualityContext ctx){ // (`a` and `b`, whose known forms `ka` and `kb` use variables in loops, with the uses in loops and outside of them of the variables that the loops do not change as the same variables, see `sameLoopContexts`, and only with the known values of the variables declared in those loops, not of those from outside of them, which `--remove-loops` passes to the functions of the loops unless the types of the variables at the loops mention them, e.g., `m` for `k:=m+1` before a loop and `m+1` in its body, where the function captures `k`, but has `m` as a parameter, see `ast.scope_.Scope.ScopeState.loopParams`)
-	import ast.declaration:VarDecl,loopContext;
+	import ast.declaration:VarDecl,loopContext,insideLoop;
 	import ast.type:freeIdentifiers;
-	Scope[] loops; // (the loop bodies around uses that are not around their variables)
+	Scope[] loops; // (the loops around uses that are not around their variables)
 	foreach(e;only(a,b,ka,kb)) foreach(id;e.freeIdentifiers){
 		auto vd=cast(VarDecl)id.meaning;
 		if(!vd||vd.isToplevelDeclaration()||ctx.isBound(vd)) continue;
@@ -1247,7 +1247,7 @@ private bool unchangedInLoopsEqual(Expression a,Expression b,Expression ka,Expre
 		if(loopContext(id.scope_,vd.canonicalSource.scope_,ls)) foreach(l;ls) if(!loops.canFind!(x=>x is l)) loops~=l;
 	}
 	if(!loops.length) return false;
-	bool inLoops(Declaration d){ return d.scope_&&loops.all!(l=>d.scope_.isNestedIn(l)); }
+	bool inLoops(Declaration d){ return d.scope_&&loops.all!(l=>insideLoop(d.scope_,l)); }
 	auto ia=knownForm(a,&ctx,representative,&inLoops),ib=knownForm(b,&ctx,representative,&inLoops);
 	if(!sameLoopContexts(ia,ib,ctx,true)) return false;
 	ctx.congruent=congruent;
