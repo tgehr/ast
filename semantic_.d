@@ -2403,7 +2403,12 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 		enum quantumControl=false;
 		enum restriction_=Annotation.none;
 	}
-	if(!quantumControl) skipNeverTaken(ite,sc);
+	static if(language==silq) SetX!Id outerNames;
+	SetX!Id writtenNames,forgottenNames;
+	CompoundExp skipped=null;
+	if(!quantumControl) skipped=skipNeverTaken(ite,sc,writtenNames,forgottenNames);
+	static if(language==silq) if(skipped) for(Scope osc=sc;osc&&!cast(TopScope)osc;osc=osc.parentScope())
+		foreach(d;osc.rnsymtab.liveValues()) if(d.name) outerNames.insert(d.name.id);
 	// initialize scopes, to allow captures to be inserted
 	auto restrictionCause=RestrictionCause(quantumControl?ite:null);
 	if(!ite.then.blscope_) ite.then.blscope_=new BlockScope(sc,restriction_,restrictionCause);
@@ -2454,6 +2459,10 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	propErr(ite.cond,ite);
 	propErr(ite.then,ite);
 	propErr(ite.othw,ite);
+	static if(language==silq) if(skipped&&!ite.isSemError()){
+		auto other=skipped is ite.then?ite.othw:ite.then;
+		if(!definitelyReturns(other)) forgetBranchLocals(other,outerNames,writtenNames,forgottenNames,skipped is ite.then?othwFlags:thenFlags);
+	}
 	static if(language==silq){
 		auto bothDiverge=definitelyReturns(ite.then)&&definitelyReturns(ite.othw);
 		AbortingBranchEnd[] abortEnds;
@@ -2651,6 +2660,82 @@ bool redefineReplacedAggregates(Expression[] reads,Expression parent,Scope sc){ 
 }
 
 static if(language==silq)
+private void copyChangedVariables(WithExp with_,Scope sc){ // (the inverse of a transformation undoes its changes of classical variables one after the other or computes the variables again, see `ast.reverse.reverseTransformation`; where it cannot undo a change of a variable from outside, whose old value it does not have, the transformation and the body use a copy instead, e.g., `with { n':=dup(n); while n'<3 { n'+=1; } } do { f(n'); }` for `with { while n<3 { n+=1; } } do { f(n); }`)
+	import ast.looplowering:visitStm;
+	static void targets(Expression e,scope void delegate(Id) dg){ // (the variables that an assignment or a definition with this left-hand side changes or defines)
+		if(auto id=cast(Identifier)e) dg(id.id);
+		else if(auto tae=cast(TypeAnnotationExp)e) targets(tae.e,dg);
+		else if(auto idx=cast(IndexExp)e) targets(idx.e,dg);
+		else if(auto sl=cast(SliceExp)e) targets(sl.e,dg);
+		else if(auto ce=cast(CatExp)e){ targets(ce.e1,dg); targets(ce.e2,dg); }
+		else if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) targets(c,dg);
+		else if(auto vec=cast(VectorExp)e) foreach(c;vec.e) targets(c,dg);
+	}
+	static bool rearranges(Expression e){ // (a definition with this right-hand side only moves values, e.g., `x:=[b,a];` after `(a,b):=x;`)
+		if(auto tpl=cast(TupleExp)e) return tpl.e.all!rearranges;
+		if(auto vec=cast(VectorExp)e) return vec.e.all!rearranges;
+		return cast(Identifier)e||cast(IndexExp)e;
+	}
+	static SetX!Id changed(Expression e){
+		SetX!Id r;
+		visitStm(e,(Expression x){
+			Expression lhs=null;
+			if(auto de=cast(DefineExp)x) lhs=de.e1;
+			else if(auto ae=cast(AssignExp)x) lhs=ae.e1;
+			else if(isOpAssignExp(x)) lhs=(cast(ABinaryExp)x).e1;
+			if(lhs) targets(lhs,(Id n){ r.insert(n); });
+		});
+		return r;
+	}
+	SetX!Id copied,forgotten;
+	void nested(Expression[] headers,Expression[] blocks){
+		SetX!Id read;
+		foreach(h;headers) visitStm(h,(Expression x){ if(auto id=cast(Identifier)x) read.insert(id.id); });
+		foreach(b;blocks) if(b){
+			foreach(n;changed(b)) if(n in read) copied.insert(n); // (e.g., `if n==0 { n+=1; }`)
+			visitStm(b,(Expression x){ if(auto de=cast(DefineExp)x) if(!rearranges(de.e2)) targets(de.e1,(Id n){ copied.insert(n); }); }); // (e.g., `if c { a:=n; n:=a+1; }`)
+		}
+	}
+	visitStm(with_.trans,(Expression x){
+		if(auto ae=cast(AssignExp)x) targets(ae.e1,(Id n){ copied.insert(n); });
+		else if(cast(WhileExp)x||cast(DoWhileExp)x){ foreach(n;changed(x)) copied.insert(n); }
+		else if(auto ite=cast(IteExp)x) nested([ite.cond],[ite.then,ite.othw]);
+		else if(auto re=cast(RepeatExp)x) nested([re.num],[re.bdy]);
+		else if(auto fe=cast(ForExp)x){
+			Expression[] bounds;
+			fe.aggr.componentsImpl((Expression h){ bounds~=h; return 0; });
+			nested(bounds,[fe.bdy]);
+		}else if(auto fe=cast(ForgetExp)x) if(!fe.val) targets(fe.var,(Id n){ forgotten.insert(n); });
+	});
+	auto inTrans=changed(with_.trans),inBody=changed(with_.bdy);
+	foreach(n;forgotten) if(n in inTrans) copied.insert(n);
+	auto loc=with_.trans.loc;
+	Id[] outer; // (the classical variables from outside that the transformation changes)
+	bool needed=false;
+	foreach(n;inTrans){
+		auto decl=sc.lookup(mk!Identifier(loc,n),false,true,Lookup.probing,null);
+		if(!cast(VarDecl)decl||cast(DeadDecl)decl||decl.isConst||decl.isSemError()||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()) continue;
+		auto type=typeForDecl(decl);
+		if(!type||!type.isClassical()) continue;
+		if(n in inBody) return; // (it has another value after the statement)
+		outer~=n;
+		if(n in copied) needed=true;
+	}
+	if(!needed) return; // (otherwise, the inverse computes all of them again)
+	SetX!Id mentioned;
+	foreach(b;[with_.trans,with_.bdy]) walkIdentifiers(b,(Identifier id){ mentioned.insert(id.id); });
+	MapSX!(Id,Id) renames;
+	Expression[] copies;
+	foreach(n;outer.sort!((a,b)=>a.str<b.str)){
+		auto name=n;
+		do name=name.apos; while(name in mentioned||!sc.canInsert(name));
+		renames[n]=name;
+		copies~=mk!DefineExp(loc,mk!Identifier(loc,name),mk!CallExp(loc,getDup(loc,sc),mk!Identifier(loc,n),false,false));
+	}
+	foreach(b;[with_.trans,with_.bdy]) walkIdentifiers(b,(Identifier id){ if(auto p=renames.getPtr(id.id)) id.id=*p; },true);
+	with_.trans.s=copies~with_.trans.s;
+}
+static if(language==silq)
 Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool resetConst=true){
 	static if(language==silq){
 		auto nacr=sc.aliasedConstReads.length;
@@ -2684,6 +2769,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			setDefLhsByRef(idx);
 		}
 	}
+	static if(language==silq) if(!with_.isIndices&&!with_.trans.blscope_&&!with_.itrans) copyChangedVariables(with_,sc);
 	CompoundExp[] prologues,epilogues;
 	bool haveWithTransReplacements=false;
 	static if(language==silq){
@@ -2840,10 +2926,12 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		enum unchecked=false,noImplicitDup=true;
 		static if(language==silq) resolveForgets(with_.trans); // (the inverse recomputes the quantum variables that the transformation forgets)
 		auto nerrorsReversal=sc.handler.nerrors;
-		{
-			static if(language==silq) auto consuming=ConsumingReads(with_.trans.s);
-			with_.itrans=new CompoundExp(reverseStatements(with_.trans.s,[],sc,unchecked,noImplicitDup)); // TODO: fix (this is incomplete)
+		static if(language==silq){
+			Id[] classicalLocals;
+			foreach(local;transLocals) if(auto d=transLocal(local,sc)) if(auto type=typeForDecl(d)) if(type.isClassical()) classicalLocals~=local[0];
+			with_.itrans=new CompoundExp(reverseTransformation(with_,sc,unchecked,noImplicitDup,(Id n)=>!!(n in outerNames),classicalLocals));
 		}
+		else with_.itrans=new CompoundExp(reverseStatements(with_.trans.s,[],sc,unchecked,noImplicitDup)); // TODO: fix (this is incomplete)
 		with_.itrans.loc=with_.trans.loc;
 		static if(language==silq) visitStm(with_.itrans,(Expression x){ // (the values that it opens have the witnesses that the transformation declared, see `openWithKnownWitnesses`, e.g., the length of `z:𝔹[]` for `with { t:=copy(z); }do{ … }` with `def copy[n:!ℕ](const x:𝔹^n)qfree ⇒ dup(x);`)
 			if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnessNames.length&&oe.witnessNames.all!(n=>transLocals.any!(local=>local[0]==n&&local[1]))) oe.declares=false;
@@ -4681,11 +4769,77 @@ bool skipsNeverTaken(Scope sc){ // (the analysis at `sc` is part of an iteration
 	}
 	return false;
 }
-private void skipNeverTaken(IteExp ite,Scope sc){ // (an early iteration of the analysis of a loop knows more about the variables that the loop changes than later ones, so that it can know that a branch does not run, e.g., that of `if y.length=3` while `y` has the type `𝔹^1` from before the loop: the statements of the branch may not type-check with these types, but they do not run with them, so that the iteration skips them; a later iteration analyzes all branches, see `LoopIterations`, but the variables have the types of the other branch after the conditional)
+private bool endsAsWritten(Expression s,Scope sc){ // (whether a statement that is not analyzed returns or aborts on each path, also by a call of a function whose return type is `⊥`)
+	if(auto ce=cast(CompoundExp)s) return ce.s.any!(x=>endsAsWritten(x,sc));
+	if(auto ite=cast(IteExp)s) return ite.othw&&endsAsWritten(ite.then,sc)&&endsAsWritten(ite.othw,sc);
+	static if(language==silq) if(auto we=cast(WithExp)s) return endsAsWritten(we.trans,sc)||endsAsWritten(we.bdy,sc);
+	if(definitelyReturns(s)) return true;
+	auto de=cast(DefineExp)s;
+	Expression e=de?de.e2:s;
+	bool[] squares; // (for each call, whether it passes arguments in brackets, e.g., the inner one of `fail[n]()`)
+	for(;;){
+		if(auto ce=cast(CallExp)e){ squares~=ce.isSquare; e=ce.e; }
+		else if(auto idx=cast(IndexExp)e){ squares~=true; e=idx.e; }
+		else break;
+	}
+	auto id=squares.length?cast(Identifier)e:null;
+	auto decl=id?sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null):null;
+	auto type=decl?typeForDecl(decl):null;
+	foreach_reverse(square;squares){
+		auto ft=cast(ProductTy)type;
+		while(ft&&ft.isSquare&&!square) ft=cast(ProductTy)ft.cod; // (implicit arguments)
+		if(!ft) return false;
+		type=ft.cod;
+	}
+	return type&&isEmpty(type);
+}
+private void definesAsWritten(Expression s,Scope sc,ref SetX!Id defined,ref SetX!Id forgotten){ // (adds the variables that a statement which is not analyzed defines and that are available after it, and those that it forgets or moves)
+	void define(Id id){ defined.insert(id); forgotten.remove(id); }
+	void forget(Expression e){
+		foreach(x;e.subexpressions) if(auto id=cast(Identifier)x){ defined.remove(id.id); forgotten.insert(id.id); }
+	}
+	void moves(Expression e){
+		foreach(x;e.subexpressions) if(auto ce=cast(CallExp)x) if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") forget(ce.arg);
+	}
+	static if(language==silq){
+		if(auto we=cast(WithExp)s) return definesAsWritten(we.bdy,sc,defined,forgotten);
+		if(auto fe=cast(ForgetExp)s) return forget(fe.var);
+	}
+	if(auto ce=cast(CompoundExp)s) foreach(x;ce.s) definesAsWritten(x,sc,defined,forgotten);
+	else if(auto ite=cast(IteExp)s){
+		SetX!Id[2] defs=[defined.dup,defined.dup],forgets=[forgotten.dup,forgotten.dup];
+		bool[2] ends;
+		foreach(i,b;[ite.then,ite.othw]) if(b){
+			ends[i]=endsAsWritten(b,sc);
+			definesAsWritten(b,sc,defs[i],forgets[i]);
+		}
+		if(ends[0]!=ends[1]){ // (only the paths of one branch reach the code after it)
+			defined=defs[ends[0]];
+			forgotten=forgets[ends[0]];
+			return;
+		}
+		defined=SetX!Id.init;
+		foreach(id;defs[0]) if(id in defs[1]) defined.insert(id);
+		forgotten=forgets[0];
+		foreach(id;forgets[1]) forgotten.insert(id);
+	}else if(auto fd=cast(FunctionDef)s){ if(fd.name) define(fd.name.id); }
+	else if(auto de=cast(DefineExp)s){
+		moves(de.e2);
+		foreach(x;de.e1.subexpressions) if(auto id=cast(Identifier)x) define(id.id);
+	}else if(auto ce=cast(CallExp)s) moves(ce);
+}
+private CompoundExp skipNeverTaken(IteExp ite,Scope sc,ref SetX!Id written,ref SetX!Id forgotten){ // (an early iteration of the analysis of a loop knows more about the variables that the loop changes than later ones, so that it can know that a branch does not run, e.g., that of `if y.length=3` while `y` has the type `𝔹^1` from before the loop: the statements of the branch may not type-check with these types, but they do not run with them, so that the iteration skips them; a later iteration analyzes all branches, see `LoopIterations`, but the variables have the types of the other branch after the conditional)
+	CompoundExp skipped=null; // (the result, `null` if the branch returns or aborts anyway; `written` and `forgotten`: the variables that this branch defines and forgets, as written)
 	auto skips=skipsNeverTaken(sc);
-	if(!skips&&!insideLoopBody(sc)) return;
+	if(!skips&&!insideLoopBody(sc)) return null;
 	foreach(i,b;[ite.then,ite.othw]){
 		if(!b||!b.s.length||isFalseAssert(b.s[0])||!conditionFacts(ite.cond,!i).any!isContradiction) continue;
+		auto other=i?ite.then:ite.othw;
+		if(other&&endsAsWritten(other,sc)) continue; // (otherwise, no path would reach the code after the conditional, which may use variables that this branch defines)
+		if(!endsAsWritten(b,sc)){
+			skipped=b;
+			definesAsWritten(b,sc,written,forgotten);
+		}
 		auto no=LiteralExp.makeBoolean(false);
 		no.loc=b.loc;
 		auto abort=mk!AssertExp(b.loc,no);
@@ -4699,6 +4853,28 @@ private void skipNeverTaken(IteExp ite,Scope sc){ // (an early iteration of the 
 			if(cast(FunctionScope)s) break;
 			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody) bs.skippedNeverTaken=true;
 		}
+	}
+	return skipped;
+}
+static if(language==silq)
+private void forgetBranchLocals(CompoundExp branch,SetX!Id outer,SetX!Id written,SetX!Id forgotten,ref StmFlags flags){ // (the classical variables of a branch whose other branch never runs, see `skipNeverTaken`, are not available after the conditional, e.g., `j` for `if n==0 { … } else { j:=5; … }` in a loop where `n` is known to be `1`, as the code after it may define them again; `outer`: the variables from before the conditional; `written`: those that the other branch defines as well; `forgotten`: those that it forgets, e.g., `v` for `if n==0 { forget(v); }`)
+	auto bsc=branch.blscope_;
+	Declaration[] locals;
+	foreach(d;bsc.rnsymtab.liveValues()){
+		if(!cast(VarDecl)d&&!cast(FunctionDef)d||cast(Parameter)d||!d.name||d.isSemError()||(d.name.id in outer||d.name.id in written)&&d.name.id !in forgotten) continue;
+		auto type=typeForDecl(d);
+		if(!type||!type.isClassical()) continue;
+		locals~=d;
+	}
+	bool mentioned(Declaration d){ // (the type of another variable would decay)
+		foreach(o;bsc.rnsymtab.liveValues()) if(!locals.canFind!(l=>l is o)) if(auto type=typeForDecl(o)) if(type.freeIdentifiers.any!(id=>id.meaning&&id.meaning.getId==d.getId)) return true;
+		return false;
+	}
+	foreach(d;locals.sort!((a,b)=>a.getId.str<b.getId.str)){
+		if(mentioned(d)) continue;
+		auto fe=mk!ForgetExp(branch.loc,mk!Identifier(branch.loc,d.name.id),null);
+		branch.s~=statementSemantic(fe,bsc,flags);
+		propErr(branch.s[$-1],branch);
 	}
 }
 private Fact[] openingFacts(Expression e,Expression type){ // (the length of the variable `e`, which is opened as a value of type `type`, in terms of the witnesses, e.g., `y.length=n₍₁₎%2+1` for `y:⋃[n:!ℕ]. 𝔹^(n%2+1)`)
@@ -7438,11 +7614,11 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 		return !id||!id.meaning||accessRoot(id.meaning) !in trial.accessedAggregates;
 	}).array;
 	if(!crepls.length) return false;
-	static bool isOperand(Expression e,Expression target){ // (not within a nested statement)
+	static bool isOperand(Expression e,Expression target,bool classical=false){ // (not within a nested statement; `classical`: `target` is a classical component, which assignments copy, e.g., `v=x[0];`)
 		if(e is target) return true;
-		if(cast(CompoundExp)e) return false;
-		if(auto ite=cast(IteExp)e) return isOperand(ite.cond,target); // (`components` includes the contents of `othw`)
-		foreach(c;e.components) if(isOperand(c,target)) return true;
+		if(cast(CompoundExp)e||classical&&cast(AssignExp)e) return false;
+		if(auto ite=cast(IteExp)e) return isOperand(ite.cond,target,classical); // (`components` includes the contents of `othw`)
+		foreach(c;e.components) if(isOperand(c,target,classical)) return true;
 		return false;
 	}
 	Expression originalIndex(Expression idx){ // (the node of the original transformation corresponding to `idx`, an index or a slice)
@@ -7454,8 +7630,9 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 	crepls=crepls.filter!((crepl){
 		auto idx=crepl.write;
 		if(!cast(IndexExp)idx&&!cast(SliceExp)idx) return true;
+		if(crepl.name in trial.loopComponents) return false; // (analyzed as copies, see below)
 		auto oidx=originalIndex(crepl.original?crepl.original:idx); // (through slices, the access that it stands for, see `componentThroughSlices`)
-		return !oidx||with_.trans.s.any!(s=>isOperand(s,oidx));
+		return !oidx||with_.trans.s.any!(s=>isOperand(s,oidx,idx.type&&idx.type.isClassical()));
 	}).array;
 	if(!crepls.length) return false;
 	if(trans.blscope_){ // a component of a variable declared within the transformation, or at an index declared within it, can only be borrowed after the declaration
@@ -13437,7 +13614,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 					if(access !is idx) sc.pushUp(dep,dependencyDecl(id,sc)); // (as for an index, above)
 					auto name=freshName();
 					wsc.nameIndex(access,name,access is idx?null:idx,checks);
-					if(!dep.isTop) if(auto trial=sc.getWithTransTrial()) trial.liftedComponents.insert(name);
+					if(auto trial=sc.getWithTransTrial()) trial.borrow(name,sc,wsc,!dep.isTop);
 					auto var=addVar(name,idx.type,idx.loc,sc);
 					sc.addDependency(var,getDependency(idx,sc));
 					sc.lastUses.definition(var,idx);
@@ -13768,7 +13945,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 				if(id.meaning&&!sl.isSemError&&!pathConverts(sl.e)){
 					auto name=freshName();
 					wsc.nameIndex(access,name,access is sl?null:sl,checks);
-					if(!dep.isTop) if(auto trial=sc.getWithTransTrial()) trial.liftedComponents.insert(name);
+					if(auto trial=sc.getWithTransTrial()) trial.borrow(name,sc,wsc,!dep.isTop);
 					auto var=addVar(name,sl.type,sl.loc,sc);
 					sc.addDependency(var,getDependency(sl,sc));
 					sc.lastUses.definition(var,sl);

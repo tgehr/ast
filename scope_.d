@@ -5087,6 +5087,12 @@ class WithTransTrial{ // silq: token identifying one activation of the trial ana
 	Expression[] accessedComponents; // components accessed as a whole in the transformation (e.g., `x[1]` in `dup(x[1])`, but not in `x[1][0]`; also slices)
 	SetX!Id liftedComponents; // replacement candidates for consumed components of lifted aggregates (which could be duplicated)
 	SetX!Id rereadComponents; // replacement candidates whose component is read again in the transformation
+	SetX!Id loopComponents; // replacement candidates that a loop of the transformation consumes
+	void borrow(Id name,Scope sc,Scope outer,bool lifted){ // a new replacement candidate that the transformation consumes in `sc` (`outer`: the scope of the `with` statement)
+		if(lifted) liftedComponents.insert(name);
+		for(auto s=sc;s&&s !is outer;s=s.parentScope())
+			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody) return loopComponents.insert(name);
+	}
 }
 
 class NestedScope: Scope{

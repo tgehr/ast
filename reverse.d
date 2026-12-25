@@ -1321,6 +1321,28 @@ struct ConsumingReads{ // (the reads of `consumingReads` are moves as long as it
 }
 
 static if(language==silq)
+private CompoundExp copiedResults(FunctionDef fd){ // (the source of the body of the analyzed function `fd`, which returns copies of the classical variables that loops and assignments change, e.g., `r:=k; return (r,y);` for `while 2^k<n { k+=1; } …; return (k,y);`, or `null` if there are none: the reversal recomputes these variables and checks the values that it receives, as it cannot reverse the changes in place)
+	if(!fd.origBody_||!fd.origBody_.s.length||!fd.body_) return null;
+	Id[] changed;
+	foreach(x;fd.body_.subexpressions) if(replacing(x)) changed~=changedNames(x);
+	if(!changed.length||!cast(ReturnExp)fd.origBody_.s[$-1]) return null;
+	auto r=fd.origBody_.copy();
+	auto ret=cast(ReturnExp)r.s[$-1];
+	Expression[] copies;
+	Expression copied(Expression e){
+		if(auto tpl=cast(TupleExp)e) foreach(ref c;tpl.e) c=copied(c);
+		auto id=cast(Identifier)e;
+		if(!id||!changed.canFind(id.id)) return e;
+		auto name=freshName();
+		copies~=mk!DefineExp(id.loc,mk!Identifier(id.loc,name),id);
+		return mk!Identifier(id.loc,name);
+	}
+	ret.e=copied(ret.e);
+	if(!copies.length) return null;
+	r.s=r.s[0..$-1]~copies~ret;
+	return r;
+}
+static if(language==silq)
 private CompoundExp separateClassicalVersions(FunctionDef fd){ // (the source of the body of the analyzed function `fd`, where the classical versions of variables that become quantum have other names, or `null` if there are none, e.g., `x':=1:!uint[2]; x:=x':uint[2]; x[0]:=H(x[0]);` for `x:=1:!uint[2]; x[0]:=H(x[0]);`: the reversal recomputes the classical versions of a variable, and it receives and forgets the quantum ones)
 	import ast.looplowering:visitStm;
 	if(!fd.origBody_||!fd.body_||!fd.fscope_) return null;
@@ -1724,6 +1746,11 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 		scope(exit) sc.handler.suppress--;
 		analyzeAgain(source);
 	}
+	static if(language==silq) if(auto source=copiedResults(bfd)){
+		sc.handler.suppress++;
+		scope(exit) sc.handler.suppress--;
+		analyzeAgain(source);
+	}
 	static if(language==silq) if(auto source=separateClassicalVersions(bfd)){
 		sc.handler.suppress++;
 		scope(exit) sc.handler.suppress--;
@@ -2039,8 +2066,78 @@ ComputationClass classifyExpression(Expression e){
 	}
 }
 
+static if(language==silq){
+private bool withoutQuantum(Expression e){ // (no quantum values, closures or `return` statements)
+	return e.subexpressions.all!(x=>(!x.type||x.type.isClassical())&&!cast(LambdaExp)x&&!cast(FunctionDef)x&&!cast(ReturnExp)x);
+}
+private Expression replacing(Expression e){ // (the loop or the assignment without quantum values that a statement is, whose changes of classical variables cannot be reversed in place, or `null`, e.g., `while 2^k<n { k+=1; }` or `k=0`)
+	if(!cast(WhileExp)e&&!cast(DoWhileExp)e&&!cast(AssignExp)e) return null;
+	if(auto dw=cast(DoWhileExp)e) if(dw.reset&&!dw.implicitReset) return null;
+	return withoutQuantum(e)?e:null;
+}
+private string unsupportedReversal(Expression e){
+	if(cast(WhileExp)e) return "reversal of while loops not supported yet";
+	if(cast(DoWhileExp)e) return "reversal of do-while loops not supported yet";
+	return "reversal of functions containing assignments not supported yet";
+}
+}
+static if(language==silq){
+private final class IterationCount: DefineExp{ // (the definition of the number of iterations of a loop, see `countedLoop`, which is only analyzed as a part of the reversal)
+	this(Expression e1,Expression e2){ super(e1,e2); }
+	override DefineExp copyImpl(CopyArgs args){ return new DefineExp(e1.copy(args),e2.copy(args)); }
+}
+private Expression[] countedLoop(Expression s,Scope sc,scope bool delegate(Id) readLater){ // (for a `while` or `do`-`while` loop with quantum operations, the number of its iterations and a `repeat` loop, e.g., `k:=let { j:=dup(i); k:=0; while j<n { j+=1; k+=1; } } in k; repeat k { y[i]:=H(y[i]); i+=1; }` for `while i<n { y[i]:=H(y[i]); i+=1; }`, or only the statement if there is no such loop; `readLater`: variables that later statements read)
+	Expression loop=s;
+	while(cast(CompoundExp)loop&&(cast(CompoundExp)loop).loweredFrom) loop=(cast(CompoundExp)loop).loweredFrom;
+	auto we=cast(WhileExp)loop;
+	auto dw=cast(DoWhileExp)loop;
+	if(!we&&!dw||classifyStatement(loop)==ComputationClass.classical||loop.subexpressions.any!(x=>!!cast(ReturnExp)x)) return [s];
+	if(dw&&(dw.reset&&!dw.implicitReset||definedNames(dw).any!readLater)) return [s]; // (the variables of the body of a `repeat` loop are not available after it)
+	auto loc=loop.loc,part=projection(loop,sc),changed=changedNames(loop);
+	if(!part&&!changed.length){ // (e.g., `do { y:=X(y); } while false;`)
+		auto none=mk!CompoundExp(loc,(Expression[]).init);
+		if(we) part=mk!WhileExp(loc,we.cond.copy(),none);
+		else part=mk!DoWhileExp(loc,none,dw.cond.copy(),null);
+	}
+	if(!part) return [s];
+	SetX!Id mentioned;
+	walkIdentifiers(part,(Identifier id){ mentioned.insert(id.id); });
+	auto own=declaredWithin(loop),within=definedWithin(loop);
+	MapSX!(Id,Id) renames; // (the loop runs on copies of the variables that it changes)
+	Expression[] stms;
+	Identifier at(Id n,Expression type=null){
+		auto id=mk!Identifier(loc,n);
+		id.type=type;
+		return id;
+	}
+	foreach(x;loop.subexpressions) if(auto id=cast(Identifier)x){
+		auto n=nameOf(id);
+		if(n in renames||n !in mentioned||!id.type||!id.type.isClassical()||!cast(VarDecl)id.meaning||isVersionOf(id.meaning,own)) continue;
+		if(!changed.canFind(n)&&!within.canFind(n)&&!usesUp(n,[loop])) continue;
+		renames[n]=freshName();
+		stms~=mk!DefineExp(loc,at(renames[n]),mk!CallExp(loc,getDup(loc,sc),at(n),false,false));
+	}
+	foreach(n;definedWithin(part)) if(n !in renames) renames[n]=freshName();
+	walkIdentifiers(part,(Identifier id){ if(!id.meaning) if(auto p=renames.getPtr(id.id)) id.id=*p; },true);
+	auto natural=ℕt(true),count=freshName(),iterations=freshName(),zero=constantExp(0),one=constantExp(1);
+	zero.loc=one.loc=loc;
+	stms~=mk!DefineExp(loc,at(count),mk!TypeAnnotationExp(loc,zero,natural,TypeAnnotationType.annotation));
+	auto increment=mk!AddAssignExp(loc,at(count),one);
+	if(auto pwe=cast(WhileExp)part) pwe.bdy.s~=increment;
+	else (cast(DoWhileExp)part).bdy.s~=increment;
+	stms~=part;
+	auto let=mk!LetExp(loc,mk!CompoundExp(loc,stms),at(count));
+	let.type=natural;
+	auto def=mk!IterationCount(loc,at(iterations,natural),let);
+	auto re=mk!RepeatExp(loc,at(iterations,natural),we?we.bdy:dw.bdy);
+	def.type=unit;
+	re.type=loop.type;
+	return [def,re];
+}
+}
 ComputationClass classifyStatement(Expression e){
 	with(ComputationClass){
+		static if(language==silq) if(cast(IterationCount)e) return classical;
 		if(auto ce=cast(CallExp)e) return ComputationClass.quantum; // ok?
 		if(auto ce=cast(CompoundExp)e){
 			static if(language==silq) if(ce.loweredFrom) return classifyStatement(ce.loweredFrom);
@@ -2058,7 +2155,7 @@ ComputationClass classifyStatement(Expression e){
 		}
 		if(auto we=cast(WithExp)e){
 			//return join(classifyExpression(we.trans,we.bdy));
-			static if(language==silq) if(we.subexpressions.all!(x=>(!x.type||x.type.isClassical())&&!cast(LambdaExp)x&&!cast(FunctionDef)x&&!cast(ReturnExp)x)) return classical; // (e.g., an update or a swap of components of a classical vector, which is recomputed like `t+=c`, see `changedNames` and `recomputation`)
+			static if(language==silq) if(withoutQuantum(we)) return classical; // (e.g., an update or a swap of components of a classical vector, which is recomputed like `t+=c`, see `changedNames` and `recomputation`)
 			return ComputationClass.quantum; // ok?
 		}
 		if(auto ret=cast(ReturnExp)e){
@@ -2083,6 +2180,7 @@ ComputationClass classifyStatement(Expression e){
 			static if(language==silq) if(isClassicalMove(de)) return classical; // (recomputed, see `recomputation`)
 			return classifyExpression(de.e2);
 		}
+		static if(language==silq) if(replacing(e)) return classical;
 		if(auto ae=cast(AssignExp)e) return unsupported;
 		if(isOpAssignExp(e)){
 			auto be=cast(ABinaryExp)e;
@@ -2216,6 +2314,7 @@ bool consumesBeforeDefining(Expression s,Id name,bool* survives=null){ // (on ea
 			foreach(c;e.components) rec(c,alive);
 			return alive;
 		}
+		if(auto dw=cast(DoWhileExp)e) return rec(dw.cond,rec(dw.bdy,alive));
 		if(auto ce=cast(CompoundExp)e) if(ce.blscope_){ // (also the forgets that the analysis adds, e.g., of `v` on entry to the `else` branch of `if c { w:=move(v); }`)
 			bool forgets(Declaration[] ds){ return ds.any!(d=>d.name&&d.name.id==name); }
 			if(forgets(ce.blscope_.forgottenVarsOnEntry)) alive=false;
@@ -2257,6 +2356,7 @@ bool definesForItself(Expression s,Id name){ // (whether no version of a variabl
 			foreach(c;e.components) r=rec(c,r);
 			return merge(st,r);
 		}
+		if(auto dw=cast(DoWhileExp)e) return rec(dw.cond,rec(dw.bdy,st));
 		foreach(c;e.components) st=rec(c,st);
 		return st;
 	}
@@ -2288,6 +2388,7 @@ bool readsBeforeDefining(Expression s,Id name,bool forgets=false){ // (whether a
 			foreach(c;e.components) rec(c,defined);
 			return defined;
 		}
+		if(auto dw=cast(DoWhileExp)e) return rec(dw.cond,rec(dw.bdy,defined));
 		foreach(c;e.components) defined=rec(c,defined);
 		return defined;
 	}
@@ -2407,11 +2508,13 @@ Id[] definedNames(Expression e){
 		auto othw=ite.othw?definedNames(ite.othw):[];
 		return definedNames(ite.then).filter!(n=>othw.canFind(n)&&available(ite.then,n)&&available(ite.othw,n)).array;
 	}
+	static if(language==silq) if(auto ce=cast(CompoundExp)e) if(ce.loweredFrom) return definedNames(ce.loweredFrom);
 	if(auto ce=cast(CompoundExp)e){ // (not lazily: `joiner` evaluates the elements of `map` more than once, which is exponential for nested blocks, e.g., chains of `else if`)
 		Id[] r;
 		foreach(s;ce.s) r~=definedNames(s);
 		return r;
 	}
+	static if(language==silq) if(auto dw=cast(DoWhileExp)e) return definedNames(dw.bdy).filter!(n=>available(dw.bdy,n)&&!readsBeforeDefining(dw.bdy,n,true)).array; // (new variables, which are available after the loop; otherwise, it changes them, as other loops, see `changedNames`)
 	return definedIdentifiers(e).map!nameOf.array;
 }
 static if(language==silq){
@@ -2428,6 +2531,7 @@ Identifier[] escapingIdentifiers(Expression e){ // (as for `definedNames`, also 
 		foreach(s;ce.s) r~=escapingIdentifiers(s);
 		return r;
 	}
+	if(auto dw=cast(DoWhileExp)e) return escapingIdentifiers(dw.bdy).filter!(id=>!readsBeforeDefining(dw.bdy,nameOf(id),true)).array;
 	return definedIdentifiers(e);
 }
 }
@@ -2450,6 +2554,10 @@ bool availableAfter(Expression e,Id n,bool avail=true){ // (whether a classical 
 	if(auto we=cast(WithExp)e) return availableAfter(we.bdy,n,availableAfter(we.trans,n,avail));
 	if(auto fe=cast(ForExp)e) return avail&&availableAfter(fe.bdy,n,avail); // (an iteration starts with the versions after the previous one; the variables of the body of its own are not available after the loop)
 	if(auto re=cast(RepeatExp)e) return avail&&availableAfter(re.bdy,n,avail);
+	static if(language==silq){
+		if(auto we=cast(WhileExp)e) return avail&&availableAfter(we.bdy,n,availableAfter(we.cond,n,avail));
+		if(auto dw=cast(DoWhileExp)e) return availableAfter(dw.cond,n,availableAfter(dw.bdy,n,avail));
+	}
 	if(auto fe=cast(ForgetExp)e){
 		if(fe.val) avail=availableAfter(fe.val,n,avail);
 		return avail&&!forgottenVariables(fe).any!(v=>cast(Identifier)unwrap(v)&&nameOf(cast(Identifier)unwrap(v))==n);
@@ -2582,7 +2690,9 @@ private Id[][3] changes(Expression e,Id[]* consumedOut=null,Id[] consumedBefore=
 			else if(auto vec=cast(VectorExp)x) foreach(y;vec.e) assigned(y);
 			else if(auto b=classicalBase(x)) change(b);
 		}
+		static if(language==silq) auto amark=r.length;
 		if(auto ae=cast(AssignExp)e) assigned(ae.e1); // (as an update: a recomputation repeats it, e.g., of a local of a branch, and the reversal of one of a variable of an enclosing block is not supported, see `reverseStatement`, not dropped as a statement without effect, see `dead` in `reverseStatements`)
+		static if(language==silq) if(cast(AssignExp)e&&replacing(e)) lossy~=r[amark..$].dup; // (the reversal cannot recompute the versions before it from the ones after it)
 		if(auto de=cast(DefineExp)e){
 			rec(de.e2); // (first, for the variables that it consumes, e.g., `v:=f(move(v))`)
 			Id[] redefined; // (a new version of a variable that a `let` expression on the right-hand side consumes, e.g., `(y,k):=let { k+=1; … } in (z,k)`, which the reversals of later statements would not see if it is not recomputed; the reversal of a call checks the version that it receives)
@@ -2626,8 +2736,10 @@ private Id[][3] changes(Expression e,Id[]* consumedOut=null,Id[] consumedBefore=
 		static if(language==silq) if(cast(ForExp)e||cast(RepeatExp)e||cast(WhileExp)e||cast(DoWhileExp)e){
 			auto before=consumed.dup;
 			auto mark=redefs.length,rmark=r.length,lmark=lossy.length;
-			foreach(x;e.components) rec(x);
+			if(auto dw=cast(DoWhileExp)e){ rec(dw.bdy); rec(dw.cond); }
+			else foreach(x;e.components) rec(x);
 			dropLocal(e,before,mark,rmark,lmark);
+			if(replacing(e)) lossy~=r[min(rmark,$)..$].dup; // (as for an assignment)
 			return;
 		}
 		foreach(x;e.components) rec(x);
@@ -2738,6 +2850,7 @@ Expression withoutUpdates(Expression e,Id[] names){ // (a reversed statement wit
 	else if(auto fe=cast(ForExp)e) fe.bdy=block(fe.bdy);
 	else if(auto re=cast(RepeatExp)e) re.bdy=block(re.bdy);
 	else if(auto we=cast(WhileExp)e) we.bdy=block(we.bdy);
+	else if(auto dw=cast(DoWhileExp)e) dw.bdy=block(dw.bdy);
 	else if(auto we=cast(WithExp)e) we.bdy=block(we.bdy);
 	return e;
 }
@@ -2807,7 +2920,11 @@ Id[] definedWithin(Expression e){ // (the variables that a statement defines, al
 	return r;
 }
 
-Expression recomputation(Expression s,Scope sc,Id[] inner=null,Id[] later=null){ // (the copy of a classical statement that the reversal of a block recomputes; `inner`: the variables of `with` statements, also of enclosing ones, e.g., the components that they move out and write back; `later`: the variables that later statements of the block define)
+Expression recomputation(Expression s,Scope sc,Id[] inner=null,Id[] later=null){
+	static if(language==silq) if(cast(IterationCount)s) return s.copy();
+	return recomputationImpl(s,sc,inner,later);
+}
+private Expression recomputationImpl(Expression s,Scope sc,Id[] inner,Id[] later){ // (the copy of a classical statement that the reversal of a block recomputes; `inner`: the variables of `with` statements, also of enclosing ones, e.g., the components that they move out and write back; `later`: the variables that later statements of the block define)
 	Expression.CopyArgs cargs;
 	static if(language==silq){
 		auto own=declaredWithin(s);
@@ -2821,6 +2938,7 @@ Expression recomputation(Expression s,Scope sc,Id[] inner=null,Id[] later=null){
 				if(auto fe=cast(ForExp)x) bdy=fe.bdy;
 				else if(auto re=cast(RepeatExp)x) bdy=re.bdy;
 				else if(auto we=cast(WhileExp)x) bdy=we.bdy;
+				else if(auto dw=cast(DoWhileExp)x) bdy=dw.bdy;
 				if(!bdy||!definedWithin(bdy).canFind(n)) continue;
 				auto inBody=declaredWithin(bdy);
 				if(bdy.subexpressions.any!((y){ auto id=cast(Identifier)y; return id&&nameOf(id)==n&&id.meaning&&!isVersionOf(id.meaning,inBody); })) return true;
@@ -3055,6 +3173,15 @@ Expression projection(Expression s,Scope sc,Id[] drop=null,Id[] inner=null,Id[] 
 		auto bdy=part(re.bdy);
 		if(!bdy||carriedLost(re.bdy,bdy)) return null;
 		res=new RepeatExp(re.num.copy(),bdy);
+	}else if(auto we=cast(WhileExp)s){
+		auto bdy=part(we.bdy);
+		if(!bdy||readsDropped(we.cond)||carriedLost(we.bdy,bdy)) return null;
+		res=new WhileExp(we.cond.copy(),bdy);
+	}else if(auto dw=cast(DoWhileExp)s){
+		if(dw.reset&&!dw.implicitReset) return null;
+		auto bdy=part(dw.bdy,dw.cond);
+		if(!bdy||readsDropped(dw.cond)||carriedLost(dw.bdy,bdy)) return null;
+		res=new DoWhileExp(bdy,dw.cond.copy(),null);
 	}else if(auto we=cast(WithExp)s){ // (the classical parts of the transformation and the body, e.g., `with { } do { k*=2; }` for `with { a:=xs[j]; } do { k*=2; a:=H(a); }`)
 		auto changes=changedNames(we.bdy);
 		if(changedNames(we).any!(n=>drop.canFind(n)&&!changes.canFind(n))) return null; // (a classical component that the inverse writes back)
@@ -4218,6 +4345,18 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 		}
 		break;
 	}
+	static if(language==silq) if(hoistClassical){
+		Expression[] counted;
+		foreach(i,s;statements) counted~=countedLoop(s,sc,(Id n){
+			bool r=given.canFind(n);
+			foreach(t;chain(statements[i+1..$],middle)){
+				auto fe=cast(ForgetExp)t;
+				if(!r&&!(fe&&!fe.val&&fe.var.type&&fe.var.type.isClassical())) walkIdentifiers(t,(Identifier id){ if(nameOf(id)==n) r=true; }); // (not the forgets that the analysis adds after the loop)
+			}
+			return r;
+		});
+		statements=counted;
+	}
 	if(hoistClassical){ // (`given`: the variables whose values the reversal receives, e.g., the classical results of a function; `alive`: the variables that the reversal of an enclosing block recomputes; `copied`: the variables of an enclosing block whose changes are recomputed on copies, see `lowerLetDefine`)
 		auto defined=middle.map!definedNames.joiner.array; // (received after the recomputation, which they are checked against)
 		static if(language==silq) Id[] givenAfter(size_t i){ return given.filter!(n=>!usesUp(n,statements[i+1..$].filter!(t=>!movedIntoItself(t,n)).array)).array; } // (not a definition that moves the variable into its own new version, which keeps the received version, see `movedIntoItself`)
@@ -4371,7 +4510,7 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 				projections[i]=null;
 				static if(language==silq) if(!recomputed[i]&&!dead[i]){
 					auto drop=changed[i].filter!(n=>!recomputable(n)||after.canFind(n)&&!defined.canFind(n)).array; // (variables whose current versions the reversal changes in place, e.g., a variable of an enclosing block that a `let` expression returns, in a loop that also changes one that it consumes)
-					auto p=projection(s,sc,drop);
+					auto p=replacing(s)?null:projection(s,sc,drop);
 					void consider(Expression p){
 						auto pnames=definedNames(p),pchanges=changed[i].filter!(n=>!drop.canFind(n)).array; // (all of the others, see `projection`)
 						auto receives=cast(DefineExp)s&&cast(CallExp)unwrap((cast(DefineExp)s).e2); // (the reversed call receives the classical results, see `callProjection`)
@@ -4513,6 +4652,15 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 		}
 		enum redefinitionError="reversal of redefinitions of classical variables not supported yet";
 		Expression reversal(size_t i){
+			static if(language==silq) if(cast(IterationCount)statements[i]){ // (the versions before the loop are not available, unless an enclosing block recomputes them, see `NeedOld`)
+				auto vars=blockedAt.joiner.array;
+				auto error=unsupportedReversal((cast(LetExp)(cast(IterationCount)statements[i]).e2).s.s[$-1]);
+				if(needOld&&vars.length) needOld.errors~=q(vars,statements[i].loc,error);
+				else sc.error(error,statements[i].loc);
+				auto r=mk!ErrorExp(statements[i].loc);
+				r.setSemError();
+				return r;
+			}
 			static if(language==silq) if(auto fe=cast(ForgetExp)statements[i]) if(fe.val) if(auto id=cast(Identifier)unwrap(fe.var)){
 				if(id.type&&id.type.isClassical()&&(aliveAt[i].canFind(nameOf(id))||givenAfter(i).canFind(nameOf(id)))){ // (the forgotten value is recomputed or received, it is checked)
 					auto var=id.copy();
@@ -4605,6 +4753,20 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 					r.setSemError();
 					return r;
 				}
+			}
+			static if(language==silq) if(!recomputed[i]&&!projections[i]&&replacing(statements[i])){
+				auto lost=enclosingInPlace?changed[i].filter!(n=>!innerAt(i,n)).array:null; // (the reversals of the enclosing blocks may need the versions before it, e.g., of `y` for `with { if c { y=y+1; } } do { … }`)
+				Expression r;
+				if(lost.length){
+					if(needOld) needOld.errors~=q(chain(lost,blockedAt.joiner.filter!(m=>!lost.canFind(m))).array,statements[i].loc,unsupportedReversal(statements[i]));
+					else sc.error(unsupportedReversal(statements[i]),statements[i].loc);
+					r=mk!ErrorExp(statements[i].loc);
+					r.setSemError();
+				}else{ // (nothing reads them, see above)
+					r=new CompoundExp([]);
+					r.loc=statements[i].loc;
+				}
+				return r;
 			}
 			static if(language==silq) if(auto be=cast(ABinaryExp)statements[i]) if(isOpAssignExp(be)) if(auto id=cast(Identifier)unwrap(be.e1)){
 				auto n=nameOf(id);
@@ -4852,6 +5014,67 @@ Expression[] reverseStatements(Expression[] statements,Expression[] middle,Scope
 	return chain(middle,statements.retro.map!reversed).array;
 }
 
+static if(language==silq)
+Expression[] reverseTransformation(WithExp we,Scope sc,bool unchecked,bool noImplicitDup,scope bool delegate(Id) fromOutside,Id[] locals){ // (the inverse of the transformation of a `with` statement; where the changes of its classical variables cannot be reversed in place, e.g., for `if x==0 { x+=1; }`, it recomputes them, as a reversed function does; `fromOutside`: the variables declared before the statement; `locals`: the classical ones of the transformation that are available after it)
+	auto stms=we.trans.s,consuming=ConsumingReads(stms);
+	Expression[] inverse(bool recompute,Expression[] checks=null){
+		auto previous=enclosingInPlace;
+		scope(exit) enclosingInPlace=previous;
+		if(recompute) enclosingInPlace=false;
+		return reverseStatements(stms,checks,sc,unchecked,noImplicitDup,recompute);
+	}
+	bool succeeds(ref Expression[] r,bool recompute,Expression[] checks=null){
+		sc.handler.suppress++;
+		scope(exit) sc.handler.suppress--;
+		auto errors=sc.handler.nsuppressed;
+		r=inverse(recompute,checks);
+		return sc.handler.nsuppressed==errors;
+	}
+	bool loses(size_t i){ // (the last version of a classical variable that earlier statements define or change, e.g., `forget(n);` after `n+=1;`)
+		auto fe=cast(ForgetExp)stms[i];
+		if(!fe||fe.val) return false;
+		return fe.var.subexpressions.any!((x){
+			auto id=cast(Identifier)x;
+			return id&&id.type&&id.type.isClassical()&&stms[0..i].any!(s=>definedNames(s).canFind(nameOf(id))||changedNames(s).canFind(nameOf(id)));
+		});
+	}
+	Expression[] r;
+	if(!iota(stms.length).any!loses&&succeeds(r,false)) return r;
+	auto inBody=changedNames(we.bdy)~definedWithin(we.bdy);
+	bool recomputable(Expression s){ // (from the versions before the `with` statement, which are only available if neither the transformation nor the body changes them, e.g., not for `a:=n; n:=a+1;`, nor for `x:=n;` before `do { n+=1; }`)
+		auto classical=classicalEscapingNames(s);
+		if(chain(definedNames(s).filter!(n=>classical.canFind(n)),changedNames(s)).any!fromOutside) return false;
+		return !s.subexpressions.any!((x){
+			auto id=cast(Identifier)x;
+			return id&&id.type&&id.type.isClassical()&&inBody.canFind(nameOf(id))&&fromOutside(nameOf(id));
+		});
+	}
+	if(stms.all!recomputable&&succeeds(r,true)){
+		int recomputes(Expression[] r,Id n){ // (-1 if it reads the version after the body, 1 if it computes the variable again, 0 otherwise, e.g., for a variable of the body of a `do`-`while` loop)
+			foreach(s;r){
+				if(readsBeforeDefining(s,n,true)) return -1;
+				if(definedNames(s).canFind(n)) return 1;
+			}
+			return 0;
+		}
+		auto names=locals.sort!((a,b)=>a.str<b.str).filter!(n=>recomputes(r,n)>=0).array;
+		auto loc=we.trans.loc;
+		Expression[] saves,checks;
+		foreach(n;names){ // (of the versions after the body, which are the recomputed ones unless the body changes them)
+			if(!inBody.canFind(n)||!recomputes(r,n)){
+				saves~=mk!ForgetExp(loc,mk!Identifier(loc,n),null);
+				continue;
+			}
+			auto saved=freshName(),var=mk!Identifier(loc,n);
+			var.moved=true;
+			saves~=mk!DefineExp(loc,mk!Identifier(loc,saved),var);
+			checks~=mk!ForgetExp(loc,mk!Identifier(loc,saved),mk!Identifier(loc,n));
+		}
+		if(!checks.length||succeeds(r,true,checks)&&names.all!(n=>recomputes(r,n)>=0)) return saves~r;
+	}
+	return inverse(false); // (it reports the errors)
+}
+
 Expression stripElaborationCoercions(Expression e){ // re-derive pattern coercions against current types in the adjoint
 	if(auto tae=cast(TypeAnnotationExp)e){
 		auto inner=stripElaborationCoercions(tae.e);
@@ -5072,7 +5295,8 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		return lowerDefine!flags(de.e2,nrhs,de.loc,sc,unchecked,noImplicitDup,defer,old,needOld);
 	}
 	if(auto ae=cast(AssignExp)e){
-		sc.error("reversal of functions containing assignments not supported yet",ae.loc);
+		static if(language==silq) sc.error(unsupportedReversal(ae),ae.loc);
+		else sc.error("reversal of functions containing assignments not supported yet",ae.loc);
 		return error();
 	}
 	if(isOpAssignExp(e)){
@@ -5190,11 +5414,12 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		return res;
 	}
 	if(auto we=cast(WhileExp)e){
-		sc.error("reversal of while loops not supported yet",we.loc);
+		static if(language==silq) sc.error(unsupportedReversal(we),we.loc);
+		else sc.error("reversal of while loops not supported yet",we.loc);
 		return error();
 	}
 	static if(language==silq) if(auto dw=cast(DoWhileExp)e){
-		sc.error("reversal of do-while loops not supported yet",dw.loc);
+		sc.error(unsupportedReversal(dw),dw.loc);
 		return error();
 	}
 	if(auto re=cast(RepeatExp)e){

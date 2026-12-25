@@ -7233,7 +7233,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			stmts~=ce2; // (the call does not return either, so it does not consume the other variables)
 			static if(language==silq) if(auto bs=cast(BlockScope)sc) if(bs.isLetBody&&bs.letExp){ // (the code after the loop in the body of a `let` expression and its value do not run either, but the lowering cannot drop the value: the variables that the call consumes and that they mention are defined again, by values of their types after the loop, e.g., `a` in `let { a:=n; while true { a+=1; } } in a`)
 				SetX!Id mentioned;
-				void mention(Expression e){ visitStm(e,(Expression x){ if(auto id=cast(Identifier)x) mentioned.insert(varName(id)); }); }
+				void mention(Expression e){
+					import ast.semantic_:walkIdentifiers;
+					visitStm(e,(Expression x){
+						if(auto id=cast(Identifier)x) mentioned.insert(varName(id));
+						else if(cast(LambdaExp)x||cast(FunctionDef)x) walkIdentifiers(x,(Identifier id){ mentioned.insert(varName(id)); }); // (also what a closure captures, e.g., `a` for `b:=(λ()⇒a+1)();`)
+					});
+				}
 				mention(bs.letExp.e);
 				if(sc.loopContinuation.target is loop) foreach(st;sc.loopContinuation.stms) mention(st);
 				foreach(p;bs.positions) foreach(st;p[0].s[min(p[1]+1,$)..$]) mention(st); // (also the code after the blocks around the loop in the body, e.g., `b:=a+1;` after the block of a sliced `while true { a+=1; y[0]:=X(y[0]); }`, whose loop counts the iterations)

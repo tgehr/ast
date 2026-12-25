@@ -32,6 +32,7 @@ abstract class ErrorHandler{
 	//string code;
 	int nerrors=0;
 	int suppress=0; // TODO: can we avoid this?
+	int nsuppressed=0; // (the errors that `suppress` did not report)
 	private int tabsize=8;
 
 	void report(ErrorType ty, lazy string msg, Location loc) {
@@ -42,6 +43,7 @@ abstract class ErrorHandler{
 	}
 
 	final void error(lazy string msg, Location loc) {
+		if(suppress) nsuppressed++;
 		return report(ErrorType.error, msg, loc);
 	}
 	final void run_error(lazy string msg, Location loc) {
