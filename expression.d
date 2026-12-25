@@ -544,6 +544,7 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 		auto r=new OpenExp(e.copy(args));
 		r.witnessNames=witnesses.length?witnesses.map!(w=>w.getId).array:witnessNames;
 		r.openedArray=witnesses.length?!!cast(ArrayTy)opened[witnesses.length-1]:openedArray;
+		if(auto type=witnesses.length?cast(UnionTy)opened[0]:openedUnion) r.openedUnion=type.copy(args);
 		r.declares=declares;
 		r.scalar=scalar;
 		if(args.preserveSemantic){
@@ -605,6 +606,7 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 	Expression[] opened; // (as for `DefineExp`)
 	Id[] witnessNames; // (as for `DefineExp`)
 	bool openedArray; // (as for `DefineExp`)
+	Expression openedUnion; // (as for `DefineExp`)
 	bool declares=true; // (otherwise, they are the witnesses of a `const` parameter, see `ast.semantic_.openParameters`, or of another argument that is the same variable, see `openArguments`)
 	override void setConstLookup(bool constLookup){
 		e.setConstLookup(constLookup);
@@ -1521,6 +1523,7 @@ class Identifier: Expression{
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		rhs=rhs.eval(); // (the value of the variable, also from a stated type, see `unify`)
 		if(id !in subst) return this==rhs||(meet?isSubtype(this,rhs):isSubtype(rhs,this))||sameValue(rhs); // (also another version of the same variable, e.g., a split)
+		if(subst[id].witness&&type&&hasKnownValueType(rhs)&&!isSubtype(rhs.type,type)) return false; // (e.g., not `a+k` for `b:!𝔹` in `b+n` for `(a+k)+l`, which has other solutions, see `BinaryExp.unifySum`)
 		if(this==rhs){
 			if(subst[id].bound(meet)&&subst[id].bound(meet)!=this) return false;
 			subst[id].add(this,meet);
@@ -3261,6 +3264,7 @@ class IteExp: Expression{
 	}
 	Expression condForget=null; // manual re-derivation of the condition
 	byte neverTaken=-1; // (the branch that a literal condition never takes, as written: 1 for `then`, 2 for `othw`, 0 for neither or where that branch is empty; decided by the first analysis or before a transformation changes the branches, and kept by copies, also where a substitution makes the condition constant, see `ast.semantic_.decideNeverTaken`)
+	bool opensArrays; // (the arrays that its branches define again are opened, see `ast.semantic_.openUpdatedVariable`)
 	Id[] mergeWitnessNames; // (of the witnesses of its merge, which the analysis of a copy reuses, see `ast.scope_.Scope.mergeWitnesses`)
 	Id[] mergeWitnessVars; // (the merged variables of those witnesses, by which a copy reuses them)
 	static if(language==silq) Expression[] uncomputation; // (as `ForgetExp.uncomputation`, for variables that both branches forget, which the reversal recomputes before the reversed statement, see `ast.reverse.resolveForgets`)

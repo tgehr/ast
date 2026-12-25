@@ -1335,20 +1335,26 @@ bool mayOverlap(Expression t1,Expression t2){ // (the types have common values, 
 	auto u1=unknownLengths(t1),u2=unknownLengths(t2);
 	return joinTypes(u1,u2)&&meetTypes(u1,u2);
 }
-Expression openedAsArray(Expression rhs,bool openedArray,ExpSemContext context){ // (the value of a copy of a definition or an assignment that opened an array, where it has the type of a vector, e.g., in the copies of the body of a loop that start from the types before the loop, see `ast.looplowering.sliceLoop`: it is opened as the array, with the witness that the copied code mentions, e.g., `n₍₂₅₎` in `y:=y~vector(1,0:𝔹); z:=measure[𝔹^n₍₂₅₎](dup(y));`)
+Expression openedAsArray(Expression rhs,bool openedArray,ExpSemContext context,bool unions=false){ // (`unions`: also where it has the type of a union of vectors, e.g., `⋃[n:!ℕ]. 𝔹^(n+1)`, whose witness would not be the length; the value of a copy of a definition or an assignment that opened an array, where it has the type of a vector, e.g., in the copies of the body of a loop that start from the types before the loop, see `ast.looplowering.sliceLoop`: it is opened as the array, with the witness that the copied code mentions, e.g., `n₍₂₅₎` in `y:=y~vector(1,0:𝔹); z:=measure[𝔹^n₍₂₅₎](dup(y));`)
 	if(!openedArray||rhs.isSemError()) return rhs;
-	auto vt=cast(VectorTy)rhs.type;
-	if(!vt) return rhs;
+	auto type=rhs.type;
+	SetX!Id bound;
+	if(unions) for(auto ut=cast(UnionTy)type;ut;ut=cast(UnionTy)type){
+		if(ut.name) bound.insert(ut.name);
+		type=ut.cod;
+	}
+	auto vt=cast(VectorTy)type;
+	if(!vt||vt.next.freeVars.any!(id=>!!(id.id in bound))) return rhs;
 	auto tae=mk!TypeAnnotationExp(rhs.loc,rhs,arrayTy(vt.next),TypeAnnotationType.annotation);
 	return expressionSemantic(tae,context);
 }
 Expression openedAsUnion(Expression rhs,Expression openedUnion,ExpSemContext context){ // (as `openedAsArray`, where the original opened a union and the value has the type of a member, e.g., `dup(v):⋃[n:!ℕ]. !ℕ^(n₍₂₎+n)` for `dup(v)` of type `!ℕ^n₍₂₎` in the first iteration of the analysis of the copy of a loop: the copy also declares the witness that the statements after it mention)
-	if(!openedUnion||rhs.isSemError()||!rhs.type||cast(UnionTy)rhs.type) return rhs;
+	if(!openedUnion||rhs.isSemError()||!rhs.type) return rhs;
 	auto sc=context.sc;
 	if(openedUnion.freeIdentifiers.any!(id=>!sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null))) return rhs;
 	Expression.CopyArgs cargs;
 	auto type=typeSemantic(expressionSemantic(openedUnion.copy(cargs),expSemContext(sc,ConstResult.yes,InType.yes)),sc);
-	if(!type||!isSubtype(rhs.type,type)) return rhs;
+	if(!type||rhs.type==type||!isSubtype(rhs.type,type)) return rhs; // (also another union, e.g., `⋃[n:!ℕ][m:!ℕ]. !ℕ^((n₍₂₎+n)+m)`, whose witnesses would not have the values of those in the original)
 	auto tae=mk!TypeAnnotationExp(rhs.loc,rhs,type,TypeAnnotationType.annotation);
 	return expressionSemantic(tae,context);
 }
@@ -1550,7 +1556,8 @@ Expression expressionSemanticImpl(OpenExp oe,ExpSemContext context){
 		return oe;
 	}
 	if(!context.inType||opensInType(sc)){ // (a copy of the opening of an array whose operand has the type of a vector here, see `openedAsArray`)
-		oe.e=openedAsArray(oe.e,oe.openedArray,context);
+		oe.e=openedAsArray(oe.e,oe.openedArray,context,language==silq&&!oe.openedUnion);
+		static if(language==silq) oe.e=openedAsUnion(oe.e,oe.openedUnion,context); // (e.g., for `y:=grow(y,i); a+=len(y);` in a loop with `y:⋃[i:!ℕ]. 𝔹^(s+i)`, whose copy starts with `y:𝔹^s`)
 		propErr(oe.e,oe);
 		if(oe.isSemError()) return oe;
 	}
@@ -1826,7 +1833,58 @@ private bool unionValue(Expression v,Scope sc){ // (whether the value of a forge
 	auto decl=cast(VarDecl)sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null);
 	return decl&&!!cast(UnionTy)typeForDecl(decl);
 }
-CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (a variable of a union type whose component a statement updates is opened first, by `x=x` or `x:=x`, e.g., after a conditional whose branches give it different witnesses, see `openUnions`, as is one that an update changes itself, e.g., `x+=1`, or that a forget with a value consumes, e.g., `forget(q=v)` for `v:!𝔹[]`, whose value then converts to the type of the opened variable, unless the value is a variable of a union type, see `unionValue`, and the aggregates whose components a copy of an analyzed replacement of components borrows, e.g., `with { c:=y[0]; } do { c=d; }` for `y[0]=d`, see `lowerIndexReplacement`, as for the replacement)
+static if(language==silq)
+bool readsOnlyLength(Expression e,Id name){ // (whether the expression `e`, which is not analyzed yet, reads the length of the variable `name`, but not the variable otherwise)
+	size_t reads=0,lengths=0;
+	foreach(x;e.subexpressions){
+		if(auto id=cast(Identifier)x) if(id.id==name) reads++;
+		if(auto fe=cast(FieldExp)x) if(fe.f.name=="length") if(auto id=cast(Identifier)fe.e) if(id.id==name) lengths++;
+	}
+	return lengths&&reads==lengths;
+}
+static if(language==silq)
+Id[] consumedWithLength(Expression e,Scope sc){ // (the variables that the statement `e`, which is not analyzed yet, consumes and whose lengths it reads, e.g., `z` in `(a,b):=split[1,z.length-1](z);`)
+	SetX!Id lengths,consumed;
+	ProductTy functionType(Expression f){ // (if it is known already)
+		auto ce=cast(CallExp)f;
+		auto idx=cast(IndexExp)f; // (e.g., `split[1,n]`)
+		if(ce||idx){
+			auto ft=idx?functionType(idx.e):ce.isSquare?functionType(ce.e):null;
+			return ft&&ft.isSquare?cast(ProductTy)ft.cod:null;
+		}
+		auto id=cast(Identifier)f;
+		auto decl=id?id.meaning?id.meaning:sc.lookup(mk!Identifier(e.loc,id.id),false,true,Lookup.probing,null):null;
+		if(auto fd=cast(FunctionDef)decl) return cast(ProductTy)fd.ftype;
+		return decl?cast(ProductTy)typeForDecl(decl):null;
+	}
+	void scan(Expression x,bool consumes){
+		if(!x||cast(LambdaExp)x||cast(FunctionDef)x||cast(LetExp)x||cast(IteExp)x) return;
+		if(auto id=cast(Identifier)x){ if(consumes&&!id.meaning) consumed.insert(id.id); return; }
+		if(auto fe=cast(FieldExp)x) if(auto id=cast(Identifier)fe.e){
+			if(fe.f.name=="length"&&!id.meaning) lengths.insert(id.id);
+			return;
+		}
+		if(auto tae=cast(TypeAnnotationExp)x){ scan(tae.e,consumes); scan(tae.t,false); return; }
+		if(auto tpl=cast(TupleExp)x){ foreach(c;tpl.e) scan(c,consumes); return; }
+		if(auto vec=cast(VectorExp)x){ foreach(c;vec.e) scan(c,consumes); return; }
+		if(auto cat=cast(CatExp)x){ scan(cat.e1,consumes); scan(cat.e2,consumes); return; }
+		if(auto ce=cast(CallExp)x){
+			scan(ce.e,false);
+			auto ft=ce.isSquare?null:functionType(ce.e);
+			auto tpl=cast(TupleExp)ce.arg;
+			if(ft&&ft.isTuple&&tpl&&tpl.length==ft.nargs) foreach(i,c;tpl.e) scan(c,!ft.isConst[i]);
+			else scan(ce.arg,ft&&!ft.isConst.any);
+			return;
+		}
+		foreach(c;x.components) scan(c,false);
+	}
+	if(auto de=cast(DefineExp)e) scan(de.e2,true);
+	else if(auto ae=cast(AAssignExp)e) scan(ae.e2,!!cast(AssignExp)ae);
+	else if(auto ret=cast(ReturnExp)e) scan(ret.e,true);
+	else if(cast(CallExp)e) scan(e,false);
+	return lengths.array.filter!(name=>name in consumed).array.sort!((a,b)=>a.str<b.str).array;
+}
+CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (a variable of a union type whose component a statement updates is opened first, by `x=x` or `x:=x`, e.g., after a conditional whose branches give it different witnesses, see `openUnions`, as is one that an update changes itself, e.g., `x+=1`, or that a forget with a value consumes, e.g., `forget(q=v)` for `v:!𝔹[]`, whose value then converts to the type of the opened variable, unless the value is a variable of a union type, see `unionValue`, and the aggregates whose components a copy of an analyzed replacement of components borrows, e.g., `with { c:=y[0]; } do { c=d; }` for `y[0]=d`, see `lowerIndexReplacement`, as for the replacement; also a quantum array that a branch of a conditional under quantum control defines again, so that both branches have the witness of its length, e.g., for `if q { z:=flip(z); }` with `z:𝔹[]` and `def flip[n:!ℕ](x:𝔹^n):𝔹^n`)
 	Expression[] lhss;
 	if(auto de=cast(DefineExp)e) lhss~=de.e1;
 	else if(auto ae=cast(AAssignExp)e) lhss~=ae.e1;
@@ -1856,12 +1914,36 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 			opens~=mk!DefineExp(id.loc,lhsId,rhsId);
 		}
 	}
+	static if(language==silq) VarDecl declOf(Id name){ return cast(VarDecl)sc.lookup(mk!Identifier(e.loc,name),false,true,Lookup.probing,null); }
+	static if(language==silq) void openArray(Id name){
+		auto decl=declOf(name);
+		if(!decl||decl.isConst||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()) return;
+		auto type=typeForDecl(decl);
+		if(!type||type.isClassical()||!cast(ArrayTy)type&&!cast(UnionTy)type) return;
+		auto lhsId=mk!Identifier(e.loc,name),rhsId=mk!Identifier(e.loc,name);
+		rhsId.moved=true;
+		opens~=mk!DefineExp(e.loc,lhsId,rhsId);
+	}
+	static if(language==silq) static Expression lengthsOpened; // (the statement whose variables are opened now: only once, as below)
+	static if(language==silq) if(e !is lengthsOpened&&(cast(DefineExp)e||cast(AAssignExp)e||cast(ReturnExp)e||cast(CallExp)e))
+		foreach(name;consumedWithLength(e,sc)) openArray(name);
+	static if(language==silq) if(auto ite=cast(IteExp)e) if(!ite.cond.isSemFinal()&&!ite.opensArrays){
+		ite.opensArrays=true; // (once, as the definition of a variable may be erroneous)
+		bool quantum(Id name){
+			auto decl=declOf(name),type=decl?typeForDecl(decl):null;
+			return type&&!type.isClassical();
+		}
+		auto quantumCond=ite.cond.freeVars.any!(id=>quantum(id.id)&&!readsOnlyLength(ite.cond,id.id));
+		foreach(name;loopChangedNames(ite.then,ite.othw).array.sort!((a,b)=>a.str<b.str))
+			if(ite.cond.freeVars.any!(id=>id.id==name)?readsOnlyLength(ite.cond,name):quantumCond) openArray(name); // (also where the condition reads the length, which its facts are about, e.g., for `if z.length>1 { (a,b):=split[1,z.length-1](z); z:=b~a; }`)
+	}
 	if(!opens.length) return null;
 	auto r=new CompoundExp(opens.map!(open=>statementSemantic(open,sc,flags,resetConst)).array);
 	r.loc=e.loc;
+	static if(language==silq) lengthsOpened=e;
 	r.s~=statementSemantic(e,sc,flags,resetConst);
 	foreach(x;r.s) propErr(x,r);
-	r.type=unit;
+	r.type=r.s[$-1].type&&isEmpty(r.s[$-1].type)?r.s[$-1].type:unit; // (e.g., for a `return` statement)
 	if(!r.isSemError()) r.setSemCompleted();
 	return r;
 }
@@ -2654,6 +2736,9 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		auto nerrorsReversal=sc.handler.nerrors;
 		with_.itrans=new CompoundExp(reverseStatements(with_.trans.s,[],sc,unchecked,noImplicitDup)); // TODO: fix (this is incomplete)
 		with_.itrans.loc=with_.trans.loc;
+		static if(language==silq) visitStm(with_.itrans,(Expression x){ // (the values that it opens have the witnesses that the transformation declared, see `openWithKnownWitnesses`, e.g., the length of `z:𝔹[]` for `with { t:=copy(z); }do{ … }` with `def copy[n:!ℕ](const x:𝔹^n)qfree ⇒ dup(x);`)
+			if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnessNames.length&&oe.witnessNames.all!(n=>transLocals.any!(local=>local[0]==n&&local[1]))) oe.declares=false;
+		});
 		static if(language==silq){ sc.withTransInverse=true; scope(exit) sc.withTransInverse=false; }
 		auto nerrors=sc.handler.nerrors;
 		bool reversalFailed=nerrors!=nerrorsReversal; // (the statements that it cannot reverse are erroneous copies, whose analysis would report follow-up errors, e.g., for the temporaries of a component replacement in a branch: it is analyzed without reporting them)
@@ -7522,7 +7607,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 	void updateLhs(){
 		static if(language==silq) be.e2=weakenUpdated(be.assignee?be.assignee:be.e1,be.e2,typeConstBlocks,!!be.assignee,context);
 		if(be.e2.type){
-			be.e2=openedAsUnion(openedAsArray(be.e2,be.openedArray,context),be.openedUnion,context);
+			be.e2=openedAsUnion(openedAsArray(be.e2,be.openedArray,context,!be.openedUnion),be.openedUnion,context);
 			if(!be.e2.isSemError()) be.e2=openPatternComponents(be.e1,be.e2,context.nestConsumed);
 			auto initializer=be.e2;
 			if(initializer.isSemCompleted()&&initializer.isConstant())
@@ -9479,7 +9564,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 			checkCompat(tae.e,type); // TODO: ok?
 		}else assert(ae.isSemError());
 	}
-	if(!ae.isSemError()) ae.e2=openedAsUnion(openedAsArray(ae.e2,ae.openedArray,context.nestConsumed),ae.openedUnion,context.nestConsumed);
+	if(!ae.isSemError()) ae.e2=openedAsUnion(openedAsArray(ae.e2,ae.openedArray,context.nestConsumed,!ae.openedUnion),ae.openedUnion,context.nestConsumed);
 	auto rhsType=ae.e2.type;
 	if(!ae.isSemError()&&(cast(UnionTy)rhsType||cast(ArrayTy)rhsType)) rhsType=openUnions(ae.e1,ae.e2,ae.witnesses,ae.opened,ae.witnessNames,rhsType,sc); // (a strong update, as a definition)
 	if(rhsType) checkCompat(ae.e1,rhsType);
@@ -10577,7 +10662,12 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					aty=tt&&i<tt.length?tt[i]:null;
 				}
 				dependent=dependsOnValue(ft.cod,ft.names[i],aty); // (e.g., not on `measure(q)` for `!𝔹^x.length` with `q:𝔹^n`)
-				if(dependent&&!whole&&cast(ArrayTy)aty&&!(aty.isClassical()&&exp.getAnnotation()>=pure_)&&lengthOnly(ft.cod,ft.names[i])){ // (only on the length of the array, which it opens, as for a generic parameter, see `openArguments`)
+				static bool ofVectors(Expression type){ // (e.g., `⋃[n:!ℕ]. !ℕ^(2·n)`)
+					auto ut=cast(UnionTy)type;
+					while(ut&&cast(UnionTy)ut.cod) ut=cast(UnionTy)ut.cod;
+					return ut&&cast(VectorTy)ut.cod;
+				}
+				if(dependent&&!whole&&(cast(ArrayTy)aty&&!(aty.isClassical()&&exp.getAnnotation()>=pure_)||ofVectors(aty))&&lengthOnly(ft.cod,ft.names[i])){ // (only on the length of the array, which it opens, as for a generic parameter, see `openArguments`)
 					exp=openOperand(exp,acontext,true);
 					dependent=dependsOnValue(ft.cod,ft.names[i],exp.type);
 				}
@@ -15162,7 +15252,10 @@ FixedPointDeclaration[] reanalyzeInferringDependents(FunctionDef fd,FixedPointDe
 		if(!ufd||ufd.sstate==SemState.started||ufd.isSemError()||(!ufd.inferringReturnType&&!ufd.inferAnnotation&&!ufd.tainted)) continue; // (as in `reanalyzeDependents`)
 		if(reanalyzed.canFind(ufd)) continue;
 		reanalyzed~=ufd;
-		assert(!ufd.ftypeFinal);
+		if(ufd.ftypeFinal){ // (all functions that only wait for each other are final before any of them is analyzed again, see `semantic`, e.g., `f` in `def main(){ return f(); }` for the elimination of the early returns of `f`, which can change its type)
+			if(ufd.sstate==SemState.passive&&ufd.scope_) reanalyzePassiveFunction(ufd);
+			continue;
+		}
 		assert(!!ufd.scope_);
 		resetFunction(ufd,fd);
 		//imported!"util.io".writeln("REANALYZING: ",ufd," ",ufd.ftype," BECAUSE OF ",fd," ",fd.ftype," ",dependents.length);
@@ -15435,12 +15528,14 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 		static if(language==psi) if(type){
 			if(auto visible=eliminateVariables(type,(Declaration d)=>isBodyLocal(fd,d))) type=visible;
 		}
+		type=weakenPartTypes(type,(Declaration d)=>isBodyLocal(fd,d)||fd.params.any!(p=>p is d.canonicalSource));
 		if(!fd.ret){
 			fd.ret=type;
 			setFtype(fd,true);
 			return true;
 		}
 		if(auto nret=joinTypes(fd.ret,type)){
+			nret=widenUnions(nret,fd.ret);
 			//imported!"util.io".writeln("WIDENTYPE: ",fd," ",fd.ret," ",type," ",nret);
 			if(nret!=fd.ret){
 				if(fd.sealed) fd.unseal();

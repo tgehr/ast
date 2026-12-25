@@ -898,6 +898,45 @@ Ret!witness typeExplicitConversion(bool witness=false)(Expression from,Expressio
 	}
 	return typeof(return).init;
 }
+private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabeled){ // (for a coercion of a vector to a union of vectors: the value of the bound variable of its first layer for which the lengths are the same if those of the other layers are `0`, e.g., `m sub n` for `𝔹^m` and `⋃[k:!ℕ]. 𝔹^(n+k)`, which fails if `m<n`)
+	auto fv=cast(VectorTy)from;
+	if(!fv||to.dom!=ℕt(true)) return null;
+	auto n=to.freshName(from);
+	auto u=to.relabel(n);
+	relabeled=u;
+	Id[] others; // (the bound variables of the other layers)
+	auto member=u.cod;
+	for(auto ut=cast(UnionTy)member;ut;ut=cast(UnionTy)member){
+		if(ut.dom!=ℕt(true)&&ut.dom!=Bool(true)) return null;
+		auto m=ut.freshName(from,varTy(n,u.dom));
+		while(others.canFind(m)) m=m.apos;
+		others~=m;
+		member=ut.relabel(m).cod;
+	}
+	auto tv=cast(VectorTy)member;
+	if(!tv) return null;
+	bool found=false;
+	Expression w=fv.num;
+	void subtract(Expression e){ // (`false` if another summand mentions the variable)
+		if(auto ae=cast(AddExp)e){
+			subtract(ae.e1);
+			subtract(ae.e2);
+			return;
+		}
+		if(auto id=cast(Identifier)e){
+			if(id.id==n&&!found){ found=true; return; }
+			if(others.canFind(id.id)) return;
+		}
+		if(!w||e.hasFreeVar(n)||others.any!(m=>e.hasFreeVar(m))||!e.type||!isSubtype(e.type,ℕt(true))){ w=null; return; }
+		auto r=new NSubExp(w,e);
+		r.loc=e.loc;
+		r.type=ℕt(true);
+		r.setSemCompleted();
+		w=r.eval();
+	}
+	subtract(tv.num);
+	return found&&w&&w.type&&isSubtype(w.type,ℕt(true))?w:null;
+}
 private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null,Expression[] same=null){
 	static if(witness){
 		if(isEmpty(from)) return new ExplosionConversion(from,to);
@@ -920,10 +959,17 @@ private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression fr
 					static if(witness) return new UnionPackConversion(from,to,w,r);
 					else return true;
 				}
+			if(annotationType==TypeAnnotationType.coercion) if(auto w=coercionWitness(from,tu,u))
+				if(auto r=typeExplicitConversion!witness(from,u.cod.substitute(u.name,w),annotationType,null,rest)){
+					static if(witness) return new UnionPackConversion(from,to,w,r);
+					else return true;
+				}
 			if(same.length&&same[0].type&&isSubtype(same[0].type,tu.dom)){ // (the member at the same value also where it converts without being a subtype, e.g., for `⋃[a:*]. !a × (a !→ a)`, where unification does not find `a`)
 				auto m=tu.freshName(from,same[0]);
 				auto v=tu.relabel(m);
-				if(auto r=typeExplicitConversion!witness(from,v.cod.substitute(m,same[0]),annotationType,null,rest)){
+				auto member=v.cod.substitute(m,same[0]);
+				auto fv=cast(VectorTy)from,mv=cast(VectorTy)member;
+				if(!fv||!mv||fv.num==mv.num) if(auto r=typeExplicitConversion!witness(from,member,annotationType,null,rest)){ // (not where a coercion would change the length, e.g., of an array to a member of `⋃[k:!ℕ]. 𝔹^(n·k)`)
 					static if(witness) return new UnionPackConversion(from,to,same[0],r);
 					else return true;
 				}

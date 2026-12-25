@@ -3838,6 +3838,7 @@ abstract class Scope{
 							auto nt=ot&&st?join(ot,st):null;
 							if((goneConstLocals.length||goneLocals.length)&&(packs(ot)||packs(st))) // (the join of the types without the locals of the branches keeps the relations between their components, which the locals are packed into unions for, see `ast.type.eliminateVariables`)
 								if(auto vot=visibleType(ot)) if(auto vst=visibleType(st)) if(auto vnt=join(vot,vst)) nt=vnt;
+							if(isLoop) nt=widenUnions(nt,st); // (`st`: at the start of the iteration)
 							if(auto jt=jointTypes.get(sym.getId,null)) nt=jt;
 							if(!nt||quantumControl&&!trivialSplit&&nt.hasClassicalComponent()){
 								splitSym(), sc.split(osym,null);

@@ -1915,6 +1915,63 @@ private Expression anyWitness(Expression dom){ // (a value of the domain of a un
 	if(type==NumericType.none) return null;
 	return type==NumericType.Bool?LiteralExp.makeBoolean(false):LiteralExp.makeInteger(0);
 }
+Expression widenUnions(Expression type,Expression previous){ // (the type `type` of an iteration of an inference, after `previous`: where it has more boolean witnesses, their sums become natural numbers, e.g., `⋃[m:!ℕ]. 𝔹^(m+1)` for `⋃[m:!𝔹][m':!𝔹]. 𝔹^((m+m')+1)` after `⋃[m:!𝔹]. 𝔹^(m+1)` for `repeat s { m:=measure(1:𝔹); z:=z~vector(m,1:𝔹); }`: otherwise, each iteration would add another one)
+	static size_t count(Expression type){
+		size_t r=0;
+		for(auto ut=cast(UnionTy)type;ut;ut=cast(UnionTy)type){
+			if(ut.dom==Bool(true)) r++;
+			type=ut.cod;
+		}
+		if(auto tt=cast(TupleTy)type) foreach(c;tt.types) r+=count(c);
+		else if(auto vt=cast(VectorTy)type) r+=count(vt.next);
+		else if(auto at=cast(ArrayTy)type) r+=count(at.next);
+		return r;
+	}
+	if(!type||!previous||type==previous) return type;
+	auto before=count(previous);
+	if(!before||count(type)<=before) return type;
+	Expression rec(Expression type){
+		if(cast(UnionTy)type){
+			Id[] names;
+			Expression[] doms;
+			auto members=type;
+			for(auto ut=cast(UnionTy)members;ut;ut=cast(UnionTy)members){
+				auto name=ut.freshName(type);
+				while(names.canFind(name)) name=name.apos;
+				names~=name;
+				doms~=ut.dom;
+				members=ut.relabel(name).cod;
+			}
+			members=rec(members);
+			Expression pack(Id[] names,Expression[] doms,Expression members){
+				foreach_reverse(i,name;names) members=unionOf(name,doms[i],members);
+				return members;
+			}
+			auto r=pack(names,doms,members);
+			foreach(i;0..names.length) if(i<names.length&&doms[i]==Bool(true)) for(size_t j=i+1;j<names.length;){
+				if(doms[j]==Bool(true)){
+					MapSX!(Id,Expression) subst;
+					subst[names[i]]=varTy(names[i],ℕt(true));
+					subst[names[j]]=LiteralExp.makeInteger(0);
+					auto nnames=names[0..j]~names[j+1..$],ndoms=doms[0..j]~doms[j+1..$],nmembers=members.substitute(subst).eval();
+					ndoms[i]=ℕt(true);
+					auto nr=pack(nnames,ndoms,nmembers);
+					if(isSubtype(r,nr)){
+						names=nnames, doms=ndoms, members=nmembers, r=nr;
+						continue;
+					}
+				}
+				j++;
+			}
+			return r;
+		}
+		if(auto tt=cast(TupleTy)type) return tupleTy(tt.types.map!(c=>rec(c)).array);
+		if(auto vt=cast(VectorTy)type) return vectorTy(rec(vt.next),vt.num);
+		if(auto at=cast(ArrayTy)type) return arrayTy(rec(at.next));
+		return type;
+	}
+	return rec(type);
+}
 UnionTy arrayUnion(ArrayTy at,Expression[] avoid){ // (`⋃[n:!ℕ]. τ^n` for `τ[]`, whose bound variable the types of `avoid` do not mention)
 	Id n=Id.s!"n";
 	while(only(cast(Expression)at).chain(avoid).any!(e=>e.hasFreeVar(n))) n=n.apos;
@@ -2379,32 +2436,58 @@ MapSX!(Id,Expression) lengthsOfArguments(Expression cod,MapSX!(Id,Expression) su
 }
 /// a supertype of `type` that does not mention the variables for which `eliminated` holds, as the join with a type that does not mention them, or `null`
 Expression eliminateVariables(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) packed=null){ // (`packed`: the eliminated variables whose values are available where the type is weakened, which unions keep, see `packWitness`)
+	return weakenPartTypes(eliminateVariablesImpl(type,eliminated,packed),eliminated);
+}
+/// `type` where the types of its parts do not mention variables for which `gone` holds and that the parts do not mention themselves, e.g., `!ℕ[]` instead of `!ℕ^(2·w.length)` for `x~x` in `⋃[x:!ℕ[]]. !ℕ^f(x~x).length`, a type of the result of a function with the parameter `w`: a substitution of `w` would not reach it, as the part does not change
+Expression weakenPartTypes(Expression type,scope bool delegate(Declaration) gone){
+	if(!type||type.isLeafType()) return type;
+	bool stale(Expression x){
+		if(!x.type||x.type.isLeafType()) return false;
+		foreach(id;x.type.freeIdentifiers) if(id.meaning&&gone(id.meaning)&&!x.freeIdentifiers.any!(y=>y.meaning is id.meaning)) return true;
+		return false;
+	}
+	bool parts(Expression e,scope bool delegate(Expression) accepts){ // (one of them is accepted, also of the members of unions and of the types of functions, see `UnionTy.componentsImpl`)
+		foreach(x;e.subexpressions){
+			if(accepts(x)) return true;
+			if(auto ut=cast(UnionTy)x) if(parts(ut.dom,accepts)||parts(ut.cod,accepts)) return true;
+			if(auto pt=cast(ProductTy)x) if(parts(pt.dom,accepts)||parts(pt.cod,accepts)) return true;
+		}
+		return false;
+	}
+	if(!parts(type,&stale)||parts(type,(Expression x)=>cast(LetExp)x||cast(LambdaExp)x||cast(FunctionDef)x||cast(CompoundExp)x)) return type; // (not code, whose copy would define other variables)
+	Expression.CopyArgs args={preserveSemantic: true};
+	args.postCopy=(Expression x,Expression c){
+		if(stale(x)) if(auto w=eliminateVariables(x.type,gone)) c.type=w;
+	};
+	return type.copy(args).eval();
+}
+private Expression eliminateVariablesImpl(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) packed){
 	bool mentions(Expression e){
 		foreach(id;e.freeIdentifiers) if(id.meaning&&eliminated(id.meaning)) return true;
 		return false;
 	}
 	if(!mentions(type)) return type;
 	auto u=unfoldTypeVariables(type,eliminated); // (an eliminated type variable stands for its value, see `typeVariableValue`)
-	if(u !is type) return eliminateVariables(u,eliminated,packed);
+	if(u !is type) return eliminateVariablesImpl(u,eliminated,packed);
 	auto p=packWitness(type,eliminated,packed); // (the values of the type for the values of the witness)
-	if(p !is type) return eliminateVariables(p,eliminated,packed);
+	if(p !is type) return eliminateVariablesImpl(p,eliminated,packed);
 	if(auto ut=cast(UnionTy)type){
-		auto dom=eliminateVariables(ut.dom,eliminated,packed),cod=dom?eliminateVariables(ut.cod,eliminated,packed):null;
+		auto dom=eliminateVariablesImpl(ut.dom,eliminated,packed),cod=dom?eliminateVariablesImpl(ut.cod,eliminated,packed):null;
 		return cod?unionOf(ut.name,dom,cod):null;
 	}
 	if(auto vt=cast(VectorTy)type){
-		auto next=eliminateVariables(vt.next,eliminated,packed);
+		auto next=eliminateVariablesImpl(vt.next,eliminated,packed);
 		if(!next) return null;
 		return mentions(vt.num)?arrayTy(next):vectorTy(next,vt.num);
 	}
 	if(auto at=cast(ArrayTy)type){
-		auto next=eliminateVariables(at.next,eliminated,packed);
+		auto next=eliminateVariablesImpl(at.next,eliminated,packed);
 		return next?arrayTy(next):null;
 	}
 	if(auto tt=cast(TupleTy)type){
 		Expression[] types;
 		foreach(t;tt.types){
-			auto w=eliminateVariables(t,eliminated,packed);
+			auto w=eliminateVariablesImpl(t,eliminated,packed);
 			if(!w) return null;
 			types~=w;
 		}
