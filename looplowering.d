@@ -4835,9 +4835,13 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			});
 			return r;
 		}
+		void dropName(ref Id[Id] names,Id u){ // (of a value from a log; the quantum versions of a variable keep the name that the recomputation has for them, e.g., of `y` in `(y,z):=(z,y); (y,z):=(z,y);` for `y:𝔹^0`, whose version after the second assignment is classical)
+			if(auto t=u in renames[si]) names[u]=*t;
+			else names.remove(u);
+		}
 		Id[Id] without(Id[Id] names,SetX!Id vars){
 			names=names.dup;
-			foreach(u;vars) names.remove(u);
+			foreach(u;vars) dropName(names,u);
 			return names;
 		}
 		static if(language==silq) static CompoundExp loopBody(Expression e){
@@ -5007,7 +5011,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					names[x[0]]=t;
 				}
 				static if(language==silq) scope(success) r~=readMerged(n,names); // (after the names of the values that it changes are dropped)
-				scope(success) foreach(u;writesOf[n.id]) names.remove(u);
+				scope(success) foreach(u;writesOf[n.id]) dropName(names,u);
 				foreach(u;sorted(S.disp[n.id])){
 					if(S.measDisp[n.id]&&u==n.measured){
 						Id t;
@@ -6425,6 +6429,65 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			r.loc=e[0].loc;
 			returnTpl.e~=r;
 		}
+		size_t[] resultOrder; // (of the components of the result: a value comes before the variables that it depends on, which the `return` consumes, as the function may have to compute it again there, e.g., `z` before `q` for `do { q:=X(q); z:=1:𝔹; if q { z:=X(z); } t+=measure(z); … }while …;`)
+		static if(language==silq) if(!continuation&&exitLocals.length){
+			import ast.semantic_:loopChangedNames;
+			bool[Id][Id] reads; // (the variables that the statements of the body that define a variable mention, also in the conditions around them)
+			static void addNames(Expression e,ref bool[Id] names){
+				if(e) foreach(id;e.freeIdentifiers) if(id.meaning&&id.meaning.name) names[id.meaning.name.id]=true;
+			}
+			void collect(Expression s,bool[Id] around){
+				if(!s) return;
+				void parts(Expression[] conditions,Expression[] blocks...){
+					auto names=around.dup;
+					foreach(c;conditions) addNames(c,names);
+					foreach(b;blocks) collect(b,names);
+				}
+				if(auto cmp=cast(CompoundExp)s) parts([],cmp.s);
+				else if(auto ite=cast(IteExp)s) parts([ite.cond],ite.then,ite.othw);
+				else if(auto we=cast(WithExp)s) parts([],we.trans,we.bdy,we.itrans);
+				else if(auto fe=cast(ForExp)s) parts([],fe.bdy);
+				else if(auto we=cast(WhileExp)s) parts([we.cond],we.bdy);
+				else if(auto re=cast(RepeatExp)s) parts([],re.bdy);
+				else if(auto dw=cast(DoWhileExp)s) parts([dw.cond],dw.bdy,dw.reset);
+				else foreach(n;loopChangedNames(s)){ // (also by updates of components)
+					auto names=reads.get(n,null);
+					foreach(x,_;around) names[x]=true;
+					addNames(s,names);
+					reads[n]=names;
+				}
+			}
+			collect(loop.bdy,null);
+			auto names=returnTpl.e.map!((e){
+				if(auto tae=cast(TypeAnnotationExp)e) e=tae.e;
+				auto id=cast(Identifier)e;
+				return id?id.id:Id.init;
+			}).array;
+			bool dependsOn(Id p,Id q){ // (also through other variables)
+				if(p==Id.init||q==Id.init||p==q) return false;
+				bool[Id] seen;
+				Id[] todo=[p];
+				while(todo.length){
+					auto n=todo[$-1];
+					todo=todo[0..$-1];
+					if(n in seen) continue;
+					seen[n]=true;
+					if(auto r=n in reads) foreach(x,_;*r){
+						if(x==q) return true;
+						todo~=x;
+					}
+				}
+				return false;
+			}
+			auto rest=iota(returnTpl.e.length).array;
+			while(rest.length){
+				auto i=rest.countUntil!(p=>!rest.any!(q=>dependsOn(names[q],names[p])&&!dependsOn(names[p],names[q])));
+				if(i<0) i=0;
+				resultOrder~=rest[i];
+				rest=rest[0..i]~rest[i+1..$];
+			}
+			returnTpl.e=resultOrder.map!(i=>returnTpl.e[i]).array;
+		}
 	}
 	static if(language==silq) if((is(T==WhileExp)||isDoWhile||callsNonMfree(loop))&&!continuation&&state.liftedUnsliced.length&&!isEmpty(loop)&&!singleIteration&&callsNonQfree(loop)){ // (the function would return lifted values without their dependencies, as loop slicing does not lower the loop and the function is not `qfree`, see `FixedPointIterState.liftedUnsliced`, nor computes them again after the loop, e.g., `a` and `g` after `do{ (a[1],g):=(0:𝔹,()⇒a[1]); s+=measure(g()) as !ℕ; }while s<2;`: the code after the loop becomes part of the function, as for a loop with early returns, so that it has them, e.g., to forget them implicitly; a `for` or a `repeat` loop only if it is not `mfree`, e.g., `x` after `for i in [0..n){ x[i]:=measure(x[i]); }`, as it is reversed as the loop otherwise, see `lowerLoop`)
 		static Identifier returned(Expression e){
@@ -6944,6 +7007,10 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		auto co=mk!DefineExp(e[0].loc,e[0].copy(cargsDefault),coerced);
 		exitCoercions~=co;
 		exitCoercionTypes~=e[1];
+	}
+	static if(isDoWhile) if(resultOrder.length){
+		assert(resultOrder.length==defTpl.e.length);
+		defTpl.e=resultOrder.map!(i=>defTpl.e[i]).array;
 	}
 	static if(isDoWhile) foreach(ref d;defTpl.e){
 		auto id=cast(Identifier)d;

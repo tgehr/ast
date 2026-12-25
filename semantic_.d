@@ -127,6 +127,7 @@ void declareParameters(P)(Expression parent,bool isSquare,P[] params,Scope sc)if
 				}
 				if(dep) break;
 			}
+			static if(language==silq) if(auto fd=cast(FunctionDef)parent) if(fd.separateInputs) dep=null;
 			if(dep){
 				sc.error(format("type of parameter `%s` depends on earlier parameter `%s`",p.getName,depId.name),depId.loc);
 				sc.note(format("parameter `%s` declared here",dep.getName),dep.loc);
@@ -2839,7 +2840,10 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		enum unchecked=false,noImplicitDup=true;
 		static if(language==silq) resolveForgets(with_.trans); // (the inverse recomputes the quantum variables that the transformation forgets)
 		auto nerrorsReversal=sc.handler.nerrors;
-		with_.itrans=new CompoundExp(reverseStatements(with_.trans.s,[],sc,unchecked,noImplicitDup)); // TODO: fix (this is incomplete)
+		{
+			static if(language==silq) auto consuming=ConsumingReads(with_.trans.s);
+			with_.itrans=new CompoundExp(reverseStatements(with_.trans.s,[],sc,unchecked,noImplicitDup)); // TODO: fix (this is incomplete)
+		}
 		with_.itrans.loc=with_.trans.loc;
 		static if(language==silq) visitStm(with_.itrans,(Expression x){ // (the values that it opens have the witnesses that the transformation declared, see `openWithKnownWitnesses`, e.g., the length of `z:𝔹[]` for `with { t:=copy(z); }do{ … }` with `def copy[n:!ℕ](const x:𝔹^n)qfree ⇒ dup(x);`)
 			if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnessNames.length&&oe.witnessNames.all!(n=>transLocals.any!(local=>local[0]==n&&local[1]))) oe.declares=false;
@@ -6915,6 +6919,7 @@ Expression swapSemantic(DefineExp be,Scope sc){
 	auto id=getIdFromIndex(idx2[0]);
 	assert(!!id&&id.byRef);
 	id.meaning=lookupMeaning(id,Lookup.probingWithCapture,sc,false,null);
+	if(id.meaning&&!id.meaning.isSemError()&&!checkAssignable(id.meaning,idx1[0].e.loc,sc,true)) id.setSemForceError(); // (as for other definitions of components)
 	if(id.meaning) id.meaning=sc.split(id.meaning,id);
 	propErr(id,be.e2);
 	be.e2=expressionSemantic(be.e2,econtext);
@@ -7141,6 +7146,11 @@ MapX!(Declaration,Declaration) promoteQuantumReadAggregates(Expression[] reads,C
 		if(auto cid=getIdFromComponent(comp)){
 			auto prev=cid.meaning?cast(VarDecl)replacements.get(cid.meaning,cid.meaning):null;
 			if(auto type=promotedType(comp,prev,prev is cid.meaning)){
+				if(cast(Parameter)prev&&!checkNonConstDecl("consume",prev,comp.loc,sc,true)){ // (e.g., `v` for `with { t:=v[a]; } do { … }` with a quantum index `a` of a classical `const` parameter `v`)
+					de.setSemForceError();
+					prologue.setSemForceError();
+					continue;
+				}
 				if(auto meaning=sc.consume(prev,cid,comp)){
 					assert(meaning is prev);
 					auto dep=getDependency(cid,sc);

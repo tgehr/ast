@@ -436,7 +436,8 @@ abstract class Scope{
 			if(type&&type.isClassical()&&ids.any!(id=>!id.constLookup)&&!capture.isConst()){ // (a `const` variable is not consumed by a capture)
 				fd.consumingCaptures.insert(decl.name.id);
 				fd.captureReanalysis=true;
-				for(auto efd=fd.scope_.getFunction();efd&&capture.scope_&&!capture.scope_.isNestedIn(efd.fscope_);efd=efd.scope_.getFunction()){
+				static FunctionDef enclosing(FunctionDef fd){ return fd.scope_?fd.scope_.getFunction():null; } // (a function whose name is taken has no scope)
+				for(auto efd=enclosing(fd);efd&&capture.scope_&&!capture.scope_.isNestedIn(efd.fscope_);efd=enclosing(efd)){
 					efd.consumingCaptures.insert(decl.name.id);
 					efd.captureReanalysis=true;
 				}

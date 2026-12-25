@@ -677,6 +677,7 @@ class FunctionDef: FixedPointDeclaration{
 
 	FunctionDef reversed=null;
 	static if(language==silq) FunctionDef[] reversedFor; // (for calls that take other parameters as inputs, see `ast.reverse.reverseFunction`)
+	static if(language==silq) bool separateInputs=false; // (of a function that the reversal at run time defines: each input is a parameter of its own, which the type of the last parameter mentions, see `ast.reverse.reverseFunction`)
 	static if(language==silq) bool[] reversedInputs; // (of a function in `reversedFor`: the parameters of the original function that it takes as inputs)
 	FunctionDef classicalSlice=null; // (see `ast.reverse.classicalSlice`; the function itself if there is none)
 	bool isMain=false;
