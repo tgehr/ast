@@ -2676,6 +2676,11 @@ private void copyChangedVariables(WithExp with_,Scope sc){ // (the inverse of a 
 		if(auto vec=cast(VectorExp)e) return vec.e.all!rearranges;
 		return cast(Identifier)e||cast(IndexExp)e;
 	}
+	static bool moves(Expression e){ // (a definition with this right-hand side consumes the variables, e.g., `(a,b):=x;` before `x:=[b,a];`)
+		if(auto tpl=cast(TupleExp)e) return tpl.e.all!moves;
+		if(auto vec=cast(VectorExp)e) return vec.e.all!moves;
+		return !!cast(Identifier)e;
+	}
 	static SetX!Id changed(Expression e){
 		SetX!Id r;
 		visitStm(e,(Expression x){
@@ -2688,17 +2693,37 @@ private void copyChangedVariables(WithExp with_,Scope sc){ // (the inverse of a 
 		return r;
 	}
 	SetX!Id copied,forgotten;
+	bool loops=false; // (the inverse of a `while` loop always computes the variables again)
 	void nested(Expression[] headers,Expression[] blocks){
 		SetX!Id read;
 		foreach(h;headers) visitStm(h,(Expression x){ if(auto id=cast(Identifier)x) read.insert(id.id); });
 		foreach(b;blocks) if(b){
 			foreach(n;changed(b)) if(n in read) copied.insert(n); // (e.g., `if n==0 { n+=1; }`)
 			visitStm(b,(Expression x){ if(auto de=cast(DefineExp)x) if(!rearranges(de.e2)) targets(de.e1,(Id n){ copied.insert(n); }); }); // (e.g., `if c { a:=n; n:=a+1; }`)
+			SetX!Id inBlock=changed(b);
+			bool copies(Id n){ // (a definition whose right-hand side is the variable `n` does not consume it, e.g., `a:=n; (n,m):=(m,n);`)
+				size_t reads=0,definitions=0;
+				visitStm(b,(Expression x){
+					if(auto id=cast(Identifier)x) reads+=id.id==n;
+					else if(auto de=cast(DefineExp)x) targets(de.e1,(Id m){ definitions+=m==n; });
+				});
+				return reads>definitions+1;
+			}
+			visitStm(b,(Expression x){ // (another variable gets a value that the inverse cannot compute from the version after the change, e.g., `if c { a:=x[0]; (x,z):=(z,x); y[a]:=H(y[a]); }`)
+				Expression lhs=null,rhs=null;
+				bool moved=false;
+				if(auto de=cast(DefineExp)x){ lhs=de.e1; rhs=de.e2; moved=moves(rhs); }
+				else if(isOpAssignExp(x)){ lhs=(cast(ABinaryExp)x).e1; rhs=(cast(ABinaryExp)x).e2; }
+				if(!lhs) return;
+				SetX!Id own;
+				targets(lhs,(Id n){ own.insert(n); });
+				visitStm(rhs,(Expression y){ if(auto id=cast(Identifier)y) if(id.id in inBlock&&id.id !in own&&(!moved||copies(id.id))) copied.insert(id.id); });
+			});
 		}
 	}
 	visitStm(with_.trans,(Expression x){
 		if(auto ae=cast(AssignExp)x) targets(ae.e1,(Id n){ copied.insert(n); });
-		else if(cast(WhileExp)x||cast(DoWhileExp)x){ foreach(n;changed(x)) copied.insert(n); }
+		else if(cast(WhileExp)x||cast(DoWhileExp)x) loops=true;
 		else if(auto ite=cast(IteExp)x) nested([ite.cond],[ite.then,ite.othw]);
 		else if(auto re=cast(RepeatExp)x) nested([re.num],[re.bdy]);
 		else if(auto fe=cast(ForExp)x){
@@ -2719,7 +2744,7 @@ private void copyChangedVariables(WithExp with_,Scope sc){ // (the inverse of a 
 		if(!type||!type.isClassical()) continue;
 		if(n in inBody) return; // (it has another value after the statement)
 		outer~=n;
-		if(n in copied) needed=true;
+		if(loops||n in copied) needed=true;
 	}
 	if(!needed) return; // (otherwise, the inverse computes all of them again)
 	SetX!Id mentioned;
@@ -15752,6 +15777,7 @@ void resetFunction(FunctionDef fd,FunctionDef cause)in{
 	fd.capturedDecls=ncapturedDecls;
 	fd.movedCaptures=[];
 	static if(language==silq){ fd.componentCaptures=[]; fd.wholeAggregates=[]; } // (the analysis determines them again, see `captureComponent`)
+	static if(language==silq) fd.numRecaptured=size_t.max;
 	fd.context=null;
 	fd.thisVar=null;
 	evaluateAnnotationAgain(fd);
@@ -15889,6 +15915,16 @@ FixedPointDeclaration[] reanalyzeInferringDependents(FunctionDef fd,FixedPointDe
 		assert(nufd is ufd);
 	}
 	return held;
+}
+static if(language==silq)
+private bool capturesRequireAnalysis(FunctionDef fd,size_t numBefore){ // (whether the function has to be analyzed again with the captures `fd.capturedDecls[numBefore..$]` from the start: not if it only reads classical variables, and its recursive calls know all of them. Otherwise, the body of a loop that is lowered would be analyzed 2ⁿ times in `n` nested loops)
+	auto captures=fd.capturedDecls;
+	if(captures.length==numBefore) return false;
+	if(fd.numRecaptured<captures.length) return true;
+	return captures[numBefore..$].any!((d){
+		auto type=typeForDecl(d);
+		return !type||!type.isClassical()||fd.isConsumedCapture(d);
+	});
 }
 FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 	//scope(exit) imported!"util.io".writeln("RETURNED: ",fd);
@@ -16043,7 +16079,9 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		return functionDefSemantic(fd,sc);
 	}
 	if(fd.ftypeFinal) fd.setSemCompleted();
-	if(!fd.isSemError()&&(fd.ftype!=ftypeBefore&&(ftypeBefore||dependents.length)||numCapturesAfter!=numCapturesBefore)){
+	static if(language==silq) auto capturesChanged=capturesRequireAnalysis(fd,numCapturesBefore);
+	else auto capturesChanged=numCapturesAfter!=numCapturesBefore;
+	if(!fd.isSemError()&&(fd.ftype!=ftypeBefore&&(ftypeBefore||dependents.length)||capturesChanged)){
 		//imported!"util.io".writeln("NOTIFYING: ",fd," ",ftypeBefore," ⇒ ",fd.ftype," ",numCapturesBefore," ⇒ ",numCapturesAfter);
 		if(!fd.isSemFinal()) resetFunction(fd,fd);
 		//imported!"util.io".writeln("end of ",fd," ftypeBefore: ",ftypeBefore," ftype: ",fd.ftype," equal: ",ftypeBefore==fd.ftype," to update: ",dependents);

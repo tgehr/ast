@@ -1959,25 +1959,23 @@ abstract class Scope{
 		deriveVersion(splitFrom,splitInto);
 		splitVars~=splitInto;
 	}
-	final void resetSplits(Declaration decl,size_t since=0){ // (`since`: the number of nested scopes merged when the state that is restored was taken, see `restoreStateSnapshot`)
+	final void resetSplits(Declaration decl){
 		void rec(Declaration cdecl){
 			foreach(split;cdecl.splitInto){
 				if(split.isSemError())
 					decl.setSemForceError();
-				foreach(scopes;mergedNestedScopes[since&&splitAfter(split,since)?since:0..$]) // (a scope mentions only its own versions and those of the scopes that enclose it, see `replaceDecl`: not this one, nor, for a split in a nested scope merged after the snapshot, the ones merged before it)
-					foreach(sc;scopes) sc.replaceDecl(split,decl);
+				replaceNested(split,decl);
 				rec(split);
 			}
 			cdecl.splitInto=[];
 		}
 		rec(decl);
 	}
-	private bool splitAfter(Declaration split,size_t since){ // (whether `split` is in a nested scope merged after the first `since` ones, or in an active one)
-		Scope sc=split.scope_;
-		while(sc&&sc.parentScope() !is this) sc=sc.parentScope();
-		if(!sc) return false;
-		foreach(scopes;mergedNestedScopes[since..$]) if(scopes.canFind(sc)) return true;
-		return activeNestedScopes.canFind(sc);
+	private void replaceNested(Declaration splitFrom,Declaration splitInto){ // (in the merged nested scopes: a scope mentions its own versions, those of the scopes that enclose it, and those of the scopes nested in it, e.g., with their accesses, but not, e.g., those of the other branch)
+		foreach(scopes;mergedNestedScopes)
+			foreach(sc;scopes)
+				if(!splitFrom.scope_||sc.isNestedIn(splitFrom.scope_)||splitFrom.scope_.isNestedIn(sc))
+					sc.replaceDecl(splitFrom,splitInto);
 	}
 	final void replaceDecl(Declaration splitFrom,Declaration splitInto,bool nested=true)in{
 		assert(splitFrom !is splitInto);
@@ -1985,10 +1983,7 @@ abstract class Scope{
 		lastUses.prepareChange(splitFrom);
 		if(splitFrom.isSemError())
 			splitInto.setSemForceError();
-		if(nested) foreach(scopes;mergedNestedScopes){
-			foreach(sc;scopes)
-				sc.replaceDecl(splitFrom,splitInto);
-		}
+		if(nested) replaceNested(splitFrom,splitInto);
 		if(dependencyTracked(splitFrom)){
 			static if(language==silq) bool merge=dependencyTracked(splitInto); // (another version of the same variable, e.g., a capture that is also tracked through its declaration outside of the function)
 			else enum merge=false;
@@ -4754,17 +4749,17 @@ abstract class Scope{
 		if(auto bs=cast(BlockScope)this) r.numFacts=bs.facts.length;
 		return r;
 	}
-	Declaration getSplit(Declaration decl,bool clearSplitInto=false,size_t since=0){
+	Declaration getSplit(Declaration decl,bool clearSplitInto=false){
 		if(decl.scope_ is this){
 			if(clearSplitInto)
-				resetSplits(decl,since);
+				resetSplits(decl);
 			return decl;
 		}
 		if(decl.splitInto.length==0)
 			return decl;
 		foreach(ndecl;decl.splitInto){
 			if(this.isNestedIn(ndecl.scope_))
-				return getSplit(ndecl,clearSplitInto,since);
+				return getSplit(ndecl,clearSplitInto);
 		}
 		return decl;
 	}
@@ -4819,8 +4814,8 @@ abstract class Scope{
 		splitSymtab(state.symtab,symtab,false);
 	}
 
-	Declaration updateDecl(Declaration decl,size_t since=0){
-		auto split=getSplit(decl,true,since);
+	Declaration updateDecl(Declaration decl){
+		auto split=getSplit(decl,true);
 		if(decl !is split)
 			replaceDecl(decl,split);
 		return split;
@@ -4854,7 +4849,7 @@ abstract class Scope{
 				if(lu.isConsumption()&&!forWithTransTrial&&decl !in state.consumedBefore) // (consumed after the snapshot was taken)
 					continue;
 			static if(language==silq) if(!forWithTransTrial&&consumedOutside(decl)) continue;
-			symtab[decl.name.id]=updateDecl(decl,state.numMergedNestedScopes);
+			symtab[decl.name.id]=updateDecl(decl);
 		}
 		rnsymtab.clear();
 		foreach(_,decl;state.rnsymtab){
@@ -4880,7 +4875,7 @@ abstract class Scope{
 					}
 				}
 			}
-			rnsymtab[decl.getId]=updateDecl(decl,state.numMergedNestedScopes);
+			rnsymtab[decl.getId]=updateDecl(decl);
 		}
 		foreach(_,decl;rnsymtab) consumedDepLog.remove(decl); // (logged after the snapshot, e.g., the version before a loop that the merge of the loop replaced)
 		resetTypeMentioning();
@@ -5395,6 +5390,7 @@ class CapturingScope(T): NestedScope{
 			// for recursive nested closures
 			if(meaning.isSplitFrom(decl)){
 				decl.seal();
+				static if(language==silq) decl.numRecaptured=min(decl.numRecaptured,decl.capturedDecls.length);
 				id.lazyCapture=true;
 				Identifier[] recaptures;
 				foreach(capture;decl.capturedDecls){

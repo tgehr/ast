@@ -507,7 +507,10 @@ class FunctionDef: FixedPointDeclaration{
 		if(keepsMeanings){ // (identifiers with preserved meanings are not looked up again)
 			import ast.substitute: computeCapturesFromBody;
 			computeCapturesFromBody(r);
-			static if(language==silq) r.typeofMentions=typeofMentions.dup;
+			static if(language==silq){
+				r.typeofMentions=typeofMentions.dup;
+				r.numRecaptured=args.preserveMeanings?0:numRecaptured;
+			}
 		}
 		return r;
 	}
@@ -549,6 +552,7 @@ class FunctionDef: FixedPointDeclaration{
 	static if(language==silq){
 		SetX!Id consumingCaptures; // consumed classical captures
 		bool captureReanalysis=false;
+		size_t numRecaptured=size_t.max; // (the number of captures at the first recursive lookup in the current analysis: its `recaptures` are only those, see `ast.semantic_.capturesRequireAnalysis`; 0 in the first analysis of a copy whose identifiers keep their meanings, which looks nothing up)
 		Scope typeBoundary=null; // (of a closure within a type: the scope in which the analysis of the type started)
 		bool readsReplacedComponent=false; // (its source reads the component from the aggregate, see `LambdaExp.copyImpl`)
 		bool reanalyzedAfterComponentRead=false; // (see `ast.semantic_.functionDefSemantic`)
