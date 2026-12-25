@@ -3827,9 +3827,17 @@ abstract class Scope{
 								if(isEmpty(ot)) if(auto qt=st.getQuantum) st=qt; // (e.g., the version after an erroneous assignment)
 							}
 							if(auto ct=commonTypes.get(sym.getId,null)) ot=st=ct;
-							auto nt=ot&&st?joinTypes(ot,st):null;
+							Expression join(Expression ot,Expression st){ // (the type of each branch is a subtype under the facts of its own branch, e.g., not `!ℕ^n` for `!ℕ^n` in the branch of `if n=0` and `⋃[m:!ℕ]. !ℕ^0` in the other one)
+								import ast.semantic_:sanitize,rescope;
+								auto r=joinTypes(ot,st);
+								if(!r||scopes.length!=2) return r;
+								auto p=sanitize(r,this);
+								if(p is r||isSubtype(ot,rescope(p,sc))&&isSubtype(st,rescope(p,scopes[0]))) return r;
+								return joinTypes(sanitize(ot,this),sanitize(st,this));
+							}
+							auto nt=ot&&st?join(ot,st):null;
 							if((goneConstLocals.length||goneLocals.length)&&(packs(ot)||packs(st))) // (the join of the types without the locals of the branches keeps the relations between their components, which the locals are packed into unions for, see `ast.type.eliminateVariables`)
-								if(auto vot=visibleType(ot)) if(auto vst=visibleType(st)) if(auto vnt=joinTypes(vot,vst)) nt=vnt;
+								if(auto vot=visibleType(ot)) if(auto vst=visibleType(st)) if(auto vnt=join(vot,vst)) nt=vnt;
 							if(auto jt=jointTypes.get(sym.getId,null)) nt=jt;
 							if(!nt||quantumControl&&!trivialSplit&&nt.hasClassicalComponent()){
 								splitSym(), sc.split(osym,null);
@@ -4140,7 +4148,7 @@ abstract class Scope{
 		return errors;
 	}
 	private MapSX!(Id,Expression) mergeWitnesses(NestedScope[] scopes,MergeKeys keys,scope bool delegate(Expression) packs,scope Expression delegate(Expression) visibleType,scope Expression delegate(Expression) unfold,scope bool delegate(Id) eager,out VarDecl[] witnesses){ // (the members of the joined union of the types of the merged variables that mention the locals of the branches, for its witnesses, `const` locals of this scope: the values of the witnesses in each branch are its `mergeWitnesses`; not for the variables that are merged before the others, see `eagerIds`; also the lengths of vectors that differ between the branches, see `vectors`)
-		import ast.semantic_:typeForDecl,witnessName,witnessUse,temporaryIdentifier;
+		import ast.semantic_:typeForDecl,witnessName,witnessUse,temporaryIdentifier,sanitize;
 		MapSX!(Id,Expression) r;
 		bool local(Expression t){ // (mentions a local of a branch)
 			foreach(id;t.freeIdentifiers) if(id.meaning&&id.meaning.scope_&&scopes.any!(sc=>id.meaning.scope_.isNestedIn(sc))) return true;
@@ -4199,6 +4207,7 @@ abstract class Scope{
 				foreach(j;0..jt.length) if(cast(UnionTy)jt[j]) return false;
 			}
 			if(local(joined)) return false;
+			joined=sanitize(joined,this); // (the facts of a branch do not hold for the witnesses in the others, e.g., `m=0` for `n+2·m+2·k` and `n+2·m`, where the witness for `k` is `0` in the other branch, not `m`)
 			foreach(i,sc;scopes){
 				Expression[] ws;
 				for(Expression cur=joined;cast(UnionTy)cur;){

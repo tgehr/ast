@@ -207,6 +207,9 @@ abstract class Expression: Node{
 	static struct UnificationResult{
 		Expression lowerBound=null;
 		Expression upperBound=null;
+		bool witness=false; // (of a union, where any value will do, see `BinaryExp.unifySum`)
+		bool sparing=false; // (in a join, not `0` without need, see `ast.type.combineTypes`)
+		this(bool witness,bool sparing){ this.witness=witness; this.sparing=sparing; }
 		Expression bound(bool meet){
 			if(meet) return upperBound;
 			return lowerBound;
@@ -240,6 +243,13 @@ abstract class Expression: Node{
 		}
 	}
 
+	private static bool attempt(ref MapSX!(Id,UnificationResult) subst,scope bool delegate(ref MapSX!(Id,UnificationResult)) unification){ // (the bounds that it adds where it fails do not take part in the next one)
+		MapSX!(Id,UnificationResult) nsubst;
+		foreach(k,v;subst) nsubst[k]=v;
+		if(!unification(nsubst)) return false;
+		foreach(k,v;nsubst) subst[k]=v;
+		return true;
+	}
 	final bool unify(Expression rhs,ref MapSX!(Id,UnificationResult) subst, bool meet, bool viaSubtype=true){ // (`rhs` can be unevaluated, e.g., a stated type, see `ast.type.statedType`; `viaSubtype`: whether it succeeds without bounds where `rhs` is a subtype, see `ast.type.UnionTy.unifyImpl`)
 		if(unifyImpl(rhs,subst,meet)) return true;
 		auto l=eval(),r=rhs.eval();
@@ -247,6 +257,14 @@ abstract class Expression: Node{
 		auto ur=unfoldTypeVariables(r);
 		if(ur !is r) return unify(ur,subst,meet,viaSubtype);
 		if(sameValues(l,r,subst)) return true;
+		if(hasKnownValueType(r)){ // (e.g., `2·m` and `2·k+(n div 2)` after `n:=0`: only constants, as other known values, e.g., `k+3` for `n:=k+3`, can mention variables that are not available where the bounds are used)
+			import ast.semantic_:factSubstitution;
+			import ast.declaration:knownValueOf;
+			auto facts=factSubstitution(r,r).representative;
+			Expression constant(Expression v){ return v&&v.asIntegerConstant(true)?v:null; }
+			auto known=knownForm(r,null,(Identifier id)=>facts?constant(facts(id)):null,(Declaration d)=>!!constant(knownValueOf(d))).eval();
+			if(known!=r) return l.unifyImpl(known,subst,meet);
+		}
 		return false;
 	}
 	private static bool sameValues(Expression l,Expression r,ref MapSX!(Id,UnificationResult) subst){ // (classical integers without the variables that the unification determines, by the known values of the variables that they mention, the facts and the laws of arithmetic, see `knownValuesEqual`, e.g., `n sub 1` and `m` after `n:=m+1`, for the value of a generic parameter that an earlier argument determines and that does not simplify to a variable, see `Identifier.unifyImpl`)
@@ -420,7 +438,8 @@ class TypeAnnotationExp: Expression{
 		this.e=e; this.t=t;
 		this.annotationType=annotationType;
 	}
-	override TypeAnnotationExp copyImpl(CopyArgs args){
+	override Expression copyImpl(CopyArgs args){
+		if(weakening&&!args.preserveSemantic&&!args.preserveMeanings) return e.copy(args);
 		auto r=new TypeAnnotationExp(e.copy(args),t.copy(args),annotationType);
 		r.fromElaboration=fromElaboration;
 		if(unresolvedT) r.unresolvedT=unresolvedT.copy(args);
@@ -498,13 +517,18 @@ class TypeAnnotationExp: Expression{
 			// `(a - b) coerce !N`  ->  `a sub b`
 			auto se = cast(SubExp)ne;
 			if(se && se.type == ℤt(true)) {
-				return new NSubExp(se.e1, se.e2);
+				auto r=new NSubExp(se.e1, se.e2);
+				r.loc=loc;
+				r.type=type;
+				r.setSemCompleted();
+				return r.eval(); // (with the normal form of `a`)
 			}
 		}
 		if(ne is e && type is t) return this;
 		return new TypeAnnotationExp(ne, type, annotationType);
 	}
 	bool fromElaboration=false;
+	bool weakening=false; // (of a value whose type mentions variables that the statement updates, which the analysis of a copy weakens itself, see `ast.semantic_.weakenUpdated`)
 	Expression unresolvedT=null; // type expression before wildcard resolution
 	// semantic information
 	override void setConstLookup(bool constLookup){
@@ -2439,14 +2463,22 @@ class CallExp: Expression{
 	bool inferredArguments=false; // (the square-bracket arguments of the function are inferred from the types of the arguments, which copies infer again where they analyze the call with other types of the arguments, see `CopyArgs.reinferArguments`, e.g., the definitions of the body of a `do`-`while` loop that its lowering computes again after the loop from values that the loop returns, see `ast.looplowering.liftedExitDefinitions`)
 }
 
+private Declaration[] mentionedDeclarations(Expression e){ // (by `e` or by the types of its subexpressions, which the substitution of parameters in `e` evaluates as well, e.g., `f` in `g(n-1).length+2` for `def g(const n:!ℕ):(!𝔹^f(n))[]`, see `Expression.substitute`)
+	Declaration[] r;
+	void add(Expression e){
+		foreach(x;e.freeVars) if(x.meaning&&!r.canFind!((a,b)=>a is b)(x.meaning)) r~=x.meaning;
+	}
+	add(e);
+	foreach(x;e.subexpressions) if(x.type) add(x.type);
+	return r;
+}
 Expression typeAliasBody(FunctionDef fd){ // (the type that a call of `fd` stands for, with its parameters, if `fd` is a simple parameterized type alias: its classical parameters determine the type that its body returns, it captures nothing, and the unfolding of the aliases that the type mentions terminates; otherwise `null`)
 	static FunctionDef[] mentioned(Expression e){ // (the functions that `e` mentions, also through the values of top-level variables, e.g., `foo` for `__afoo()` after `__afoo:=foo;`, as for `valueAliasBody`)
 		FunctionDef[] r;
 		Declaration[] seen;
 		void rec(Expression e){
-			foreach(x;e.freeVars){
-				auto d=x.meaning;
-				if(!d||seen.canFind!((a,b)=>a is b)(d)) continue;
+			foreach(d;mentionedDeclarations(e)){
+				if(seen.canFind!((a,b)=>a is b)(d)) continue;
 				seen~=d;
 				if(auto g=cast(FunctionDef)d) r~=g;
 				else if(auto vd=cast(VarDecl)d) if(vd.isToplevelDeclaration()&&vd.initializer&&vd.initializer.isSemCompleted()) rec(vd.initializer);
@@ -2480,9 +2512,7 @@ Expression valueAliasBody(FunctionDef fd,size_t calls,out FunctionDef[] chain){ 
 	if(!body_||chain.length!=calls) return null;
 	Declaration[] seen;
 	bool reaches(Expression e){ // (an alias that `e` mentions, or the value of a top-level variable that it mentions, e.g., `__alog₂` after `__alog₂:=log₂;`, evaluates to a value that mentions `fd`, see `typeAliasCandidate`)
-		foreach(x;e.freeVars){
-			auto d=x.meaning;
-			if(!d) continue;
+		foreach(d;mentionedDeclarations(e)){
 			if(d is fd) return true;
 			if(seen.canFind!((a,b)=>a is b)(d)) continue;
 			seen~=d;
@@ -2573,6 +2603,70 @@ abstract class AAssignExp: ABinaryExp{
 	Replacement[] replacements;
 }
 
+Expression[] summands(Expression e){ // (e.g., `a`, `b` and `c` for `(a+b)+c`)
+	if(auto ae=cast(AddExp)e) return summands(ae.e1)~summands(ae.e2);
+	return [e];
+}
+private Expression sum(Expression[] summands,ℤ constant,Expression type,Location loc){ // (see `summands`)
+	if(constant!=0||!summands.length){
+		auto c=LiteralExp.makeInteger(constant);
+		c.loc=loc;
+		summands~=c;
+	}
+	auto r=summands[0];
+	foreach(x;summands[1..$]){
+		auto next=new AddExp(r,x);
+		next.loc=loc;
+		next.type=type;
+		next.setSemCompleted();
+		r=next.eval();
+	}
+	return r;
+}
+private ℤ coefficient(Expression e,out Expression base){ // (e.g., `2` and `k` for `2·k`, or `1` and `k` for `k`)
+	base=e;
+	if(auto me=cast(MulExp)e) if(auto c=me.e1.asIntegerConstant(true)) if(c.get>0){
+		base=me.e2;
+		return c.get;
+	}
+	return ℤ(1);
+}
+private Expression product(ℤ factor,Expression e){
+	if(factor==1) return e;
+	auto r=new MulExp(LiteralExp.makeInteger(factor),e);
+	r.loc=e.loc;
+	r.type=e.type;
+	r.setSemCompleted();
+	return r.eval();
+}
+private Expression quotient(Expression e,Expression factor){ // (`q` where `e` has the form `factor·q`, e.g., `2·k` for `4·k` and `2`, or `null`)
+	if(isEqual(e,factor,null)) return LiteralExp.makeInteger(1);
+	static foreach(op;[Tok!"+",Tok!"-",Tok!"sub"]) if(auto be=cast(BinaryExp!op)e){ // (e.g., `m sub 1` for `(2·m) sub 2` and `2`)
+		auto q1=quotient(be.e1,factor),q2=q1?quotient(be.e2,factor):null;
+		if(!q2) return null;
+		auto r=new BinaryExp!op(q1,q2);
+		r.loc=be.loc;
+		r.type=be.type;
+		r.setSemCompleted();
+		return r.eval();
+	}
+	if(auto n=e.asIntegerConstant(true)) if(auto d=factor.asIntegerConstant(true)) return d.get!=0&&n.get%d.get==0?LiteralExp.makeInteger(n.get/d.get):null;
+	auto me=cast(MulExp)e;
+	if(!me) return null;
+	if(isEqual(me.e1,factor,null)) return me.e2;
+	if(isEqual(me.e2,factor,null)) return me.e1;
+	auto c=me.e1.asIntegerConstant(true),d=factor.asIntegerConstant(true);
+	return c&&d&&d.get!=0&&c.get%d.get==0?product(c.get/d.get,me.e2):null;
+}
+private bool isUndetermined(Expression e,ref MapSX!(Id,Expression.UnificationResult) subst,size_t variables=1){ // (`e` mentions `variables` or more of the variables that the unification has not determined yet)
+	import ast.type:freeIdentifiers;
+	Id[] ids;
+	foreach(id;e.freeIdentifiers) if(auto p=subst.getPtr(id.id)) if(!p.lowerBound&&!p.upperBound&&!ids.canFind(id.id)) ids~=id.id;
+	return ids.length>=variables;
+}
+bool hasUndeterminedSum(Expression type,ref MapSX!(Id,Expression.UnificationResult) subst){ // (a sum of variables that other types can determine, which the unification matches first, e.g., `𝔹^(m+n)` in `𝔹^(m+n) × 𝔹^n`)
+	return type.subexpressions.any!(x=>cast(AddExp)x&&isUndetermined(x,subst,2));
+}
 private bool isLogicToken(TokenType op){ return op==Tok!"&&"||op==Tok!"||"; }
 template BinaryExpParent(TokenType op)if(isLogicToken(op)){ alias BinaryExpParent = ALogicExp; }
 private bool isAssignToken(TokenType op){ return TokenTypeToString(op).endsWith("←"); }
@@ -2590,9 +2684,11 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		Expression[] opened; // (the unions, the inner ones with the witnesses of the outer ones, and the member)
 		Id[] witnessNames; // (of the definition that this one is a copy of, which its analysis reuses, so that the copies of the analyzed code that mention them refer to its own, e.g., `size[n₍₁₎+1](x)` in a lowered loop)
 		bool openedArray; // (the definition that this one is a copy of opened an array, see `ast.semantic_.openedAsArray`)
+		Expression openedUnion; // (or this union, see `ast.semantic_.openedAsUnion`)
 		static if(op==Tok!":=") bool[] carriedWitnesses; // (the witnesses of `witnessNames` that are variables of the program that a lowered loop carries, not `const` temporaries)
 	}
 	static if(op==Tok!":=") bool decay; // (a decay, see `ast.semantic_.decayTypeMentions`)
+	static if(op==Tok!":=") Expression assignee; // (of an assignment to a component whose value this definition computes first, e.g., `v[0]` for `v[0]=v[0][1..v[0].length]`, see `ast.semantic_.weakenUpdated`)
 	static if(op==Tok!":=") Id decayOf; // (of a decay: the variable whose update it is for, whose value before the update its witness is, see `ast.semantic_.decayDependents`)
 	static if(op==Tok!":=") bool exitOpening; // (it opens an array after a loop whose exit facts mention its length, see `ast.semantic_.openExitArrays`: the fact that the witness is the length of the array relates the witness to those facts, see `ast.semantic_.openingFact`)
 	static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
@@ -2618,11 +2714,16 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		}
 	}else{
 		this(Expression left, Expression right){super(left,right);}
-		override BinaryExp!op copyImpl(CopyArgs args){
+		static if(op==Tok!"-") override Expression copyImpl(CopyArgs args){
+			if(!args.preserveSemantic&&!args.preserveMeanings&&isSemEvaluated()&&type==ℕt(true)) return new NSubExp(e1.copy(args),e2.copy(args)); // (in a type, e.g., `𝔹^(n-1)` in the branch of `if n≠0` for the parameter of the function of a loop there, which does not know the facts that make the difference a natural number)
+			return new BinaryExp!op(e1.copy(args),e2.copy(args));
+		}
+		else override BinaryExp!op copyImpl(CopyArgs args){
 			auto r=new BinaryExp!op(e1.copy(args),e2.copy(args));
 			static if(op==Tok!":="||op==Tok!"←"){
 				r.witnessNames=witnesses.length?witnesses.map!(w=>w.getId).array:witnessNames;
 				r.openedArray=witnesses.length?!!cast(ArrayTy)opened[witnesses.length-1]:openedArray;
+				if(auto type=witnesses.length?cast(UnionTy)opened[0]:openedUnion) r.openedUnion=type.copy(args);
 			}
 			static if(language==silq) static if(op==Tok!":=") if(constLocal&&!args.preserveSemantic){ // (see `constLocal`)
 				auto lhs=r.e1;
@@ -2748,11 +2849,140 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		auto be=cast(typeof(this))rhs;
-		if(be) return e1.unify(be.e1,subst,meet)&&e2.unify(be.e2,subst,meet);
-		static if(util.among(op,Tok!"+",Tok!"-",Tok!"·")) return unifyArithmetic(rhs,subst,meet);
+		static if(util.among(op,Tok!"+",Tok!"-",Tok!"sub")){
+			bool operands(Expression r1,Expression r2){ return attempt(subst,(ref nsubst)=>e1.unify(r1,nsubst,meet)&&e2.unify(r2,nsubst,meet)); }
+			if(be&&operands(be.e1,be.e2)) return true;
+		}else if(be) return e1.unify(be.e1,subst,meet)&&e2.unify(be.e2,subst,meet);
+		static if(op==Tok!"·"){ // (e.g., `n` is `m sub 1` for `2·n` and `(2·m) sub 2`)
+			import ast.type:freeIdentifiers;
+			bool open(Expression e){ return e.freeIdentifiers.any!(x=>!!(x.id in subst)); }
+			auto factor=open(e1)?e2:e1,rest=open(e1)?e1:e2;
+			if(!open(factor)&&open(rest)) if(auto q=.quotient(rhs,factor)) return rest.unify(q,subst,meet);
+		}
+		static if(op==Tok!"+") return unifyArithmetic(rhs,subst,meet)||attempt(subst,(ref nsubst)=>unifySum(rhs,nsubst,meet));
+		else static if(util.among(op,Tok!"-",Tok!"sub")){
+			if(type==ℕt(true)&&rhs.type==ℕt(true)) if(auto se=cast(BinaryExp!(op==Tok!"-"?Tok!"sub":Tok!"-"))rhs) if(operands(se.e1,se.e2)) return true; // (the same number, see `ast.semantic_.naturalDifference`)
+			if(unifyDifference(rhs,subst,meet)) return true;
+		}
+		static if(util.among(op,Tok!"+",Tok!"-",Tok!"sub",Tok!"·")) return unifyArithmetic(rhs,subst,meet);
 		else return false;
 	}
-	static if(util.among(op,Tok!"+",Tok!"-",Tok!"·"))
+	static if(util.among(op,Tok!"-",Tok!"sub"))
+	private bool unifyDifference(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){ // (of natural numbers, where the unification determines a variable that a known number is subtracted from, e.g., `n` is `k+1` for `n sub 1` and `k`)
+		import ast.type:freeIdentifiers;
+		auto id=cast(Identifier)e1;
+		if(!id||id.id !in subst||type!=ℕt(true)||!rhs.type||!isSubtype(rhs.type,type)||!e2.type||!isSubtype(e2.type,type)) return false;
+		if(e2.freeIdentifiers.any!(x=>!!(x.id in subst))) return false;
+		auto sum=new BinaryExp!(Tok!"+")(rhs,e2);
+		sum.loc=rhs.loc;
+		sum.type=type;
+		sum.setSemCompleted();
+		return id.unify(sum.eval(),subst,meet);
+	}
+	static if(op==Tok!"+")
+	private bool unifySum(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){ // (integers with the same summands where a variable that the unification has not determined yet is the sum of those that the others do not match, e.g., `a+b` for `c` in `n+c` and `(n+a)+b`, or `3` in `n+c` and `5` with `n=2`; of several such witnesses of unions, the one with the largest type is that sum and the others are `0`, or each boolean is one of the summands, see `hasUndeterminedSum`)
+		import ast.type:freeIdentifiers;
+		if(!type||!isSubtype(type,ℤt(true))||!rhs.type||!isSubtype(rhs.type,ℤt(true))) return false;
+		ℤ constant=0;
+		Expression[] rest;
+		foreach(y;.summands(rhs)){
+			if(auto c=y.asIntegerConstant(true)) constant+=c.get;
+			else rest~=y;
+		}
+		Expression known(Expression x){ // (with the values of the variables that the unification has determined)
+			MapSX!(Id,Expression) values;
+			foreach(id;x.freeIdentifiers) if(auto p=subst.getPtr(id.id)) if(p.lowerBound||p.upperBound) values[id.id]=p.lowerBound?p.lowerBound:p.upperBound;
+			return values.length?x.substitute(values).eval():x;
+		}
+		bool cancel(Expression x){ // (the variables of `x` are determined)
+			foreach(y;.summands(known(x))){
+				if(auto c=y.asIntegerConstant(true)){ constant-=c.get; continue; }
+				Expression base,other;
+				auto times=.coefficient(y,base);
+				auto i=rest.countUntil!((z){ Expression b; return .coefficient(z,b)>=times&&isEqual(base,b,null); });
+				if(i<0) return false;
+				auto left=.coefficient(rest[i],other)-times; // (e.g., `k` is left for `k` and `2·k`)
+				rest=rest[0..i]~(left>0?[.product(left,other)]:[])~rest[i+1..$];
+			}
+			return true;
+		}
+		static bool fits(Identifier id,Expression[] parts,ℤ part){ // (the sum of `parts` and `part` has the type of `id`, e.g., not `a+b` for `!𝔹`, where `a` and `b` are booleans)
+			if(!id.type||part<0||!parts.all!(y=>y.type&&isSubtype(y.type,id.type))) return false;
+			return !isSubtype(id.type,Bool(true))||parts.length+part<=1;
+		}
+		bool match(Expression x,bool constants){ // (`constants`: `x` can also match a part of the constant summands)
+			if(auto me=cast(MulExp)x){ // (all multiples of the factor of a variable, e.g., `a+b` for `c` in `n+2·c` and `(n+2·a)+2·b`)
+				auto first=isUndetermined(me.e1,subst);
+				Expression variable=first?me.e1:me.e2,factor=first?me.e2:me.e1;
+				auto id=cast(Identifier)variable;
+				if(id&&!isUndetermined(factor,subst)){
+					factor=known(factor);
+					Expression[] parts,others;
+					foreach(y;rest) if(auto q=.quotient(y,factor)) parts~=q; else others~=y;
+					ℤ part=0;
+					if(constants) if(auto c=factor.asIntegerConstant(true)) if(c.get!=0&&constant%c.get==0) part=constant/c.get;
+					if(parts.length||part!=0){
+						if(!fits(id,parts,part)||!id.unify(.sum(parts,part,id.type,rhs.loc),subst,meet)) return false;
+						rest=others;
+						if(part!=0) constant=0;
+						return true;
+					}
+				}
+			}
+			foreach(i,y;rest){
+				if(!attempt(subst,(ref nsubst)=>x.unify(y,nsubst,meet,false))) continue;
+				rest=rest[0..i]~rest[i+1..$];
+				return true;
+			}
+			return false;
+		}
+		bool zero(Expression e){
+			auto id=cast(Identifier)e;
+			auto p=id?subst.getPtr(id.id):null;
+			if(!p) return false;
+			auto forced=!rest.length&&constant==0&&id.type&&isSubtype(id.type,ℕt(true)); // (natural numbers whose sum is `0`)
+			return (p.witness&&!p.sparing||forced)&&id.unify(.sum([],ℤ(0),id.type,rhs.loc),subst,meet);
+		}
+		auto open=.summands(this);
+		foreach(x;open) if(!isUndetermined(x,subst)&&!cancel(x)) return false;
+		open=open.filter!(x=>isUndetermined(x,subst)).array;
+		auto variables=open.any!(x=>!!cast(Identifier)x);
+		foreach(x;open) if(!cast(Identifier)x){
+			if(!isUndetermined(x,subst)?cancel(x):match(x,!variables)) continue;
+			auto me=cast(MulExp)x; // (e.g., `2·a`)
+			if(!me||!zero(me.e1)&&!zero(me.e2)) return false;
+		}
+		Identifier[] vars;
+		foreach(x;open) if(auto id=cast(Identifier)x){
+			if(!isUndetermined(id,subst)){ if(!cancel(id)) return false; }
+			else if(vars.any!(v=>v.id==id.id)) return false;
+			else vars~=id;
+		}
+		if(!vars.length) return !rest.length&&constant==0;
+		bool witness(Identifier id){ return subst[id.id].witness; }
+		bool sparing(Identifier id){ return subst[id.id].sparing; }
+		static bool larger(Expression a,Expression b){ return a&&b&&!isSubtype(a,b)&&isSubtype(b,a); }
+		size_t main=0; // (a variable that is not such a witness, or else the first one with the largest type)
+		foreach(i,id;vars[1..$]) if(witness(vars[main])&&(!witness(id)||larger(id.type,vars[main].type))) main=i+1;
+		if(!fits(vars[main],rest,constant)){
+			if(!vars.all!(id=>witness(id)&&id.type&&isSubtype(id.type,Bool(true)))||!rest.all!(y=>y.type&&isSubtype(y.type,Bool(true)))||constant<0||rest.length+constant>vars.length) return false;
+			if(rest.length+constant<vars.length&&vars.any!sparing) return false;
+			foreach(i,id;vars){ // (e.g., `a` and `b` for the booleans `c` and `d` in `(n+c)+d` and `(n+a)+b`)
+				auto part=i<rest.length||i-rest.length>=constant?0:1;
+				if(!id.unify(.sum(i<rest.length?[rest[i]]:[],ℤ(part),id.type,rhs.loc),subst,meet)) return false;
+			}
+			return true;
+		}
+		foreach(i,id;vars) if(i!=main&&!zero(id)){ // (in a join, a boolean is one of the summands, e.g., `c` is `a` and `d` is `b+n` for `(k+c)+d` and `((k+a)+b)+n` with the booleans `a` and `c`: otherwise, the types of a loop that appends arrays would grow with each iteration of the analysis)
+			auto j=sparing(id)&&larger(vars[main].type,id.type)?rest.countUntil!(y=>fits(id,[y],ℤ(0))):-1;
+			if(j<0||!id.unify(rest[j],subst,meet)) return false;
+			rest=rest[0..j]~rest[j+1..$];
+		}
+		return vars[main].unify(.sum(rest,constant,vars[main].type,rhs.loc),subst,meet);
+	}
+
+
+	static if(util.among(op,Tok!"+",Tok!"-",Tok!"sub",Tok!"·"))
 	private bool unifyArithmetic(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		// `x op c` or `c op x` with constant `c` unifies with a constant `k` if `x` unifies with the unique solution
 		if(!e1.type||!e2.type||!isNumericTy(e1.type)||!isNumericTy(e2.type)||!rhs.type||!isNumericTy(rhs.type)) return false;
@@ -2763,7 +2993,10 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		auto var=c1?e2:e1;
 		ℤ c=c1?c1.get:c2.get, k=kv.get, target;
 		static if(op==Tok!"+") target=k-c;
-		else static if(op==Tok!"-") target=c1?c-k:k+c;
+		else static if(op==Tok!"-"||op==Tok!"sub"){
+			static if(op==Tok!"sub") if(k<0) return false;
+			target=c1?c-k:k+c;
+		}
 		else static if(op==Tok!"·"){
 			if(c==0||k%c!=0) return false;
 			target=k/c;
@@ -2809,7 +3042,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 					}
 				}
 			}
-			if(isNumericTy(e1.type) && isNumericTy(e2.type)) {
+			if(isNumericTy(e1.type) && isNumericTy(e2.type) && !isEmpty(type)) { // (e.g., the length `n sub 0`, whose type is `⊥` as an error gave the variable `n` of a branch that type, with the merged version of `n`)
 				assert(isNumericTy(type));
 				auto v1 = ne1.asIntegerConstant(), v2 = ne2.asIntegerConstant();
 				Expression e = evalNumericBinop!op(loc, ne1, v1, ne2, v2);
@@ -2912,6 +3145,7 @@ class FieldExp: Expression{
 					return LiteralExp.makeInteger(len.get);
 				return vt.num; // (as `ast.semantic_.expressionSemanticImpl(FieldExp)`, e.g., `dup(a).length` is `n` for `a:!ℕ^n`)
 			}
+			if(auto tt=cast(TupleTy)ne.type) return LiteralExp.makeInteger(tt.length); // (e.g., `0` for `x.length` with `x:𝟙`)
 		}
 		if(!f.meaning&&f.name=="length") if(auto oe=cast(OpenExp)ne) if(auto vt=cast(VectorTy)oe.type) return vt.num; // (which mentions the witnesses)
 		if(ne is e) return this;

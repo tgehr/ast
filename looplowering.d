@@ -7258,7 +7258,9 @@ private Expression renameVariables(Expression c,Id[Id] names,scope bool delegate
 	}
 	walkShallow(c,(Expression x){ // (types)
 		if(auto tae=cast(TypeAnnotationExp)x) ren(tae.t);
-		else if(auto ce=cast(CallExp)x) if(ce.isSquare) ren(ce.arg);
+		else if(auto ce=cast(CallExp)x){ if(ce.isSquare) ren(ce.arg); }
+		else if(auto de=cast(DefineExp)x){ if(de.openedUnion) ren(de.openedUnion); }
+		else if(auto ae=cast(AssignExp)x) if(ae.openedUnion) ren(ae.openedUnion);
 	});
 	return c;
 }

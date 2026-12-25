@@ -1092,31 +1092,23 @@ Expression builtIn(Identifier id,Scope sc){
 	return id;
 }
 
+private bool hasLength(Expression type){ // (of a value: also of a union, which a type does not open, see `openOperand`, e.g., `f(2).length` for `f(k:!ℕ):⋃[m:!ℕ]. !ℕ^(m+1)`)
+	type=unfoldTypeVariable(type); // (the structure of the value of a type variable)
+	while(auto ut=cast(UnionTy)type) type=unfoldTypeVariable(ut.cod);
+	return cast(ArrayTy)type||cast(VectorTy)type||cast(TupleTy)type||cast(VariadicTy)type;
+}
 bool isBuiltIn(FieldExp fe)in{
 	assert(fe.e.isSemCompleted());
 }do{
-	if(fe.f.meaning) return false;
-	auto ety=unfoldTypeVariable(fe.e.type); // (the structure of the value of a type variable)
-	if(cast(ArrayTy)ety||cast(VectorTy)ety||cast(TupleTy)ety||cast(VariadicTy)ety){
-		if(fe.f.name=="length"){
-			return true;
-		}
-	}
-	return false;
+	return !fe.f.meaning&&fe.f.name=="length"&&hasLength(fe.e.type);
 }
 
 Expression builtIn(FieldExp fe,Scope sc)in{
 	assert(fe.e.isSemCompleted());
 }do{
-	if(fe.f.meaning) return null;
-	auto ety=unfoldTypeVariable(fe.e.type); // (the structure of the value of a type variable)
-	if(cast(ArrayTy)ety||cast(VectorTy)ety||cast(TupleTy)ety||cast(VariadicTy)ety){
-		if(fe.f.name=="length"){
-			fe.type=ℕt(true); // no superpositions over arrays with different lengths
-			return fe;
-		}else return null;
-	}
-	return null;
+	if(!isBuiltIn(fe)) return null;
+	fe.type=ℕt(true); // no superpositions over arrays with different lengths
+	return fe;
 }
 
 bool isFieldDecl(Expression e){
@@ -1327,7 +1319,7 @@ bool mayOverlap(Expression t1,Expression t2){ // (the types have common values, 
 		if(auto vt=cast(VectorTy)t){
 			auto next=unknownLengths(vt.next);
 			if(vt.num.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))) return arrayTy(next);
-			if(vt.num.subexpressions.any!((x){ auto fe=cast(FieldExp)x; return fe&&!fe.f.meaning&&fe.f.name=="length"&&fe.e.type&&cast(ArrayTy)fe.e.type; })) return arrayTy(next);
+			if(vt.num.subexpressions.any!((x){ auto fe=cast(FieldExp)x; return fe&&!fe.f.meaning&&fe.f.name=="length"&&fe.e.type&&(cast(ArrayTy)fe.e.type||cast(UnionTy)fe.e.type); })) return arrayTy(next);
 			return next is vt.next?t:vectorTy(next,vt.num);
 		}
 		if(auto at=cast(ArrayTy)t){
@@ -1348,6 +1340,16 @@ Expression openedAsArray(Expression rhs,bool openedArray,ExpSemContext context){
 	auto vt=cast(VectorTy)rhs.type;
 	if(!vt) return rhs;
 	auto tae=mk!TypeAnnotationExp(rhs.loc,rhs,arrayTy(vt.next),TypeAnnotationType.annotation);
+	return expressionSemantic(tae,context);
+}
+Expression openedAsUnion(Expression rhs,Expression openedUnion,ExpSemContext context){ // (as `openedAsArray`, where the original opened a union and the value has the type of a member, e.g., `dup(v):⋃[n:!ℕ]. !ℕ^(n₍₂₎+n)` for `dup(v)` of type `!ℕ^n₍₂₎` in the first iteration of the analysis of the copy of a loop: the copy also declares the witness that the statements after it mention)
+	if(!openedUnion||rhs.isSemError()||!rhs.type||cast(UnionTy)rhs.type) return rhs;
+	auto sc=context.sc;
+	if(openedUnion.freeIdentifiers.any!(id=>!sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null))) return rhs;
+	Expression.CopyArgs cargs;
+	auto type=typeSemantic(expressionSemantic(openedUnion.copy(cargs),expSemContext(sc,ConstResult.yes,InType.yes)),sc);
+	if(!type||!isSubtype(rhs.type,type)) return rhs;
+	auto tae=mk!TypeAnnotationExp(rhs.loc,rhs,type,TypeAnnotationType.annotation);
 	return expressionSemantic(tae,context);
 }
 private void openingFact(DefineExp be,Scope sc){ // (the witness of the length of an array that a definition after a loop opens is its length, e.g., `n₍₁₎=x.length` for the version of `x` after `while x.length≠n { … }`, which relates it to the facts after the loop, see `openExitArrays`, also in a copy of the analyzed code, whose facts after the loop mention the version that it opens)
@@ -1982,22 +1984,62 @@ Expression[] forgetsBeforeLoopRedefinition(Expression e,Scope sc,ref StmFlags fl
 	}
 	return r;
 }
+Identifier[] updatedVariables(Expression lhs){ // (of a definition or an assignment, e.g., also `t` for `t[0]=5`)
+	while(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
+	for(;;){
+		if(auto ie=cast(IndexExp)lhs) lhs=ie.e;
+		else if(auto se=cast(SliceExp)lhs) lhs=se.e;
+		else break;
+	}
+	if(auto id=cast(Identifier)lhs) return [id];
+	Identifier[] r;
+	if(auto tpl=cast(TupleExp)lhs) foreach(x;tpl.e) r~=updatedVariables(x);
+	return r;
+}
+static if(language==silq)
+Expression weakenUpdated(Expression lhs,Expression rhs,size_t typeConstBlocks,bool assigned,ExpSemContext context){ // (the value of a definition or of an assignment whose type mentions variables that the statement updates, whose names their new versions take, e.g., `v` for `v=v[0..v.length sub 1]`, gets the union over their old values, as the types of the other variables that mention them do, see `decayTypeMentions`; `typeConstBlocks`: before the analysis of the value, whose expressions only block the variables that its type mentions)
+	auto sc=context.sc;
+	if(rhs.isSemError()||!rhs.type) return rhs;
+	bool closed=true;
+	foreach(id;rhs.type.freeIdentifiers){ closed=false; break; }
+	if(closed) return rhs;
+	bool mentioned(Declaration decl){ return rhs.type.freeIdentifiers.any!(id=>id.meaning&&(id.meaning is decl||id.meaning.canonicalSource is decl.canonicalSource)); }
+	Declaration[] updated;
+	foreach(id;updatedVariables(lhs)){
+		auto meaning=id.meaning;
+		if(!meaning){
+			auto probe=mk!Identifier(id.loc,id.id);
+			meaning=sc.lookup(probe,false,true,Lookup.probing,null);
+		}
+		auto decl=cast(VarDecl)meaning;
+		if(!decl||!decl.scope_||decl.isConst||!mentioned(decl)) continue;
+		if(!assigned&&decl.scope_.getFunction() !is sc.getFunction()){ // (a definition in a closure of a variable of the name of a capture, see `decayDependents`)
+			auto fd=sc.getFunction();
+			if(!fd||!decl.name||decl.name.id !in fd.consumingCaptures) continue;
+		}
+		updated~=decl;
+	}
+	foreach(crepl;sc.localComponentReplacements()) // (the temporaries of the components that the statement replaces, e.g., of `t[0]` for `t[0]~=vector(t[0].length,1)`)
+		if(crepl.name) if(auto decl=cast(VarDecl)sc.rnsymtab.get(crepl.name,null)) if(mentioned(decl)) updated~=decl;
+	if(!updated.length) return rhs;
+	bool isUpdated(Declaration d){ return updated.any!(u=>d is u||d.canonicalSource is u.canonicalSource); }
+	auto vt=cast(VectorTy)rhs.type;
+	auto weak=vt&&!vt.next.freeIdentifiers.any!(id=>id.meaning&&isUpdated(id.meaning))?arrayTy(vt.next):eliminateVariables(rhs.type,&isUpdated,&isUpdated); // (a single vector gets its own length as the witness)
+	if(!weak||weak.freeIdentifiers.any!(id=>id.meaning&&isUpdated(id.meaning))){
+		foreach(decl;updated) typeConstBlockDecl(decl,rhs,sc);
+		return rhs;
+	}
+	sc.filterTypeConstBlocks(typeConstBlocks,(Declaration d)=>!isUpdated(d));
+	auto r=mk!TypeAnnotationExp(rhs.loc,rhs,weak,TypeAnnotationType.annotation);
+	r.weakening=true;
+	return expressionSemantic(r,context);
+}
 Expression[] decayTypeMentions(Expression e,Scope sc,ref StmFlags flags,bool resetConst){ // (before a statement that updates a classical variable that the types of live variables mention, e.g., `n=3` for `x:!ℕ^n`, those types decay into the unions over the variable that they are members of, which keep its old value as their witness, by the definition `(x,…):=(x,…):⋃[n:!ℕ]. …`, which opens them, see `openUnions`: the analyzed definitions)
 	Identifier[] targets;
-	void collect(Expression lhs){
-		while(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
-		for(;;){ // (an update of a component updates the variable, e.g., `t` for `t[0]=5`)
-			if(auto ie=cast(IndexExp)lhs) lhs=ie.e;
-			else if(auto se=cast(SliceExp)lhs) lhs=se.e;
-			else break;
-		}
-		if(auto id=cast(Identifier)lhs) targets~=id;
-		else if(auto tpl=cast(TupleExp)lhs) foreach(x;tpl.e) collect(x);
-	}
-	if(auto de=cast(DefineExp)e) collect(de.e1);
-	else if(auto ae=cast(AAssignExp)e) collect(ae.e1);
-	else if(auto fe=cast(ForgetExp)e) collect(fe.var);
-	else if(auto we=cast(WithExp)e) if(we.isIndices) foreach(s;we.trans.s) if(auto de=cast(DefineExp)s) collect(de.e2); // (a copy of an analyzed replacement of components, e.g., of `t[1]=5`, whose aggregates it updates, e.g., in a loop body that `--remove-loops` lowers, see `lowerIndexReplacement`)
+	if(auto de=cast(DefineExp)e) targets=updatedVariables(de.e1);
+	else if(auto ae=cast(AAssignExp)e) targets=updatedVariables(ae.e1);
+	else if(auto fe=cast(ForgetExp)e) targets=updatedVariables(fe.var);
+	else if(auto we=cast(WithExp)e) if(we.isIndices) foreach(s;we.trans.s) if(auto de=cast(DefineExp)s) targets~=updatedVariables(de.e2); // (a copy of an analyzed replacement of components, e.g., of `t[1]=5`, whose aggregates it updates, e.g., in a loop body that `--remove-loops` lowers, see `lowerIndexReplacement`)
 	auto assigned=!!cast(AAssignExp)e||!!cast(WithExp)e; // (an assignment consumes the variable also where it is a capture, see `Scope.addCapture`)
 	Expression[] r;
 	foreach(id;targets){
@@ -4385,7 +4427,9 @@ private Expression unwrapValue(Expression e){ // (as `unwrap`, but not through a
 	return e;
 }
 private Expression factAtom(Expression e,bool raw=false){ // (the side of a fact for `e`, a deterministic classical integer, see `Fact`: its known form, if that is a variable without a known value or an integer constant, or else another expression, e.g., `m+1` or `f(m)` for a deterministic function `f`; `raw`: `e`, not its known form, e.g., at the end of the body of a `do`-`while` loop, whose versions have the values at its exit, see `statementSemanticImpl(DoWhileExp)`)
-	if(!e||!e.isSemCompleted()||e.isSemError()||!hasKnownValueType(e)||!e.isDeterministic()||hasBinders(e)) return null;
+	if(!e||!e.isSemCompleted()||e.isSemError()||!hasKnownValueType(e)) return null;
+	if(e.subexpressions.any!(x=>!!cast(FieldExp)x)) e=e.eval(); // (with the lengths that the types give, e.g., `n₍₁₎` for `w.length` with `w:𝔹^n₍₁₎` after a merge)
+	if(!e.isDeterministic()||hasBinders(e)) return null;
 	auto k=unwrapValue(raw?e:knownForm(e,null));
 	if(k.isSemError()) return null;
 	if(k.isSemCompleted()&&!k.isSemEvaluated()) foreach(x;k.subexpressions) if(cast(CallExp)x){ k=unwrapValue(k.eval()); break; } // (with the values of the calls of simple value aliases, e.g., `i₍₀₎` for `tag[τs][i₍₀₎](x)` after `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`, see `ast.expression.valueAliasBody`)
@@ -5142,6 +5186,8 @@ private bool outsideBranches(Expression t,Scope[] branches,scope bool delegate(D
 		if(id.meaning.scope_&&branches.any!(b=>id.meaning.scope_.isNestedIn(b))) return false;
 		if(branches.any!(b=>!currentVersion(id.meaning,b))) return false;
 	}
+	foreach(x;t.subexpressions) if(auto se=cast(SubExp)x) if(se.type==ℕt(true)) // (nor a difference that is a natural number only by the facts of one of them, e.g., `n-1` in the branch of `if n≠0`, whose evaluation fails after the other one, also where the whole length is the same there, e.g., `1+(n-1)`)
+		if(branches.any!(b=>!factsOrdered(se.e2,se.e1,false,b))) return false;
 	return true;
 }
 bool factMentions(Fact f,ref SetX!Id names){ // (one of the variables of `names`, by their names, see `BlockScope.loopChanged`)
@@ -7472,9 +7518,11 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 	bool success=true;
 	enum ldflags=LowerDefineFlags.createFresh, unchecked=false, noImplicitDup=false;
 	bool attemptLowering=sc.allowsLinear;
+	static if(language==silq) auto typeConstBlocks=sc.saveTypeConstBlocks();
 	void updateLhs(){
+		static if(language==silq) be.e2=weakenUpdated(be.assignee?be.assignee:be.e1,be.e2,typeConstBlocks,!!be.assignee,context);
 		if(be.e2.type){
-			be.e2=openedAsArray(be.e2,be.openedArray,context);
+			be.e2=openedAsUnion(openedAsArray(be.e2,be.openedArray,context),be.openedUnion,context);
 			if(!be.e2.isSemError()) be.e2=openPatternComponents(be.e1,be.e2,context.nestConsumed);
 			auto initializer=be.e2;
 			if(initializer.isSemCompleted()&&initializer.isConstant())
@@ -8793,7 +8841,7 @@ private Expression updatedSliceType(Expression baseTy,SliceExp sl,Expression rhs
 		len=rvt.num;
 		elem=rvt.next;
 	}
-	if(!len||!elem||!sl.type) return null; // (e.g., an array, whose length is not known)
+	if(!len||!sl.type) return null; // (e.g., an array, whose length is not known)
 	Expression slen; // (of the slice)
 	if(auto stt=cast(TupleTy)sl.type) slen=LiteralExp.makeInteger(stt.length);
 	else if(auto svt=cast(VectorTy)sl.type) slen=svt.num;
@@ -8803,7 +8851,8 @@ private Expression updatedSliceType(Expression baseTy,SliceExp sl,Expression rhs
 	auto vtBase=cast(VectorTy)baseTy;
 	bool expand=true;
 	if(vtBase) if(auto n=vtBase.num.asIntegerConstant(true)) expand=n.get()<=maxExpandedVector;
-	if(auto tt=expand?baseTy.isTupleTy:null){
+	auto tt=expand?baseTy.isTupleTy:null;
+	if(tt){
 		if(lc&&rc){ // (componentwise, as for an index that is a constant)
 			auto l=lc.get(),r=rc.get();
 			if(l<0||r<l||r>tt.length) return baseTy; // (the write fails)
@@ -8812,6 +8861,9 @@ private Expression updatedSliceType(Expression baseTy,SliceExp sl,Expression rhs
 			auto lo=cast(size_t)l,hi=cast(size_t)r;
 			return tupleTy(iota(tt.length).map!(i=>lo<=i&&i<hi?rtt[i-lo]:tt[i]).array);
 		}
+	}
+	if(!elem) return null; // (e.g., `!ℕ × !ℕ^2`)
+	if(tt){
 		if(cast(TupleTy)baseTy){ // (bounds that are not constants: a vector of the join, from which the slice is moved, as the read promotes the tuple to a vector, see `promoteQuantumReadAggregates`; also where the write-back of another component made the vector a tuple again, e.g., `t[2..4]` for `(t[0..k],t[2..4])=(v,w)`, see `hqir.implSliceSwap`)
 			Expression next=elem;
 			foreach(i;0..tt.length){
@@ -9293,7 +9345,9 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 		}
 		if(hasComponent(ae.e1)&&!cast(Identifier)ae.e2){
 			auto tmp=temporaryIdentifier(ae.e2.loc);
-			tde=new DefineExp(tmp,ae.e2);
+			auto vde=new DefineExp(tmp,ae.e2);
+			vde.assignee=ae.e1;
+			tde=vde;
 			tde.loc=ae.loc;
 			tmp=tmp.copy();
 			tmp.byRef=true;
@@ -9307,9 +9361,11 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 		propErr(oe1,ae.e1); // (e.g., invalid index for component replacement)
 		lhsError=oe1.isSemError()||prologues.any!(p=>p.isSemError());
 	}
+	static if(language==silq) auto typeConstBlocks=sc.saveTypeConstBlocks();
 	ae.e2=expressionSemantic(ae.e2,context.nestConsumed);
 	propErr(ae.e2,ae);
 	sc.resetConst(ae.e2,false,false);
+	static if(language==silq) ae.e2=weakenUpdated(ae.e1,ae.e2,typeConstBlocks,true,context.nestConsumed);
 	void prepareLhs(Expression lhs){
 		if(auto id=cast(Identifier)lhs){
 			id.byRef=true;
@@ -9423,7 +9479,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 			checkCompat(tae.e,type); // TODO: ok?
 		}else assert(ae.isSemError());
 	}
-	if(!ae.isSemError()) ae.e2=openedAsArray(ae.e2,ae.openedArray,expSemContext(sc,ConstResult.no,InType.no));
+	if(!ae.isSemError()) ae.e2=openedAsUnion(openedAsArray(ae.e2,ae.openedArray,context.nestConsumed),ae.openedUnion,context.nestConsumed);
 	auto rhsType=ae.e2.type;
 	if(!ae.isSemError()&&(cast(UnionTy)rhsType||cast(ArrayTy)rhsType)) rhsType=openUnions(ae.e1,ae.e2,ae.witnesses,ae.opened,ae.witnessNames,rhsType,sc); // (a strong update, as a definition)
 	if(rhsType) checkCompat(ae.e1,rhsType);
@@ -9602,6 +9658,42 @@ AAssignExp isInvertibleOpAssignExp(Expression e){
 	return null;
 }
 
+static if(language==silq)
+private Expression componentType(Expression e,Scope sc){ // (the type of a component before its analysis, e.g., `⋃[n:!ℕ]. !ℕ^(n+1)` for `x[0]` with `x:(⋃[n:!ℕ]. !ℕ^(n+1))^2`, or `null`)
+	e=unwrap(e);
+	if(auto id=cast(Identifier)e){
+		auto decl=id.meaning?id.meaning:sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null);
+		return cast(VarDecl)decl?typeForDecl(decl):null;
+	}
+	auto idx=cast(IndexExp)e;
+	auto type=idx?componentType(idx.e,sc):null;
+	while(auto ut=cast(UnionTy)type) type=ut.cod;
+	if(auto at=cast(ArrayTy)type) return at.next;
+	if(auto vt=cast(VectorTy)type) return vt.next;
+	if(auto tt=cast(TupleTy)type){
+		auto i=idx.a.asIntegerConstant(idx.a.isSemCompleted());
+		if(i&&0<=i.get&&i.get<tt.length) return tt.types[i.get.toLong];
+	}
+	return null;
+}
+static if(language==silq)
+private Expression updateUnionComponent(AAssignExp be,Scope sc){ // (the update of a component of a union type as an assignment or a definition, which opens the operand and converts the result to the type of the component, e.g., `x[0]=x[0]~[1]` for `x[0]~=[1]`; `null` for other updates)
+	if(!cast(IndexExp)be.e1) return null;
+	auto type=cast(UnionTy)componentType(be.e1,sc);
+	if(!type) return null;
+	auto classical=type.isClassical();
+	import ast.parser;
+	static foreach(op;binaryOps){
+		static if(op.endsWith("←")&&op!="←"&&op!="&&←"&&op!="||←"){
+			if(cast(BinaryExp!(Tok!op))be){
+				if(!classical&&op!="~←") return null;
+				auto value=mk!(BinaryExp!(Tok!(op[0..$-"←".length])))(be.loc,be.e1.copy(),be.e2);
+				return classical?mk!AssignExp(be.loc,be.e1,value):mk!DefineExp(be.loc,be.e1,value);
+			}
+		}
+	}
+	return null;
+}
 Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 	assert(isOpAssignExp(be));
 }do{
@@ -9609,6 +9701,16 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 	CompoundExp[] prologues,epilogues;
 	if(auto le=cast(LetExp)be.e1) if(auto fwd=le.isForward(false)) be.e1=fwd; // (as for definitions)
 	static if(language==silq) be.e1=unwrapLhsMoves(be.e1,sc);
+	static if(language==silq) if(auto update=updateUnionComponent(be,sc)) return statementSemantic(update,sc,flags);
+	static if(language==silq) auto unionComponent=cast(IndexExp)be.e1&&cast(UnionTy)componentType(be.e1,sc); // (a quantum component, whose value the variable of the `with` statement below opens)
+	static if(language==silq) if(unionComponent){
+		auto id=getIdFromComponent(be.e1);
+		if(id&&be.e2.freeIdentifiers.any!(x=>x.id==id.id)){ // (the `with` statement borrows a component that its body reads)
+			sc.error(format("quantum update of component of type `%s` with a value that depends on `%s` not supported yet",componentType(be.e1,sc),id),be.loc);
+			be.setSemForceError();
+			return be;
+		}
+	}
 	Expression oe1=be.e1;
 	static if(language==silq)
 	if(sc.allowsLinear){
@@ -9618,7 +9720,7 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 	}
 	auto lhsError=oe1.isSemError()||prologues.any!(p=>p.isSemError()); // (see `abandonIndexReplacements`)
 	static if(language==silq)
-	if(!oe1.isSemError()&&!cast(CatExp)be.e1&&!cast(Identifier)be.e1){
+	if(!oe1.isSemError()&&!cast(CatExp)be.e1&&(!cast(Identifier)be.e1||unionComponent)){
 		auto tmp=temporaryIdentifier(be.e1.loc);
 		auto de=mk!DefineExp(be.e1.loc,tmp,be.e1.copy());
 		be.e1=tmp.copy();
@@ -9679,7 +9781,9 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 			semanticDone=true;
 		}
 	}else enum semanticDone=false;
+	static if(language==silq) auto typeConstBlocks=sc.saveTypeConstBlocks();
 	be.e2=expressionSemantic(be.e2,context.nest(cast(CatAssignExp)be?ConstResult.no:ConstResult.yes));
+	static if(language==silq) be.e2=weakenUpdated(be.e1,be.e2,typeConstBlocks,true,context.nest(cast(CatAssignExp)be?ConstResult.no:ConstResult.yes));
 	propErr(be.e2,be);
 	if(!semanticDone){
 		void prepareLhs(Expression lhs){
@@ -13270,6 +13374,7 @@ Expression vectorForLength(VectorForExp vfe,ExpSemContext context){
 		}
 		auto left=range.left.copy();
 		auto right=range.right.copy();
+		foreach(e;only(left,right)) foreach(x;e.subexpressions) if(auto oe=cast(OpenExp)x) oe.declares=false; // (the bounds of the range declare the witnesses, e.g., of `w` for `[i for i in 0..w.length+1]` with `w:⋃[n:!ℕ]. 𝔹^(n+1)`)
 		if(range.step){
 			if(range.leftExclusive||!range.rightExclusive){
 				sc.error(text("[("[range.leftExclusive],"..","])"[range.rightExclusive],"-style ranges with step and non-constant bounds not yet supported in vector comprehension"),range.left.loc.to(range.right.loc));
@@ -13660,7 +13765,7 @@ Expression moduloType(Expression t1, Expression t2){
 			return Bool(t1.isClassical()&&t2.isClassical());
 	}
 	auto r=arithmeticType!true(t1,t2);
-	if(!r) return null;
+	if(!r||isNumericTy(r)==NumericType.ℂ) return null; // (complex numbers have no order)
 	auto isFixed1=isFixedIntTy(t1), isNumeric1=isNumericTy(t1);
 	auto isFixed2=isFixedIntTy(t2), isNumeric2=isNumericTy(t2);
 	auto isSigned1=isFixed1&&isFixed1.isSigned||isNumeric1&&!isSubtype(t1,ℕt(t1.isClassical()));
@@ -13719,6 +13824,7 @@ Expression minusType(Expression t){
 Expression bitNotType(Expression t){
 	if(isEmpty(t)) return t;
 	if(auto num = isNumericTy(t)){
+		if(num > NumericType.ℤt) return null; // (only integers have bits, as for `bitwiseType`)
 		// Bitwise complement uses the signed integer embedding even for 0 and 1.
 		if(num == NumericType.Bool || num == NumericType.ℕt) num = NumericType.ℤt;
 		return numericTy(num, t.isClassical());
@@ -13771,6 +13877,7 @@ Expression cmpType(bool eqOnly=false)(Expression t1,Expression t2){
 	// (the members of unions, which the comparison opens, see `OpenExp`)
 	if(auto ut=cast(UnionTy)t1) return cmpType!eqOnly(ut.cod,t2);
 	if(auto ut=cast(UnionTy)t2) return cmpType!eqOnly(t1,ut.cod);
+	static if(!eqOnly) if(isNumericTy(t1)==NumericType.ℂ||isNumericTy(t2)==NumericType.ℂ) return null; // (complex numbers have no order)
 	if(isFixedIntTy(t1) || isFixedIntTy(t2)){
 		if(!(joinTypes(t1,t2)||isNumericTy(t1)||isNumericTy(t2)))
 			return null;
@@ -13825,7 +13932,6 @@ Expression cmpType(bool eqOnly=false)(Expression t1,Expression t2){
 		auto num1 = isNumericTy(t1);
 		auto num2 = isNumericTy(t2);
 		if(!num1||!num2) return null;
-		if(!eqOnly&&num1 >= NumericType.ℂ || !eqOnly&&num2 >= NumericType.ℂ) return null;
 	}
 	return Bool(t1.isClassical()&&t2.isClassical());
 }

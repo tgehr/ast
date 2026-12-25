@@ -156,6 +156,9 @@ Expression evalNumericBinop(TokenType op)(Location loc, Expression ne1, Maybe!�
 		else if(v1.get() >= v2.get()) return make(v1.get() - v2.get());
 	}
 	if(ne1.isDeterministic() && ne1 == ne2) return make(0);
+	static if(op == Tok!"sub")
+	if(auto se1 = cast(BinaryExp!(Tok!"-"))ne1) if(nonNeg(ne2) && isSubtype(se1.type, ℤt(false))) // (a natural number, as it is at least `ne2`, e.g., `(n sub 1) sub 1` for `(n-1) sub 1`, or `n sub 1` for `(n-1) sub 0`)
+		return make!op(loc, make!op(loc, se1.e1, se1.e2), ne2);
 	if(v2){
 		if(v2.get() == 0){
 			static if(op == Tok!"-") return ne1;
@@ -393,9 +396,9 @@ Expression evalNumericBinop(TokenType op)(Location loc, Expression ne1, Maybe!�
 	static if(op == Tok!"div" || op == Tok!"%") if(v2.get() == 0) return null; // (division by zero fails at run time)
 	static if(op == Tok!"div") return make(floordiv(v1.get(), v2.get()));
 	else static if(op == Tok!"%") return make(floormod(v1.get(), v2.get()));
-	else static if(op == Tok!"&") return make(v1.get() & v2.get());
+	else static if(op == Tok!"&") return make(bitAnd(v1.get(), v2.get()));
 	else static if(op == Tok!"|") return make(v1.get() | v2.get());
-	else return make(v1.get() ^ v2.get());
+	else return make(bitXor(v1.get(), v2.get()));
 }
 
 Expression evalNumericBinop(TokenType op)(Location loc, Expression ne1, Maybe!ℤ v1, Expression ne2, Maybe!ℤ v2) if(op == Tok!"∧" || op == Tok!"∨" || op == Tok!"⊻" || op == Tok!"&&" || op == Tok!"||") {

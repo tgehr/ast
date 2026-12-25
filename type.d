@@ -193,11 +193,15 @@ private bool isSubtypeShallow(Expression lhs,Expression rhs,EqualityContext* ctx
 	return lhs.isSubtypeImpl(rhs,ctx);
 }
 
+private bool combiningTypes=false; // (no witnesses that are `0` without need, as for `⋃[a:!ℕ]. 𝔹^(n+a)` and `⋃[a:!ℕ][b:!ℕ][c:!ℕ]. 𝔹^(n+a+b·c)`, whose join has fewer witnesses: otherwise, the types of a loop could get more of them with each iteration of the analysis, see `BinaryExp.unifySum`)
 Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext* here=null,bool allowQNumeric=false){ // TODO: more general solution // TODO: ⊤/⊥? (`here`: the types are at the same point, where the values in them compare also by the known values of the variables that they mention and the facts, e.g., the lengths of vectors, see `ast.expression.knownValuesEqual`; otherwise by the laws of arithmetic alone, as for merges, where those of the branches do not hold, see `sameLengths`)
 	if(!lhs||!rhs) return null;
 	if(isEmpty(lhs)) return meet?lhs:rhs;
 	if(isEmpty(rhs)) return meet?rhs:lhs;
 	if(lhs == rhs) return lhs;
+	auto combining=combiningTypes;
+	combiningTypes=true;
+	scope(exit) combiningTypes=combining;
 	auto l=lhs.eval(), r=rhs.eval();
 	if(isEmpty(lhs)) return meet?lhs:rhs;
 	if(isEmpty(rhs)) return meet?rhs:lhs;
@@ -210,7 +214,7 @@ Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext*
 		if(ul !is l||ur !is r) result=ul.combineTypesImpl(ur,meet,here);
 	}
 	if(!allowQNumeric && isQNumeric(result)) return null;
-	return result;
+	return meet?result:withoutLayers(result);
 }
 
 Expression joinTypes(Expression lhs,Expression rhs,EqualityContext* here=null){
@@ -497,8 +501,12 @@ class TupleTy: Type,ITupleTy{
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		auto tt=rhs.isTupleTy();
 		if(!tt||types.length!=tt.length) return false;
-		return all!(i=>types[i].unify(tt[i],subst,meet))(iota(types.length));
-
+		size_t[] later; // (see `hasUndeterminedSum`)
+		foreach(i,t;types){
+			if(hasUndeterminedSum(t,subst)) later~=i;
+			else if(!t.unify(tt[i],subst,meet)) return false;
+		}
+		return later.all!(i=>types[i].unify(tt[i],subst,meet));
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		if(auto r=cast(TupleTy)rhs){
@@ -739,9 +747,14 @@ class VectorTy: Type, ITupleTy{
 		return vectorTy(nnext,nnum);
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
-		if(auto tt=cast(TupleTy)rhs)
-			return tt.types.all!(ty=>next.unify(ty,subst,meet)) && num.unify(LiteralExp.makeInteger(tt.length),subst,meet);
+		auto lengthFirst=!num.asIntegerConstant()&&hasUndeterminedSum(next,subst); // (e.g., for `(𝔹^(m+n))^n`)
+		if(auto tt=cast(TupleTy)rhs){
+			auto length=LiteralExp.makeInteger(tt.length);
+			if(lengthFirst&&!num.unify(length,subst,meet)) return false;
+			return tt.types.all!(ty=>next.unify(ty,subst,meet)) && (lengthFirst||num.unify(length,subst,meet));
+		}
 		if(auto vt=cast(VectorTy)rhs){
+			if(lengthFirst) return num.unify(vt.num,subst,meet)&&next.unify(vt.next,subst,meet);
 			auto r=next.unify(vt.next,subst,meet);
 			if(auto nlit=num.asIntegerConstant())
 				if(nlit.get()==0&&num==vt.num) return true;
@@ -935,6 +948,9 @@ string annotationToString(Annotation annotation){
 	}
 }
 
+private bool mentionsSourceName(Expression type,Id name){ // (`type` mentions a variable that has the name `name` in the source, which copies for another analysis use, see `Identifier.copyImpl`: a bound variable of that name would capture it there, e.g., in the copy of `⋃[n:!ℕ]. 𝔹^(n''+n)` for the function of a lowered loop)
+	return type.freeIdentifiers.any!(id=>id.meaning&&id.meaning.name&&id.meaning.name.id==name);
+}
 class ProductTy: Type{
 	Parameter[] params;
 	bool[] isConst;
@@ -973,6 +989,15 @@ class ProductTy: Type{
 	override ProductTy copyImpl(CopyArgs args){
 		if(args.preserveSemantic&&sstate==SemState.completed&&params.any!(p=>p.sstate==SemState.completed)) // (a function type that the analysis completed as an expression, whose parameters it declared, e.g., the type argument of `dup` in `dup(f)` for a generic function `f`: copies of those parameters cannot keep their analysis, so the copy is one of its value)
 			if(auto value=cast(ProductTy)eval()) if(value !is this) return value.copyImpl(args);
+		if(!args.preserveSemantic&&isSemEvaluated()){ // (see `mentionsSourceName`)
+			auto self=this;
+			foreach(name;names) if(name){
+				auto n=name;
+				while(n!=name&&(self.names.canFind(n)||hasFreeVar(n))||mentionsSourceName(this,n)) n=n.apos;
+				if(n!=name) self=self.relabel(name,n);
+			}
+			if(self !is this) return self.copyImpl(args);
+		}
 		auto r = new ProductTy(params.map!(p=>p.copy(args)).array, cod.copy(args), isSquare, isTuple, captureAnnotation, annotation, isClassical_);
 		if(args.preserveSemantic) {
 			r.dom = dom;
@@ -1241,11 +1266,13 @@ class ProductTy: Type{
 		}
 		MapSX!(Id,UnificationResult) subst;
 		foreach(i,n;names) subst[n]=UnificationResult.init;
-		foreach(i,aty;atys){
-			if(i>=cod.nargs) continue;
-			auto st=i<stated.length?stated[i]:null;
-			if(!unifyStated(cod.argTy(i),st,aty,subst)) return null;
+		bool matches(size_t i){ return unifyStated(cod.argTy(i),i<stated.length?stated[i]:null,atys[i],subst); }
+		size_t[] later; // (see `hasUndeterminedSum`)
+		foreach(i;0..min(atys.length,cod.nargs)){
+			if(hasUndeterminedSum(cod.argTy(i),subst)) later~=i;
+			else if(!matches(i)) return null;
 		}
+		if(!later.all!matches) return null;
 		garg=inferredArguments(subst);
 		if(!garg) return null;
 		cod=cast(ProductTy)tryApply(garg,true);
@@ -1335,7 +1362,7 @@ class ProductTy: Type{
 		// type used at the call site; transition it to the type context first
 		import ast.substitute: transitionToType;
 		auto r=transitionToType(cod,target);
-		r=lengthsOfArguments(r,subst);
+		subst=lengthsOfArguments(r,subst);
 		static if(language==psi) if(isSquare) foreach(name;names) if(auto p=subst.getPtr(name))
 			if(isType(*p)) *p=unfoldTypeVariables(*p);
 		return r.substitute(subst);
@@ -1576,7 +1603,7 @@ FunTy funTy(Expression dom,Expression cod,bool isSquare,bool isTuple,bool isClas
 	return funTy(dom,cod,isSquare,isTuple,pure_,isClassical);
 }
 
-class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for the values `v` of the classical type `τ`)
+class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for the values `v` of the classical type `τ`, see also `unionLayer`)
 	Parameter[] params; // (the binder `x:τ`)
 	Expression cod;
 	this(Parameter param,Expression cod)in{
@@ -1588,8 +1615,13 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 	@property Id name(){ return params[0].name?params[0].getId:Id(); }
 	@property Expression dom(){ return params[0].vtype; }
 	override UnionTy copyImpl(CopyArgs args){
-		auto r=new UnionTy(params[0].copy(args),cod.copy(args));
-		return r;
+		auto self=this;
+		if(!args.preserveSemantic&&isSemEvaluated()&&name){ // (see `mentionsSourceName`)
+			auto n=name;
+			while(n!=name&&hasFreeVar(n)||mentionsSourceName(this,n)) n=n.apos;
+			self=relabel(n);
+		}
+		return new UnionTy(self.params[0].copy(args),self.cod.copy(args));
 	}
 	override string toString(){
 		string r="⋃";
@@ -1639,7 +1671,7 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		auto nsubst=subst.dup;
 		if(n) nsubst.remove(n);
 		auto ncod=cod.substitute(nsubst,tt);
-		return unionOf(n,ndom,ncod);
+		return unionLayer(n,ndom,ncod);
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		auto n=freshName(rhs);
@@ -1653,7 +1685,7 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		auto viaSubtype=!cast(UnionTy)lcod; // (the unification of the members of a nested union falls back to the subtype check only for the whole union, see `Expression.unify`, not for each of its layers, which would search the witnesses of the layers within it again, e.g., where the member does not unify for any values of the bound variables)
 		if(ru) r=dom.unify(ru.dom,nsubst,meet)&&lcod.unify(ru.relabel(n).cod,nsubst,meet,viaSubtype);
 		else{ // (a member of the union: its bound variable is local to the unification, e.g., `a:=𝔹` for `⋃[n:!ℕ]. a^n` and `𝔹^3`, see `isSubtypeOfUnion`)
-			if(!meet) nsubst[n]=UnificationResult.init;
+			if(!meet) nsubst[n]=UnificationResult(true,combiningTypes);
 			r=lcod.unify(rhs,nsubst,meet,viaSubtype);
 		}
 		foreach(k,v;nsubst) if(k!=n) subst[k]=v;
@@ -1679,8 +1711,22 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 		if(!cast(UnionTy)rhs) return isSubtype(member,rhs,ctx);
 		return isSubtypeUncached(member,rhs,ctx,same);
 	}
+	private bool isSimplerThan(UnionTy rhs){ // (fewer witnesses or smaller members, e.g., `⋃[n:!ℕ]. 𝔹^(n sub 1)` than `⋃[n:!ℕ]. 𝔹^((n sub 1) sub 1)`)
+		static size_t[2] complexity(UnionTy type){ // (the numbers of its layers and of the subexpressions of its members)
+			size_t[2] r;
+			Expression member=type;
+			for(;cast(UnionTy)member;member=(cast(UnionTy)member).cod) r[0]++;
+			foreach(x;member.subexpressions) r[1]++;
+			return r;
+		}
+		return complexity(this)[]<complexity(rhs)[];
+	}
 	override Expression combineTypesImpl(Expression rhs,bool meet,EqualityContext* here){
-		if(isSubtype(rhs,this,here)) return meet?rhs:this;
+		if(isSubtype(rhs,this,here)){
+			auto ru=cast(UnionTy)rhs;
+			if(!meet&&(!ru||ru.isSimplerThan(this))&&isSubtype(this,rhs,here)) return rhs; // (the simpler one of two that have the same values, e.g., `⋃[a:!ℕ]. 𝔹^(n+a)` and `⋃[a:!ℕ][b:!ℕ]. 𝔹^((n+a)+b)`; otherwise, the types of a loop whose body appends an array of any length would grow with each iteration of the analysis)
+			return meet?rhs:this;
+		}
 		if(isSubtype(this,rhs,here)) return meet?this:rhs;
 		if(!meet) if(auto r=joinInstances(rhs,here)) return r;
 		if(!meet){ // (the generalization of the members and `rhs`, which keeps the relations between the lengths of their vectors, e.g., `⋃[m:!ℕ]. (!ℕ^m)^2` for `⋃[n:!ℕ]. (!ℕ^(n+2))^2` and `(!ℕ^1)^2`, see `generalize`)
@@ -1741,11 +1787,11 @@ class UnionTy: Type{ // (`⋃[x:τ]. ρ`: the values of the types `ρ[v/x]` for 
 	}
 	override Expression getClassical(){
 		auto ncod=cod.getClassical();
-		return ncod?unionOf(name,dom,ncod):null;
+		return ncod?unionLayer(name,dom,ncod):null;
 	}
 	override Expression getQuantum(){
 		auto ncod=cod.getQuantum();
-		return ncod?unionOf(name,dom,ncod):null;
+		return ncod?unionLayer(name,dom,ncod):null;
 	}
 	override bool mayBeClassical(){ return cod.mayBeClassical(); }
 	override bool mayBeQuantum(){ return cod.mayBeQuantum(); }
@@ -1854,6 +1900,26 @@ Expression unionOf(Id name,Expression dom,Expression cod){ // (`⋃[name:dom]. c
 		if(id.id==name&&!vt.next.hasFreeVar(name)&&dom==ℕt(true)) return arrayTy(vt.next);
 	return unionTy(name,dom,cod);
 }
+Expression unionLayer(Id name,Expression dom,Expression cod){ // (`⋃[name:dom]. cod` for the values of another union, e.g., after a substitution: they have a witness also where `unionOf` drops the layer, e.g., for `⋃[m:!ℕ]. !ℕ^m`, the type of the parameter of `f[0]` for `def f[n:!ℕ](x:⋃[m:!ℕ]. !ℕ^(n+m))`)
+	return name&&(cod.hasFreeVar(name)||anyWitness(dom))?unionTy(name,dom,cod):unionOf(name,dom,cod);
+}
+private Expression withoutLayers(Expression type){ // (a union that is a join, without the layers that `unionOf` drops)
+	auto ut=cast(UnionTy)type;
+	if(!ut) return type;
+	auto cod=withoutLayers(ut.cod),r=unionOf(ut.name,ut.dom,cod);
+	return cod is ut.cod&&cast(UnionTy)r?type:r;
+}
+private Expression anyWitness(Expression dom){ // (a value of the domain of a union whose members do not mention the bound variable, e.g., for `⋃[m:!ℕ]. !ℕ^0`, or `null`)
+	if(!dom.isClassical()) return null;
+	auto type=isNumericTy(dom);
+	if(type==NumericType.none) return null;
+	return type==NumericType.Bool?LiteralExp.makeBoolean(false):LiteralExp.makeInteger(0);
+}
+UnionTy arrayUnion(ArrayTy at,Expression[] avoid){ // (`⋃[n:!ℕ]. τ^n` for `τ[]`, whose bound variable the types of `avoid` do not mention)
+	Id n=Id.s!"n";
+	while(only(cast(Expression)at).chain(avoid).any!(e=>e.hasFreeVar(n))) n=n.apos;
+	return unionTy(n,ℕt(true),vectorTy(at.next,varTy(n,ℕt(true))));
+}
 UnionTy unionTy(Id name,Expression dom,Expression cod)in{
 	assert(dom&&dom.isSemEvaluated());
 	assert(cod&&cod.isSemEvaluated());
@@ -1874,7 +1940,7 @@ UnionTy unionTy(Id name,Expression dom,Expression cod)in{
 	})(name,dom,cod);
 }
 Expression typeOfUnionTy(Id name,Expression dom,Expression cod){ // (the values of the bound variable are classical data of the values of the union, as the lengths of arrays, see `typeOfArrayTy`)
-	if(!name||!cod.hasFreeVar(name)) return cod.type;
+	if(!name||!cod.hasFreeVar(name)&&isEmpty(dom)) return cod.type;
 	if(auto r=joinTypes(ctypeTy,cod.type)) return r;
 	return cod.type;
 }
@@ -1895,7 +1961,7 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 	foreach(from;statedFirst(stated,lhs)?only(stated,lhs):only(lhs,stated)){
 		if(!from) continue;
 		MapSX!(Id,Expression.UnificationResult) subst;
-		subst[n]=Expression.UnificationResult.init;
+		subst[n]=Expression.UnificationResult(true,combiningTypes);
 		u.cod.unify(from,subst,false,false); // (its bounds are candidates also where it fails, e.g., `𝔹` for `!𝔹 × (𝔹 !→ 𝔹)` and `⋃[a:*]. !a × (a !→ a)`, whose lower bound `!𝔹` from `!a` does not unify with `𝔹`; so it does not fall back to the subtype check, which gives no bounds and which would search the witnesses of the layers of a nested union again, see `Expression.unify`)
 		Expression[] candidates;
 		foreach(w;only(subst[n].bound(false),subst[n].bound(true))){
@@ -1906,6 +1972,7 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 		foreach(w;candidates) if(witnesses(w)) return w;
 	}
 	if(same.length&&witnesses(same[0])) return same[0];
+	if(!u.cod.hasFreeVar(n)) if(auto w=anyWitness(u.dom)) if(witnesses(w)) return w;
 	return null;
 }
 /// the type of `e` as the program states it, before its evaluation, e.g., `[!ℕ,!ℚ[]][1]` for `v:[!ℕ,!ℚ[]][1]`, whose type is `!ℚ[]`: unification tries it first, as the evaluation can lose structure that it matches, see `unionWitness`; or `null`
@@ -1950,7 +2017,9 @@ bool convertsStated(Expression e,Expression type){
 }
 private bool isSubtypeOfUnion(Expression lhs,UnionTy rhs,EqualityContext* ctx,Expression[] same=null){
 	UnionTy u;
-	return !!unionWitness(lhs,rhs,u,ctx,null,same);
+	if(unionWitness(lhs,rhs,u,ctx,null,same)) return true;
+	if(auto at=cast(ArrayTy)lhs) return isSubtype(arrayUnion(at,cast(Expression)rhs~same),rhs,ctx); // (e.g., for `⋃[n:!ℕ][m:!ℕ]. τ^(n+m)`, with the length of the array as the witness)
+	return false;
 }
 
 Expression typeOfVariadicTy(Expression next, bool isClassical)in{
@@ -2211,6 +2280,50 @@ bool isPackable(Declaration d){ // (a variable whose value a union keeps where t
 bool readByMerge(Declaration d){ // (a classical local whose value the merge reads to convert the merged variables whose types mention it into unions, see `ast.scope_.Scope.merge`)
 	return !cast(Parameter)d&&isPackable(d);
 }
+private Expression withNaturalSubtractions(Expression type){ // (`type` with `a sub b` for the differences `a-b` in its sizes that are natural numbers by the facts where it is used, see `ast.semantic_.naturalDifference`, e.g., `𝔹^(n sub 1)` for `𝔹^(n-1)` after `if n=0 { return; }`: the same type, which is also one without the facts)
+	static Expression size(Expression e){
+		static bool natural(Expression x){ return cast(SubExp)x&&x.type==ℕt(true); }
+		if(!e.subexpressions.any!natural) return e;
+		Expression.CopyArgs args={preserveSemantic: true};
+		args.mapExp=(Expression x,ref Expression.CopyArgs args){
+			if(!natural(x)) return cast(Expression)null;
+			auto se=cast(SubExp)x;
+			auto r=new NSubExp(se.e1.copy(args),se.e2.copy(args));
+			r.loc=se.loc;
+			r.type=se.type;
+			r.constLookup=se.constLookup;
+			r.setSemCompleted();
+			return cast(Expression)r;
+		};
+		return e.copy(args).eval();
+	}
+	if(auto vt=cast(VectorTy)type){
+		auto next=withNaturalSubtractions(vt.next),num=size(vt.num);
+		return next is vt.next&&num is vt.num?type:vectorTy(next,num);
+	}
+	if(auto at=cast(ArrayTy)type){
+		auto next=withNaturalSubtractions(at.next);
+		return next is at.next?type:arrayTy(next);
+	}
+	if(auto tt=cast(TupleTy)type){
+		auto types=tt.types.map!withNaturalSubtractions.array;
+		return iota(types.length).all!(i=>types[i] is tt.types[i])?type:tupleTy(types);
+	}
+	if(auto ut=cast(UnionTy)type){
+		auto cod=withNaturalSubtractions(ut.cod);
+		return cod is ut.cod?type:unionLayer(ut.name,ut.dom,cod);
+	}
+	if(auto ce=cast(CallExp)type){ // (e.g., `uint[n-1]`)
+		auto arg=size(ce.arg);
+		if(arg is ce.arg) return type;
+		auto r=new CallExp(ce.e,arg,ce.isSquare,ce.isClassical_);
+		r.loc=ce.loc;
+		r.type=ce.type;
+		r.setSemCompleted();
+		return r.eval();
+	}
+	return type;
+}
 private Expression packWitness(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) packed){ // (`⋃[n:τ]. ρ[n/w]` for an eliminated witness or packed variable `w:τ` that `type` mentions and that the types of the others do not mention: the last witness, otherwise the last variable in `type`)
 	static size_t index(Declaration d){ // (the number of the witness, see `ast.semantic_.witnessName`)
 		size_t r=0;
@@ -2231,8 +2344,12 @@ private Expression packWitness(Expression type,scope bool delegate(Declaration) 
 	}
 	if(!last) return type;
 	auto dom=(cast(VarDecl)last).vtype,name=isUnionWitness(last)?Id.intern(last.getName.findSplitBefore("₍")[0]):last.getId;
+	auto at=cast(ArrayTy)dom;
+	auto ofLength=at&&lengthOnly(type,last.getId); // (the union over the length, e.g., `⋃[n:!ℕ]. 𝔹^(n sub 1)` for `𝔹^(v.length sub 1)`)
+	if(ofLength){ dom=ℕt(true); name=Id.s!"n"; }
 	while(type.freeIdentifiers.any!(id=>id.id==name&&id.meaning !is last)) name=name.apos;
-	auto r=unionOf(name,dom,type.substitute(last.getId,varTy(name,dom)));
+	auto var=varTy(name,dom);
+	auto r=unionOf(name,dom,withNaturalSubtractions(type).substitute(last.getId,ofLength?varTy(last.getId,vectorTy(at.next,var)):var)); // (the facts about the variable do not hold for the bound variable; the length of a vector is that of its type, see `FieldExp.evalImpl`)
 	return isSubtype(type,r)?r:type; // (otherwise, the conversions into the union would not find the witness, e.g., for `!𝔹^dup(t)[dup(i)]`)
 }
 bool lengthOnly(Expression cod,Id name){ // (`cod` reads only the length of the parameter `name`, e.g., `!𝔹^x.length`, and contains no code, whose substitution would analyze it again, e.g., a `let` expression)
@@ -2244,10 +2361,10 @@ bool lengthOnly(Expression cod,Id name){ // (`cod` reads only the length of the 
 	}
 	return uses==lengths;
 }
-Expression lengthsOfArguments(Expression cod,MapSX!(Id,Expression) subst){ // (the lengths that the types of the arguments give, also for an argument that the evaluation of a type could not repeat, e.g., `!𝔹^n` for `!𝔹^x.length` and `measure(q)` with `q:𝔹^n`: the call evaluates it, see `FieldExp.evalImpl`)
-	MapSX!(Id,Expression) markers;
-	bool any=false;
+MapSX!(Id,Expression) lengthsOfArguments(Expression cod,MapSX!(Id,Expression) subst){ // (`subst` with values for the lengths that the types of the arguments give, also for an argument that the evaluation of a type could not repeat, e.g., so that `!𝔹^x.length` becomes `!𝔹^n` for `measure(q)` with `q:𝔹^n`: the call evaluates it, see `FieldExp.evalImpl`; not substituted before the other arguments, whose names the lengths can mention, e.g., `v` in `f(v[0..v.length sub 1])` for a parameter `v`)
+	MapSX!(Id,Expression) r;
 	foreach(n,v;subst){
+		r[n]=v;
 		if(v.isTotal()||!cast(VectorTy)v.type||!lengthOnly(cod,n)) continue;
 		auto vd=new VarDecl(new Identifier(n));
 		vd.vtype=v.type;
@@ -2256,10 +2373,9 @@ Expression lengthsOfArguments(Expression cod,MapSX!(Id,Expression) subst){ // (t
 		marker.type=v.type;
 		marker.constLookup=true;
 		marker.setSemEvaluated();
-		markers[n]=marker;
-		any=true;
+		r[n]=marker;
 	}
-	return any?cod.substitute(markers):cod;
+	return r;
 }
 /// a supertype of `type` that does not mention the variables for which `eliminated` holds, as the join with a type that does not mention them, or `null`
 Expression eliminateVariables(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) packed=null){ // (`packed`: the eliminated variables whose values are available where the type is weakened, which unions keep, see `packWitness`)

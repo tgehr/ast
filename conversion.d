@@ -116,16 +116,18 @@ class UnionPackConversion: Conversion{ // (to a member of a union, with a witnes
 		super(from,to);
 	}
 }
-class UnionUnpackConversion: Conversion{ // (from a union: its members are subtypes of `to`, with the bound variable as the witness of the value, see `UnionTy.isSubtypeImpl`)
+class UnionUnpackConversion: Conversion{ // (from a union: its members are subtypes of `to`, with the bound variable as the witness of the value, see `UnionTy.isSubtypeImpl`; or from an array, with its length, see `ast.type.arrayUnion`)
 	UnionTy relabeled; // (`from`, with a bound variable that `to` does not mention)
 	Conversion payload; // (from the codomain of `relabeled` to `to`)
 	TypeAnnotationType annotationType;
-	this(Expression from,Expression to,UnionTy relabeled,Conversion payload,TypeAnnotationType annotationType)in{
-		assert(cast(UnionTy)from&&relabeled&&payload&&isNoOpConversion(relabeled.cod,payload.from));
+	Expression[] same; // (the witnesses of the layers around this one, see `typeExplicitConversion`)
+	this(Expression from,Expression to,UnionTy relabeled,Conversion payload,TypeAnnotationType annotationType,Expression[] same)in{
+		assert((cast(UnionTy)from||cast(ArrayTy)from)&&relabeled&&payload&&isNoOpConversion(relabeled.cod,payload.from));
 	}do{
 		this.relabeled=relabeled;
 		this.payload=payload;
 		this.annotationType=annotationType;
+		this.same=same;
 		super(from,to);
 	}
 }
@@ -907,7 +909,7 @@ private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression fr
 			auto n=fu.freshName([to]~same);
 			auto u=fu.relabel(n);
 			if(auto r=typeExplicitConversion!witness(u.cod,to,annotationType,null,same~varTy(n,u.dom))){
-				static if(witness) return new UnionUnpackConversion(from,to,u,r,annotationType);
+				static if(witness) return new UnionUnpackConversion(from,to,u,r,annotationType,same);
 				else return true;
 			}
 		}else if(auto tu=cast(UnionTy)to){ // (a member of `to`: not for a union, whose members the conversion of each member above converts to members of `to` with these witnesses, rather than all with the same witness, as this would, after it, which would double the time with each layer of `from` where the conversion fails)
@@ -923,6 +925,13 @@ private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression fr
 				auto v=tu.relabel(m);
 				if(auto r=typeExplicitConversion!witness(from,v.cod.substitute(m,same[0]),annotationType,null,rest)){
 					static if(witness) return new UnionPackConversion(from,to,same[0],r);
+					else return true;
+				}
+			}
+			if(auto at=cast(ArrayTy)from){
+				auto v=arrayUnion(at,[to]~same);
+				if(auto r=typeExplicitConversion!witness(v.cod,to,annotationType,null,[cast(Expression)varTy(v.name,v.dom)])){
+					static if(witness) return new UnionUnpackConversion(from,to,v,r,annotationType,[]);
 					else return true;
 				}
 			}

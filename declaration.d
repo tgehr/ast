@@ -273,7 +273,13 @@ bool loopContext(Scope use,Scope decl,out Scope[] loops){ // (the bodies of the 
 	if(!use||!decl) return false;
 	Scope[] ancestors;
 	for(auto sc=decl;sc;sc=sc.parentScope()) ancestors~=sc;
-	static bool isLoopBody(Scope sc){ auto bs=cast(BlockScope)sc; return bs&&bs.isLoopBody; }
+	static bool isLoopBody(Scope sc){ // (or the body of the function of a loop of `--remove-loops`, which knows what the body of the loop knows, e.g., not the value `0` of `n` after `n:=0` for `if n>0 { x:=vector(n-1,y); }`, unlike the types of its parameters)
+		auto bs=cast(BlockScope)sc;
+		if(!bs) return false;
+		if(bs.isLoopBody) return true;
+		static if(language==silq) if(auto fsc=cast(FunctionScope)bs.parent) return fsc.fd&&fsc.fd.lowersLoop&&fsc.fd.body_&&fsc.fd.body_.blscope_ is bs;
+		return false;
+	}
 	for(auto sc=use;sc;sc=sc.parentScope()){
 		auto i=ancestors.countUntil!(x=>x is sc);
 		if(i>=0){
