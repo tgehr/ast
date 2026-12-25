@@ -1372,7 +1372,10 @@ class Checker {
 		assert(isConstForReverse.length == n);
 
 		if(!isReversed) {
+			auto argVisited=new bool[n];
+			size_t[] convertedLast;
 			void visArg(size_t i) {
+				argVisited[i]=true;
 				auto arg = argVals[i];
 				auto pTy = paramTypes[i];
 				if(!isConstForReverse[i]) {
@@ -1381,7 +1384,10 @@ class Checker {
 					expectConst(arg, "argument");
 				}
 				visExpr(arg);
-				expectConvertible(arg, pTy, ast_exp.TypeAnnotationType.annotation);
+				bool readsLater = false;
+				if(callExpr.argumentsFirst) foreach(j; 0..n) if(!argVisited[j] && ast_sem.readsOpenedWitnesses(pTy, argVals[j])) readsLater = true;
+				if(readsLater) convertedLast ~= i; // (after the arguments that declare the witnesses which the type of the parameter mentions, as in the code generator)
+				else expectConvertible(arg, pTy, ast_exp.TypeAnnotationType.annotation);
 			}
 			SetX!(ast_decl.Declaration) moved;
 			foreach(i; 0..n)
@@ -1391,7 +1397,6 @@ class Checker {
 			// arguments that only borrow may refer to variables consumed by other
 			// arguments; check those first, while the variables are still available
 			// TODO: can we simplify this? (e.g., make explicit temporaries or evaluate `const` before `moved` in general)
-			auto argVisited=new bool[n];
 			foreach(i; 0..n) {
 				bool aliases=false,consumes=false;
 				foreach(id; ast_ty.freeIdentifiers(argVals[i]))
@@ -1401,9 +1406,10 @@ class Checker {
 						else if(!id.constLookup&&!id.implicitDup)
 							consumes=true;
 					}
-				if(aliases&&!consumes) { visArg(i); argVisited[i]=true; }
+				if(aliases&&!consumes) visArg(i);
 			}
 			foreach(i; 0..n) if(!argVisited[i]) visArg(i);
+			foreach(i; convertedLast) expectConvertible(argVals[i], paramTypes[i], ast_exp.TypeAnnotationType.annotation);
 			return;
 		}
 

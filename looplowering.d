@@ -154,7 +154,7 @@ private void walkCond(Expression e,bool cond,scope void delegate(Expression,bool
 	}
 	foreach(c;e.components) walkCond(c,cond,dg);
 }
-static if(language==silq) private void coerceKnownLengths(Expression x,Expression c){ // (`c`: the copy of `x` in a part of a loop: if `x` is a call with vectors whose lengths are those of the parameters only by the facts there, e.g., `len2(y)` in the branch of `if y.length=2` with `def len2(const x:𝔹^2)`, the copy coerces them, as the part may not have the facts, e.g., where it reads the value of the condition from a log)
+static if(language==silq) private void coerceKnownLengths(Expression x,Expression c){ // (`c`: the copy of `x` in a part of a loop: if `x` is a call with vectors whose lengths are those of the parameters only by the facts there, e.g., `len2(y)` in the branch of `if y.length=2` with `def len2(const x:𝔹^2)`, the copy coerces them, as the part may not have the facts, e.g., where it reads the value of the condition from a log; also where the inferred arguments need the facts, e.g., `y coerce 𝔹^((n₍₁₎ sub 1)+1)` for `tl(y)` in the branch of `if y.length>0` with `def tl[m:!ℕ](y:𝔹^(m+1))`, where the opening of `y` names its length `n₍₁₎`)
 	auto ce=cast(CallExp)x,cc=cast(CallExp)c;
 	if(!ce||!cc||ce.isSquare||cc.isSquare||!ce.arg||!ce.e.type) return;
 	auto ft=cast(ProductTy)ce.e.type;
@@ -162,16 +162,82 @@ static if(language==silq) private void coerceKnownLengths(Expression x,Expressio
 	auto tpl=cast(TupleExp)ce.arg,ctpl=cast(TupleExp)cc.arg;
 	auto separate=ft.isTuple&&tpl&&ctpl&&tpl.length==ft.nargs&&ctpl.length==tpl.length;
 	if(ft.isTuple&&!separate) return;
-	Expression coerced(Expression a,Expression ca,Expression paramTy){
-		auto at=a.type?cast(VectorTy)a.type:null,vt=cast(VectorTy)paramTy;
-		if(!at||!vt||!vt.num.asIntegerConstant()||at.num.asIntegerConstant()||at.next.freeIdentifiers.any!(id=>true)) return ca;
-		if(sameByArithmetic(knownForm(at.num,null),vt.num)) return ca;
-		auto r=new TypeAnnotationExp(ca,vectorTy(at.next,vt.num).copy(),TypeAnnotationType.coercion);
-		r.loc=ca.loc;
-		return r;
+	auto args=separate?tpl.e:[ce.arg],copies=separate?ctpl.e.dup:[cc.arg];
+	auto sq=cast(CallExp)ce.e,csq=cast(CallExp)cc.e;
+	if(sq&&!sq.isSquare) sq=null;
+	if(csq&&!csq.isSquare) csq=null; // (otherwise, the copy keeps the square-bracket arguments)
+	auto generic=sq&&sq.e.type?cast(ProductTy)sq.e.type:null;
+	auto gft=generic?cast(ProductTy)generic.cod:null; // (with the parameters of the square brackets)
+	auto gtpl=generic&&generic.isTuple?cast(TupleExp)sq.arg:null,cgtpl=generic&&generic.isTuple&&csq?cast(TupleExp)csq.arg:null;
+	static bool needsFact(Expression e){ return e.subexpressions.any!(x=>cast(SubExp)x&&x.type==ℕt(true)); } // (e.g., `n₍₁₎-1` for `m`, a natural number by `y.length>0`)
+	if(!gft||!ce.inferredArguments||gft.nargs!=ft.nargs||generic.isTuple&&(!gtpl||csq&&!cgtpl)) gft=null;
+	auto byFacts=gft&&needsFact(sq.arg);
+	VectorTy paramTy(ProductTy type,size_t i){
+		if(!type) return null;
+		Expression r=type.dom;
+		if(separate) r=type.argTy(i);
+		return cast(VectorTy)r;
 	}
-	if(separate) foreach(i,a;tpl.e) ctpl.e[i]=coerced(a,ctpl.e[i],ft.argTy(i));
-	else cc.arg=coerced(ce.arg,cc.arg,ft.dom);
+	Expression lengthOf(Declaration witness,size_t i){ // (of the copy of the argument whose length is `witness`, for the type of the `i`-th one)
+		foreach(j,a;args){
+			auto vt=a.type?cast(VectorTy)a.type:null;
+			auto id=vt?cast(Identifier)vt.num:null;
+			if(!id||id.meaning !is witness) continue;
+			auto oe=cast(OpenExp)copies[j];
+			if(!oe||!oe.openedArray||oe.openedUnion||oe.witnessNames.length!=1){
+				oe=new OpenExp(copies[j]);
+				oe.loc=copies[j].loc;
+				oe.declares=oe.openedArray=true;
+				oe.witnessNames=[freshName()];
+				copies[j]=oe;
+			}
+			auto tae=cast(TypeAnnotationExp)oe.e;
+			if(!tae){ // (so that it opens an array in all iterations, e.g., also for the type `!𝔹 × !ℕ` before the loop)
+				tae=new TypeAnnotationExp(oe.e,arrayTy(vt.next).copy(),TypeAnnotationType.annotation);
+				tae.loc=oe.loc;
+				oe.e=tae;
+			}
+			Expression r=null;
+			if(j<=i) r=new Identifier(oe.witnessNames[0]); // (evaluated before)
+			else if(auto variable=cast(Identifier)tae.e){
+				r=new FieldExp(new Identifier(variable.id),new Identifier(Id.s!"length"));
+				oe.relates=true;
+			}
+			if(!r) continue;
+			r.loc=oe.loc;
+			return r;
+		}
+		return null;
+	}
+	auto types=new Expression[](args.length); // (that the copies are coerced to)
+	foreach(i,a;args){
+		auto at=a.type?cast(VectorTy)a.type:null,vt=paramTy(ft,i),gvt=paramTy(gft,i);
+		if(!at||!vt||!gft&&at.num.asIntegerConstant()||at.next.freeIdentifiers.any!(id=>true)) continue;
+		if(!gvt&&!vt.num.asIntegerConstant()) continue; // (the square-bracket arguments of the program mention the length maybe, e.g., `split[2,y.length-2](y)`, or they are the types of the arguments, e.g., for `measure(y)`)
+		if(sameByArithmetic(knownForm(at.num,null),knownForm(vt.num,null))&&!(byFacts&&gvt&&!cast(Identifier)gvt.num&&gvt.num.freeIdentifiers.any!(id=>generic.names.canFind(id.id)))) continue;
+		auto available=true;
+		Expression.CopyArgs cargs;
+		cargs.mapExp=(Expression e,ref Expression.CopyArgs cargs){
+			auto id=cast(Identifier)e;
+			if(!id) return null;
+			auto k=gvt?generic.names.countUntil(id.id):-1;
+			if(k>=0&&csq) return (cgtpl?cgtpl.e[k]:csq.arg).copy();
+			if(k>=0) return (gtpl?gtpl.e[k]:sq.arg).copy(cargs);
+			auto r=id.meaning?lengthOf(id.meaning,i):null;
+			if(!r) available=false;
+			return r;
+		};
+		auto type=vectorTy(at.next,gvt?gvt.num:vt.num).copy(cargs);
+		if(available) types[i]=type;
+	}
+	if(!types.any!(x=>!!x)) return;
+	foreach(i,type;types) if(type){
+		auto r=new TypeAnnotationExp(copies[i],type,TypeAnnotationType.coercion);
+		r.loc=copies[i].loc;
+		copies[i]=r;
+	}
+	if(separate) ctpl.e=copies;
+	else cc.arg=copies[0];
 }
 static if(language==silq) private bool readsArrayLength(Expression x){ // (`x` is the length of a value that has no length in its type, which has the type of a union in the copies of a loop maybe, whose uses open it separately, e.g., `y.length` in `dup[𝔹^(y.length sub 1)](y[1..y.length])`)
 	auto fe=cast(FieldExp)x;
@@ -2321,7 +2387,11 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				});
 			}
 			Expression cp0(Expression o){
-				auto c=o.copy();
+				Expression.CopyArgs cargs;
+				Expression[2][] calls; // (and their copies)
+				cargs.postCopy=(Expression x,Expression y){ if(cast(CallExp)x) calls~=[x,y]; };
+				auto c=o.copy(cargs);
+				scope(success) static if(language==silq) foreach(p;calls) if(cast(const(void)*)p[0] !in extracted) coerceKnownLengths(p[0],p[1]);
 				Expression[] on,cn;
 				walkShallow(o,(Expression x){ on~=x; });
 				walkShallow(c,(Expression x){ cn~=x; });
@@ -2392,7 +2462,6 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				});
 				renameItrans(c,itransNames);
 				renameSkipped(c,itransNames);
-				static if(language==silq) foreach(k,x;on) if(cast(const(void)*)x !in extracted) coerceKnownLengths(x,cn[k]);
 				return c;
 			}
 			Expression cp(Expression o){
@@ -2874,7 +2943,8 @@ private final class SliceNode{
 	Expression[] lhs,rhs;
 	Id measured,result; // (`result:=measure(measured)`)
 	MapX!(Id,Expression) ctypes; // (types of the values of `cuses`)
-	MapX!(Id,Expression) cvalues; // (those of the values of `cuses` that the analysis knows, see `knownRead` in `sliceLoop`)
+	MapX!(Id,Identifier) creads; // (that read the values of `cuses`, see `knownRead` in `sliceLoop`)
+	MapX!(Id,Declaration) cdecls; // (the versions that `cfresh` defines)
 	Expression resultType;
 	this(Kind kind,Expression e,size_t id,bool inR,SliceNode region){
 		this.kind=kind; this.e=e; this.id=id; this.inR=inR; this.region=region;
@@ -3075,13 +3145,26 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	SetX!Id liftedVars; // (the main loop runs on copies of them: all of their versions are recomputed, also those of classical types, e.g., of `x` in `x:=vector(0,…); x:=x~vector(1,…);`)
 	foreach(v;liftedNames) liftedVars.insert(v);
 	static if(isDoWhile) foreach(v;exitLifted) liftedVars.insert(v);
+	SetX!Declaration promoted; // (classical versions of variables that conditionals of the body merge into quantum ones, e.g., of `y` in `if c { measure(y); y:=[0,0]:!𝔹^2; }` with `y:𝔹^2` before: the slices compute them again, as the merge needs them)
+	void promote(Declaration d){
+		if(d in promoted) return;
+		auto type=typeForDecl(d);
+		if(!type||!type.isClassical()||cast(FunctionDef)d) return;
+		promoted.insert(d);
+		promoted.insert(d.canonicalSource);
+		if(d.splitFrom) promote(d.splitFrom);
+		foreach(m;d.mergedFrom) promote(m);
+	}
+	foreach(x;loop.bdy.subexpressions) if(auto ite=cast(IteExp)x) foreach(b;[ite.then,ite.othw]) if(b&&b.blscope_) foreach(m;b.blscope_.mergedVars)
+		if(auto type=m.mergedInto?typeForDecl(m.mergedInto):null) if(!type.isClassical()) promote(m);
+	bool isPromoted(Declaration d){ return d&&(d in promoted||d.canonicalSource in promoted); }
 	bool recomputedAs(Identifier id,Expression type){ // (quantum values, functions and types are recomputed, other classical values are logged)
 		if(cast(FunctionDef)id.meaning||!type) return true;
-		return !type.isClassical()||!!cast(FunTy)type||isTypeTy(type)||isQNumeric(type)||varName(id) in liftedVars;
+		return !type.isClassical()||!!cast(FunTy)type||isTypeTy(type)||isQNumeric(type)||varName(id) in liftedVars||isPromoted(id.meaning);
 	}
 	bool recomputed(Identifier id){ return recomputedAs(id,id.type); }
 	MapX!(Id,Declaration) invariantDecl; // (quantum variables that the loop reads)
-	bool consumes(Identifier id){ return isVar(id)&&id.type&&(!id.type.isClassical()||varName(id) in liftedVars)&&!id.constLookup&&!id.implicitDup; } // (also a classical version of a lifted variable, which the slice computes again, e.g., `y:𝔹^0` in `y:=vector(0,0:𝔹); if c { m:=measure(y); y:=vector(2,1:𝔹); }`)
+	bool consumes(Identifier id){ return isVar(id)&&id.type&&(!id.type.isClassical()||varName(id) in liftedVars||isPromoted(id.meaning))&&!id.constLookup&&!id.implicitDup; } // (also a classical version of a lifted variable, which the slice computes again, e.g., `y:𝔹^0` in `y:=vector(0,0:𝔹); if c { m:=measure(y); y:=vector(2,1:𝔹); }`)
 	// calls that are not `qfree` with classical results that can be extracted from the statement `s`
 	CallExp[] extractable(Expression s){
 		SetX!Expression lhsNodes;
@@ -3134,16 +3217,15 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		foreach(ce;calls) if(!on.canFind!((x,y)=>x is y)(ce)) ok=false;
 		return ok?calls:null;
 	}
-	Expression knownRead(Identifier id){ // (the value of a classical variable that the analysis knows where `id` reads it, which the recomputations can compute instead of reading it from a log, so that their analysis knows it as well, e.g., `1` for `l` in `l:=z.length-1; (a:𝔹^1)~(b:𝔹^l):=z;` with `z:𝔹^2`)
-		if(!id.meaning||!id.type||acrossLoop(id.scope_,id.meaning.scope_)) return null;
-		auto v=knownValueOf(id.meaning);
+	Expression knownVersion(Declaration d,Expression type,Location loc){ // (see `knownRead`)
+		auto v=knownValueOf(d);
 		if(!v||!v.isSemCompleted()||v.isSemError()||!v.type||hasBinders(v)||!v.isDeterministic()) return null;
 		if(auto c=v.asIntegerConstant()){
 			auto r=LiteralExp.makeInteger(c.get());
-			r.loc=id.loc;
+			r.loc=loc;
 			return r;
 		}
-		if(v.subexpressions.any!(x=>cast(CallExp)x||cast(FieldExp)x||cast(IndexExp)x||cast(SliceExp)x)||!isSubtype(v.type,id.type)) return null;
+		if(v.subexpressions.any!(x=>cast(CallExp)x||cast(FieldExp)x||cast(IndexExp)x||cast(SliceExp)x)||!isSubtype(v.type,type)) return null;
 		return v;
 	}
 	void analyze(SliceNode n,Expression s,CallExp[] ext=null){
@@ -3223,7 +3305,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				if(auto de=cast(DefineExp)x) witnesses=de.witnesses;
 				else if(auto ae=cast(AssignExp)x) witnesses=ae.witnesses;
 				else if(auto oe=cast(OpenExp)x) if(oe.declares) witnesses=oe.witnesses;
-				foreach(w;witnesses) if(w&&w.name) n.witnesses~=w.name.id;
+				foreach(w;witnesses) if(w&&w.name){ n.witnesses~=w.name.id; n.cdecls[w.name.id]=w; }
 				if(auto ce=cast(CallExp)x) if(ce.inferredArguments) if(auto sq=cast(CallExp)ce.e) if(sq.isSquare&&mentionsUnions(sq.arg))
 					foreach(y;sq.arg.subexpressions) if(auto w=cast(Identifier)y) if(w.meaning&&isUnionWitness(w.meaning)) inferred.insert(w);
 			}
@@ -3256,6 +3338,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					n.cdefs.insert(name);
 					n.cstrong.insert(name);
 					if(id in targets||newlyLogged(id)) n.cfresh.insert(name);
+					if(id in targets) n.cdecls[name]=id.meaning;
 					return true;
 				}
 				if(id in partial) n.cdefs.insert(name);
@@ -3264,7 +3347,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				if(!id.constLookup&&!id.implicitDup) n.released.insert(name);
 				if(name !in n.ctypes){
 					n.ctypes[name]=id.type;
-					if(auto v=knownRead(id)) n.cvalues[name]=v;
+					n.creads[name]=id;
 				}
 			}
 			return true;
@@ -3345,8 +3428,9 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(v;*x[1]) x[0].insert(v);
 			foreach(u,t;c.ctypes) if(u !in n.ctypes){
 				n.ctypes[u]=t;
-				if(auto v=c.cvalues.get(u,null)) n.cvalues[u]=v;
+				n.creads[u]=c.creads[u];
 			}
+			foreach(u,d;c.cdecls) n.cdecls[u]=d;
 			n.nonQfree|=c.nonQfree;
 			n.extracted~=c.extracted;
 			n.witnesses~=c.witnesses;
@@ -3365,7 +3449,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				n.cuses.insert(u);
 				if(u !in n.ctypes){
 					n.ctypes[u]=x.ctypes[u];
-					if(auto v=x.cvalues.get(u,null)) n.cvalues[u]=v;
+					n.creads[u]=x.creads[u];
 				}
 			}
 			foreach(d;x.strong) if(d !in touched) firstStrong.insert(d);
@@ -3379,6 +3463,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			foreach(d;x.cstrong) n.cstrong.insert(d);
 			foreach(d;x.cfresh) n.cfresh.insert(d);
+			foreach(d;x.cdefs) if(auto m=x.cdecls.get(d,null)) n.cdecls[d]=m; else n.cdecls.remove(d);
 			n.nonQfree|=x.nonQfree;
 		}
 		foreach(d;defined){
@@ -3561,7 +3646,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		SetX!Id carried; // (the class and the other lifted variables it reads)
 		SetX!Id locals; // (carried variables whose values the recomputation only needs within iterations)
 		Q!(Id,Expression)[][] reads; // (logged classical values that the recomputation reads before the statements)
-		MapX!(Id,Expression)[] knownReads; // (the values of those that it computes instead, see `knownRead`)
+		MapX!(Id,Expression)[] knownReads,knownMerged; // (the values of those that it computes instead, see `knownRead`)
 		Q!(Id,Expression)[][] mergedReads,mergedVarTypes; // (logged classical values that the recomputation reads after the conditionals that change them, and the recomputed variables that these merge, with their merged types, which mention those values, see `planMergedReads`)
 		bool[] evaluated; // (conditions that the recomputation evaluates again, see `evaluatesAgain`)
 		SetX!Id[] liveBefore; // (the recomputed values that it needs before the conditionals)
@@ -3955,24 +4040,73 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	}
 	foreach(n;body_~reset_) writes(n);
 	// (logged values that the type `t` mentions)
-	bool computable(Expression value,ref SetX!Id have){ // (see `knownRead`: the recomputation has the variables that the value mentions, `have` among them, e.g., witnesses that it declares as well)
-		static bool witness(Identifier id){ static if(language==silq) return id.meaning&&isUnionWitness(id.meaning); else return false; }
-		return value&&value.freeIdentifiers.all!(id=>isVar(id)&&(varName(id) in have||available(varName(id))&&!witness(id)));
+	bool local(Scope s){ // (within the body of the loop or the reset)
+		if(!s) return false;
+		static if(isDoWhile) if(loop.reset&&loop.reset.blscope_&&s.isNestedIn(loop.reset.blscope_)) return true;
+		return loop.bdy.blscope_&&s.isNestedIn(loop.bdy.blscope_);
 	}
-	Q!(Id,Expression,Expression)[] typeVars(Expression t){ // (with their types and values, see `knownRead`)
-		Q!(Id,Expression,Expression)[] r;
+	bool readable(Identifier id,ref Declaration[Id] have){ // (the recomputation has the version `id` of a variable: one of `have`, the versions that it read or computed before, e.g., also the witnesses that it declares, or the one from before the loop, if the loop does not change the variable; or a copy of it, e.g., the `const` parameter of the function of an enclosing loop that stands for it; not another version of its name, e.g., for `m` in the value `m+1` of `n` after `n:=m+1; m=5;`)
+		if(!isVar(id)) return false;
+		auto v=varName(id);
+		Declaration d=null;
+		if(auto p=v in have) d=*p;
+		else if(available(v)){
+			static if(language==silq) if(isUnionWitness(id.meaning)) return false;
+			bool loopVar=v in loopVarNames?true:false;
+			static if(is(T==ForExp)) if(v==mainVar) loopVar=true;
+			if(loopVar) return local(id.meaning.scope_);
+			d=state.origStateSnapshot.entry(v,false); // (as for `hidden`)
+			if(!d) if(auto psc=sc.parentScope()) d=psc.lookup(mk!Identifier(loop.loc,v),false,true,Lookup.probing,null);
+		}
+		if(!d||cast(DeadDecl)d) return false;
+		for(auto i=0;i<100;i++){
+			if(d.canonicalSource is id.meaning.canonicalSource) return true;
+			static if(language==silq) auto source=cast(Identifier)knownSourceOf(d);
+			else Identifier source=null;
+			if(!source||!source.meaning||source.meaning is d) return false;
+			d=source.meaning;
+		}
+		return false;
+	}
+	Expression knownRead(Declaration d,Expression type,Location loc,ref Declaration[Id] have){ // (the value of the version `d` of a classical variable that the analysis knows, which the recomputations can compute instead of reading it from a log, so that their analysis knows it as well, e.g., `1` for `l` in `l:=z.length-1; (a:𝔹^1)~(b:𝔹^l):=z;` with `z:𝔹^2`, in terms of variables that the recomputation has, see `readable`: if the known value mentions others, by the definition of `d`, e.g., `n` for `k` in `n:=m+1; m=5; for i in 0..s { k:=n; … }`)
+		MapX!(Declaration,Expression) memo;
+		Expression rec(Declaration d,Expression type,Location loc){
+			if(d in memo) return memo[d];
+			memo[d]=null;
+			auto value=knownVersion(d,type,loc);
+			if(value&&!value.freeIdentifiers.all!(id=>readable(id,have))){
+				value=null;
+				static if(language==silq) if(auto source=knownSourceOf(d)) if(!source.subexpressions.any!(x=>cast(CallExp)x||cast(FieldExp)x||cast(IndexExp)x||cast(SliceExp)x)&&isSubtype(source.type,type)){
+					MapSX!(Id,Expression) subst;
+					bool ok=true;
+					foreach(id;source.freeIdentifiers){
+						if(!ok||id.id in subst||readable(id,have)) continue;
+						auto v=id.meaning&&id.meaning !is d&&id.type&&!changesAcrossLoop(id.scope_,id.meaning)?rec(id.meaning,id.type,id.loc):null;
+						if(v) subst[id.id]=v;
+						else ok=false;
+					}
+					if(ok) value=subst.length?source.substitute(subst):source;
+				}
+			}
+			memo[d]=value;
+			return value;
+		}
+		return rec(d,type,loc);
+	}
+	Q!(Id,Expression,Identifier)[] typeVars(Expression t){ // (with their types and uses, see `knownRead`)
+		Q!(Id,Expression,Identifier)[] r;
 		t.freeVarsImpl((Identifier id){
 			auto v=varName(id);
-			if(isVar(id)&&!available(v)&&id.type&&!r.canFind!(x=>x[0]==v)) r~=q(v,id.type,knownRead(id));
+			if(isVar(id)&&!available(v)&&id.type&&!r.canFind!(x=>x[0]==v)) r~=q(v,id.type,id);
 			return 0;
 		});
 		return r;
 	}
 	// (classical values that the recomputation of `n` reads from before `n` and cannot read directly, with their types)
-	MapX!(Id,Q!(Expression,Expression)) readBefore(SliceNode n){ // (also with their values, see `knownRead`)
-		MapX!(Id,Q!(Expression,Expression)) r;
+	MapX!(Id,Q!(Expression,Identifier)) readBefore(SliceNode n){ // (also with the identifiers that read them, see `knownRead`)
+		MapX!(Id,Q!(Expression,Identifier)) r;
 		if(!S.kept[n.id]) return r;
-		void add(SliceNode c,Id u){ if(!available(u)&&u !in r) r[u]=q(c.ctypes[u],c.cvalues.get(u,null)); }
+		void add(SliceNode c,Id u){ if(!available(u)&&u !in r) r[u]=q(c.ctypes[u],c.creads[u]); }
 		void seq(SliceNode[] ns,SetX!Id killed){
 			killed=killed.dup;
 			foreach(c;ns){
@@ -4045,8 +4179,9 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		sl.reads=new Q!(Id,Expression)[][](nodes.length);
 		sl.knownReads=new MapX!(Id,Expression)[](nodes.length);
 		sl.mergedReads=new Q!(Id,Expression)[][](nodes.length);
+		sl.knownMerged=new MapX!(Id,Expression)[](nodes.length);
 		sl.mergedVarTypes=new Q!(Id,Expression)[][](nodes.length);
-		static if(language==silq) void planMergedReads(SliceNode n,ref SetX!Id have){ // (the versions of logged values that a classical conditional changes and merges, where the merged types of the recomputed variables that its branches define mention them: they are read after it, as the merge mentions them, and the variables are coerced to these types, which then agree with those of the later reads of the same versions, e.g., `t` for `q` after `if d { q:=vector(t[0],dup(x)); } else { t[1]=5; q:=vector(t[0],dup(x)); }` and before `z:=vector(t[0],0:𝔹);` and the decay `(q,z):=(q,z):⋃[t:!ℕ^2]. (𝔹^t[0])^2` for `t[0]+=1`, where the branches read different versions of `t`)
+		static if(language==silq) void planMergedReads(SliceNode n,ref Declaration[Id] have){ // (the versions of logged values that a classical conditional changes and merges, where the merged types of the recomputed variables that its branches define mention them: they are read after it, as the merge mentions them, and the variables are coerced to these types, which then agree with those of the later reads of the same versions, e.g., `t` for `q` after `if d { q:=vector(t[0],dup(x)); } else { t[1]=5; q:=vector(t[0],dup(x)); }` and before `z:=vector(t[0],0:𝔹);` and the decay `(q,z):=(q,z):⋃[t:!ℕ^2]. (𝔹^t[0])^2` for `t[0]+=1`, where the branches read different versions of `t`)
 			auto ite=cast(IteExp)n.e;
 			if(!ite) return;
 			SetX!Id defined;
@@ -4057,18 +4192,14 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			foreach(c;n.a~n.b) collect(c);
 			Expression[Id] valueTypes,varTypes;
+			Declaration[Id] versions;
 			foreach(b;[ite.then,ite.othw]) if(b&&b.blscope_) foreach(m;b.blscope_.mergedVars){
 				if(!m.name||!m.mergedInto) continue;
 				auto v=m.name.id,type=typeForDecl(m.mergedInto);
 				if(!type) continue;
 				if(type.isClassical()){
-					if(v in writesOf[n.id]&&!available(v)) valueTypes[v]=type;
+					if(v in writesOf[n.id]&&!available(v)){ valueTypes[v]=type; versions[v]=m.mergedInto; }
 				}else if(v in defined&&v in sl.availAfter[n.id]) varTypes[v]=type; // (not where the recomputation forgets it in a branch, as a statement that it omits consumes it there, e.g., `forget(z);` before `z:=vector(n,0:𝔹);` after `n=3;`)
-			}
-			bool local(Scope s){
-				if(!s) return false;
-				static if(isDoWhile) if(loop.reset&&loop.reset.blscope_&&s.isNestedIn(loop.reset.blscope_)) return true;
-				return loop.bdy.blscope_&&s.isNestedIn(loop.bdy.blscope_);
 			}
 			SetX!Id reads;
 			auto vars=varTypes.keys;
@@ -4088,22 +4219,23 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				sl.mergedVarTypes[n.id]~=q(v,type);
 			}
 			foreach(u;sorted(reads)){
-				have.insert(u);
-				logOf(n.id,LogKey.merged,u,valueTypes[u]);
+				if(auto value=knownRead(versions[u],valueTypes[u],n.e.loc,have)) sl.knownMerged[n.id][u]=value;
+				else logOf(n.id,LogKey.merged,u,valueTypes[u]);
+				have[u]=versions[u];
 				sl.mergedReads[n.id]~=q(u,valueTypes[u]);
 			}
 		}
-		void plan(SliceNode[] ns,SetX!Id have){
+		void plan(SliceNode[] ns,Declaration[Id] have){ // (`have`: the versions of the values that the recomputation has)
 			have=have.dup;
 			foreach(n;ns){
 				Q!(Id,Expression)[] rd;
-				SetX!Id seen;
-				void visit(Id u,Expression t,Expression value){
-					if(!t||u in have||u in seen) return;
-					seen.insert(u);
+				Declaration[Id] versions;
+				void visit(Id u,Expression t,Identifier read){
+					if(!t||u in have||u in versions) return;
+					versions[u]=read.meaning;
 					foreach(v;typeVars(t)) visit(v[0],v[1],v[2]);
 					rd~=q(u,t);
-					if(computable(value,have)) sl.knownReads[n.id][u]=value;
+					if(!changesAcrossLoop(read.scope_,read.meaning)) if(auto value=knownRead(read.meaning,read.type,read.loc,have)) sl.knownReads[n.id][u]=value;
 				}
 				if(sl.kept[n.id]&&!n.inR){
 					auto rb=readBefore(n);
@@ -4115,7 +4247,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(t;otherTypes[n.id]) foreach(v;typeVars(t)) if(!n.witnesses.canFind(v[0])) visit(v[0],v[1],v[2]); // (not those that the statement itself declares, e.g., for `m:=measure(x);` with `x:𝔹[]`)
 				sl.reads[n.id]=rd;
 				foreach(x;rd){
-					have.insert(x[0]);
+					have[x[0]]=versions[x[0]];
 					if(x[0] !in sl.knownReads[n.id]) logOf(n.id,LogKey.value,x[0],x[1]);
 				}
 				if(n.id in undecided){ // (if the recomputation has the values that it reads anyway)
@@ -4143,7 +4275,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					case K.with_:{
 						auto h=have.dup;
 						foreach(u;n.cdefs){
-							if(u in n.cfresh&&u !in n.writtenBack) h.insert(u); // (the recomputation copies the transformation, which defines it: the body reads that version, not one from a log, e.g., `c` in `with { c:=dup(t[0]); w:=vector(c,dup(x)); } do { q:=dup(w); }`, whose type mentions it)
+							if(u in n.cfresh&&u !in n.writtenBack) h[u]=n.cdecls.get(u,null); // (the recomputation copies the transformation, which defines it: the body reads that version, not one from a log, e.g., `c` in `with { c:=dup(t[0]); w:=vector(c,dup(x)); } do { q:=dup(w); }`, whose type mentions it)
 							else h.remove(u);
 						}
 						plan(n.a,h);
@@ -4157,7 +4289,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				static if(language==silq){
 					void declare(SliceNode n){ // (the witnesses that the recomputation declares again)
 						if(!sl.kept[n.id]) return;
-						if(n.kind==K.atom) foreach(c;keptParts(n,sl)) foreach(w;c.witnesses) have.insert(w);
+						if(n.kind==K.atom) foreach(c;keptParts(n,sl)) foreach(w;c.witnesses) have[w]=c.cdecls[w];
 						else if(n.kind==K.loop&&cast(DoWhileExp)n.e) foreach(c;n.a) declare(c); // (also for the code after the loop)
 					}
 					declare(n);
@@ -4165,7 +4297,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				static if(language==silq) if(n.kind==K.ite&&sl.kept[n.id]&&!n.quantum&&!n.inR) planMergedReads(n,have); // (also where a branch diverges: the version after the conditional is the one of the other branch, which the recomputations run, see `diverging`)
 			}
 		}
-		plan(body_~reset_,SetX!Id.init);
+		plan(body_~reset_,null);
 		foreach(n;nodes) if(n.id in undecided) logOf(n.id,LogKey.cond,Id.init,Bool(true));
 	}
 	// (the logs are defined before the loop: types mentioning values that the loop changes are weakened, and so are other
@@ -4801,10 +4933,10 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(we) inner(we.itrans);
 			return r;
 		}
-		static if(language==silq) Expression[] mergedTypes(SliceNode n,IteExp ite,Id[Id] names,SetX!Id before){ // (the recomputed variables that the branches of a recomputed conditional define get the types that the merge of the analysis gives them where these differ from those of the branches: the branches read values from the logs that the analysis knew, e.g., `y` in `if d { n1:=y.length; y:=y coerce 𝔹^n1; }` with `y:𝔹^s` before the conditional, which the merge gives the type `𝔹^s`, as `n1` is `s`, while the merge of the recomputation, where `n1` is a logged value, gives it a type with a new witness; `before`: the witnesses of the body that the recomputation declares before the conditional, see `declaredWitnesses`)
+		static if(language==silq) Expression[] mergedTypes(SliceNode n,IteExp ite,Id[Id] names,SetX!Id before,bool logged){ // (the recomputed variables that the branches of a recomputed conditional define get the types that the merge of the analysis gives them where these differ from those of the branches: the branches read values from the logs that the analysis knew, e.g., `y` in `if d { n1:=y.length; y:=y coerce 𝔹^n1; }` with `y:𝔹^s` before the conditional, which the merge gives the type `𝔹^s`, as `n1` is `s`, while the merge of the recomputation, where `n1` is a logged value, gives it a type with a new witness; `logged`: it reads the condition from a log, so that its merge does not know the facts of the branches, e.g., for `if y.length=2&&i%2=0 { y:=flip2(y); }` with `def flip2(x:𝔹^2):𝔹^2`; `before`: the witnesses of the body that the recomputation declares before the conditional, see `declaredWitnesses`)
 			Expression[] r;
 			SetX!Id defined;
-			bool reads=false;
+			bool reads=logged;
 			void collect(SliceNode m){
 				if(!S.kept[m.id]) return;
 				if(S.reads[m.id].length) reads=true;
@@ -4816,6 +4948,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			bool fromBefore(Expression type){ // (not a witness of the body, e.g., of a merge, unless the recomputation declares it before the conditional, e.g., `n₍₂₎` in `𝔹^(n₍₂₎+1)` after `y:=same(y);` with `y:𝔹[]`, which opens the array)
 				return type.freeIdentifiers.all!(id=>id.meaning&&(!(id.meaning.scope_&&loop.bdy.blscope_&&id.meaning.scope_.isNestedIn(loop.bdy.blscope_))||isUnionWitness(id.meaning)&&id.id in before));
 			}
+			bool changed(Identifier id){ return mentions(id,true)&&!(id.meaning&&isUnionWitness(id.meaning)&&id.id in before); }
 			foreach(v;sorted(defined)){ // (also the copies of the variables of other classes that the recomputation needs, e.g., of `y` for `z:=dup(y);`)
 				if(v !in S.availAfter[n.id]) continue; // (not where the recomputation forgets it in a branch, see `planMergedReads`)
 				Expression type=null;
@@ -4827,7 +4960,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					type=mtype;
 					if(btype!=mtype) differs=true;
 				}
-				if(!type||!differs||type.isClassical()||mentions(type,true)||!fromBefore(type)||type.subexpressions.any!(x=>!!cast(UnionTy)x)) continue;
+				if(!type||!differs||type.isClassical()||type.freeIdentifiers.any!changed||!fromBefore(type)||type.subexpressions.any!(x=>!!cast(UnionTy)x)) continue;
 				auto use=mkId(names.get(v,v));
 				use.moved=true;
 				r~=define(mkId(names.get(v,v)),coercedTo(use,type,cp(type,names)));
@@ -4838,7 +4971,10 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			Expression[] r;
 			foreach(x;S.mergedReads[n.id]){
 				Id t;
-				r~=readLog(logAt(n,LogKey.merged,x[0]),t,names);
+				if(auto v=S.knownMerged[n.id].get(x[0],null)){
+					t=freshName();
+					r~=define(mkId(t),annot(cp(v,names),cp(x[1],names)));
+				}else r~=readLog(logAt(n,LogKey.merged,x[0]),t,names);
 				names[x[0]]=t;
 			}
 			foreach(x;S.mergedVarTypes[n.id]){
@@ -4927,7 +5063,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						scope(exit) declaredWitnesses=outer; // (the branches declare their own)
 						Expression cond;
 						auto inner=names;
-						if(!n.quantum&&!n.inR&&!S.evaluated[n.id]&&logAt(n,LogKey.cond)!=size_t.max){
+						auto logged=!n.quantum&&!n.inR&&!S.evaluated[n.id]&&logAt(n,LogKey.cond)!=size_t.max;
+						if(logged){
 							Id t;
 							r~=readLog(logAt(n,LogKey.cond),t,names);
 							cond=mkId(t);
@@ -4942,7 +5079,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							nite.erpId=ite.erpId; // (as above)
 						}
 						r~=nite;
-						static if(language==silq) r~=mergedTypes(n,ite,names,outer);
+						static if(language==silq) r~=mergedTypes(n,ite,names,outer,logged);
 						break;
 					}
 					case K.loop:{
@@ -6984,11 +7121,16 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		stmts~=late;
 		stmts~=forgetFunction();
 	}
-	static if(language==silq) Expression[] consumedMentionWeakenings(){ // (of the arguments whose types mention variables that the call consumes, e.g., `q:!𝔹^t[0]` for `while true { q=vector(t[0],x); t[1]=5; }`: the definition of the results of the call decays such types first, see `ast.semantic_.decayTypeMentions`, but the call of a loop that does not end, whose value the function returns, or whose result is matched against its early returns does not define them)
+	static if(language==silq) Expression[] consumedMentionWeakenings(bool decayed=false){ // (`decayed`: only those whose types after the decay are not subtypes of those of the parameters, as the types before it are by the known values of the variables, e.g., `!𝔹^(m+1)` with `m=n` of `⋃[m:!ℕ]. !𝔹^((m+1)+n)` for `n:=m; r:=vector(m+1,1); repeat 2 { r~=vector(n,0); m+=1; }`, but not `⋃[m:!ℕ]. !𝔹^(m+1)`; of the arguments whose types mention variables that the call consumes, e.g., `q:!𝔹^t[0]` for `while true { q=vector(t[0],x); t[1]=5; }`: the definition of the results of the call decays such types first, see `ast.semantic_.decayTypeMentions`, but the call of a loop that does not end, whose value the function returns, or whose result is matched against its early returns does not define them)
 		Expression[] r;
 		foreach(p;chain(constParams.filter!(p=>!p[3]),movedParams)){ // (the `const` arguments that the loop changes are weakened before the function, see `weakenings`)
 			auto type=state.origStateSnapshot.typeOf(p[0]);
-			if(!type||!type.freeIdentifiers.any!(id=>id.meaning&&movedParams.any!(o=>o[0]!=p[0]&&o[0]==id.meaning.getId))) continue; // (then the type of the parameter, which cannot mention the other parameters, differs)
+			bool consumed(Declaration d){ return movedParams.any!(o=>o[0]!=p[0]&&o[0]==d.getId); }
+			if(!type||!type.freeIdentifiers.any!(id=>id.meaning&&consumed(id.meaning))) continue; // (then the type of the parameter, which cannot mention the other parameters, differs)
+			if(decayed){
+				auto decay=eliminateVariables(type,&consumed,&consumed),ptype=typeForDecl(p[1]);
+				if(!decay||!ptype||p[0] in weakenedParams||isSubtype(decay,ptype)||!isSubtype(type,ptype)) continue;
+			}
 			r~=weakening(p);
 		}
 		return r;
@@ -7003,7 +7145,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		}
 		return true;
 	}
-	static if(language==silq) if(continuation||hasEarlyReturns||isInfinite||!defTpl.e.length&&!replaysAfter||!definesConsumedMentions()) stmts~=consumedMentionWeakenings(); // (the call does not define the variables that it consumes, see `defineLocals`)
+	static if(language==silq) stmts~=consumedMentionWeakenings(!(continuation||hasEarlyReturns||isInfinite||!defTpl.e.length&&!replaysAfter||!definesConsumedMentions())); // (the call does not define the variables that it consumes, see `defineLocals`)
 	if(continuation){
 		auto fret=mk!ReturnExp(loop.loc,ce2);
 		stmts~=fret;

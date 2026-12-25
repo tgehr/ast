@@ -222,8 +222,9 @@ Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext*
 	auto result = l.combineTypesImpl(r,meet,here);
 	if(!result&&cast(UnionTy)r&&!cast(UnionTy)l) result=r.combineTypesImpl(l,meet,here); // (see `UnionTy.combineTypesImpl`)
 	if(!result){ // (through the values of type variables, see `unfoldTypeVariables`)
-		if(isSubtype(l,r,here)) return meet?lhs:rhs;
-		if(isSubtype(r,l,here)) return meet?rhs:lhs;
+		import ast.semantic_:withJoinedSizes;
+		if(isSubtype(l,r,here)) return meet?lhs:here?rhs:withJoinedSizes(rhs,[lhs]);
+		if(isSubtype(r,l,here)) return meet?rhs:here?lhs:withJoinedSizes(lhs,[rhs]);
 		auto ul=unfoldTypeVariables(l),ur=unfoldTypeVariables(r);
 		if(ul !is l||ur !is r) result=ul.combineTypesImpl(ur,meet,here);
 	}
@@ -720,6 +721,10 @@ private bool sameLengths(Expression a,Expression b,EqualityContext* here){ // (o
 	import ast.semantic_:sameByArithmetic;
 	return sameByArithmetic(a,b);
 }
+private Expression joinedLength(Expression a,Expression b,EqualityContext* here){ // (of vectors with the lengths `a` and `b`, see `sameLengths`; `here`: both exist)
+	import ast.semantic_:joinedSize;
+	return here?a:joinedSize(a,b);
+}
 class VectorTy: Type, ITupleTy{
 	Expression next,num;
 	this(Expression next,Expression num)in{
@@ -820,7 +825,7 @@ class VectorTy: Type, ITupleTy{
 			auto nnext=combineTypes(lvec.next,rvec.next,meet,here);
 			if(!nnext) return null;
 			if(sameLengths(num,rvec.num,here)){
-				return vectorTy(nnext,num);
+				return vectorTy(nnext,meet?num:joinedLength(num,rvec.num,here));
 			}else if(!meet){
 				return arrayTy(nnext);
 			}else return null;
@@ -1218,6 +1223,7 @@ class ProductTy: Type{
 		return res;
 	}
 	private static bool unifyStated(Expression type,Expression stated,Expression aty,ref MapSX!(Id,UnificationResult) subst){ // (the type of an argument, also its stated type, see `statedFirst`)
+		if(stated&&stated==aty) stated=null; // (e.g., of a parameter, where facts are visible that are not visible at its declaration, see `ast.semantic_.rescope`)
 		bool unify(Expression rhs){
 			if(!stated){
 				if(!type.unify(rhs,subst,false)) return false;
@@ -1270,7 +1276,7 @@ class ProductTy: Type{
 		auto cod=cast(ProductTy)this.cod;
 		assert(!!cod);
 		auto nnames=freshNames(arg);
-		if(nnames!=names) return relabelAll(nnames).tryMatch(arg,garg);
+		if(nnames!=names) return relabelAll(nnames).tryMatch(arg,garg,target);
 		Expression[] atys,stated;
 		auto tpl=arg.type.isTupleTy();
 		if(cod.isTuple&&tpl){
@@ -1282,7 +1288,7 @@ class ProductTy: Type{
 			stated=[statedType(arg)];
 		}
 		MapSX!(Id,UnificationResult) subst;
-		foreach(i,n;names) subst[n]=UnificationResult.init;
+		foreach(i,n;names) subst[n]=UnificationResult(target);
 		bool matches(size_t i){ return unifyStated(cod.argTy(i),i<stated.length?stated[i]:null,atys[i],subst); }
 		size_t[] later; // (see `hasUndeterminedSum`)
 		foreach(i;0..min(atys.length,cod.nargs)){
@@ -1846,7 +1852,7 @@ private Expression generalize(Expression a,Expression b,ref Expression[2][] leng
 		return name;
 	}
 	Expression length(Expression la,Expression lb,bool fresh=true){ // (of vectors, or the widths of fixed-size integers, which have no variable of their own: integers of different widths on different paths are incompatible)
-		Expression num=sameLengths(la,lb,here)?la:null;
+		Expression num=sameLengths(la,lb,here)?joinedLength(la,lb,here):null;
 		if(!num&&instances&&instances.instance(la,lb,here)) num=la;
 		foreach(i,p;lengths) if(!num&&p[0]==la&&p[1]==lb) num=varTy(names[i],doms[i]);
 		if(!num) if(auto ia=cast(IndexExp)la) if(auto ib=cast(IndexExp)lb){ // (the same component of classical vectors or arrays, e.g., `t[1]` and `t₍₁₎[1]`: a variable for the whole vector, whose component it keeps, as the witnesses of the decays of the types that mention the vector do; not for components of slices, e.g., `t'[0..2][0]` for the decay of `vector(t[0..2][0],…)`, whose decay gives the whole vector a variable, not the slice)
@@ -2356,10 +2362,38 @@ bool isPackable(Declaration d){ // (a variable whose value a union keeps where t
 bool readByMerge(Declaration d){ // (a classical local whose value the merge reads to convert the merged variables whose types mention it into unions, see `ast.scope_.Scope.merge`)
 	return !cast(Parameter)d&&isPackable(d);
 }
-private Expression withNaturalSubtractions(Expression type){ // (`type` with `a sub b` for the differences `a-b` in its sizes that are natural numbers by the facts where it is used, see `ast.semantic_.naturalDifference`, e.g., `𝔹^(n sub 1)` for `𝔹^(n-1)` after `if n=0 { return; }`: the same type, which is also one without the facts)
+Expression mapSizes(Expression type,scope Expression delegate(Expression) size){ // (`type` with `size(e)` for the lengths and widths `e` in it)
+	if(auto vt=cast(VectorTy)type){
+		auto next=mapSizes(vt.next,size),num=size(vt.num);
+		return next is vt.next&&num is vt.num?type:vectorTy(next,num);
+	}
+	if(auto at=cast(ArrayTy)type){
+		auto next=mapSizes(at.next,size);
+		return next is at.next?type:arrayTy(next);
+	}
+	if(auto tt=cast(TupleTy)type){
+		auto types=tt.types.map!(t=>mapSizes(t,size)).array;
+		return iota(types.length).all!(i=>types[i] is tt.types[i])?type:tupleTy(types);
+	}
+	if(auto ut=cast(UnionTy)type){
+		auto cod=mapSizes(ut.cod,size);
+		return cod is ut.cod?type:unionLayer(ut.name,ut.dom,cod);
+	}
+	if(auto ce=cast(CallExp)type){ // (e.g., `uint[n-1]`)
+		auto arg=size(ce.arg);
+		if(arg is ce.arg) return type;
+		auto r=new CallExp(ce.e,arg,ce.isSquare,ce.isClassical_);
+		r.loc=ce.loc;
+		r.type=ce.type;
+		r.setSemCompleted();
+		return r.eval();
+	}
+	return type;
+}
+Expression withNaturalSubtractions(Expression type){ // (`type` with `a sub b` for the differences `a-b` in its sizes that are natural numbers by the facts where it is used, see `ast.semantic_.naturalDifference`, e.g., `𝔹^(n sub 1)` for `𝔹^(n-1)` after `if n=0 { return; }`: the same type, which is also one without the facts)
 	static Expression size(Expression e){
 		static bool natural(Expression x){ return cast(SubExp)x&&x.type==ℕt(true); }
-		if(!e.subexpressions.any!natural) return e;
+		if(!e.subexpressions.any!natural||hasBinders(e)) return e;
 		Expression.CopyArgs args={preserveSemantic: true};
 		args.mapExp=(Expression x,ref Expression.CopyArgs args){
 			if(!natural(x)) return cast(Expression)null;
@@ -2373,32 +2407,7 @@ private Expression withNaturalSubtractions(Expression type){ // (`type` with `a 
 		};
 		return e.copy(args).eval();
 	}
-	if(auto vt=cast(VectorTy)type){
-		auto next=withNaturalSubtractions(vt.next),num=size(vt.num);
-		return next is vt.next&&num is vt.num?type:vectorTy(next,num);
-	}
-	if(auto at=cast(ArrayTy)type){
-		auto next=withNaturalSubtractions(at.next);
-		return next is at.next?type:arrayTy(next);
-	}
-	if(auto tt=cast(TupleTy)type){
-		auto types=tt.types.map!withNaturalSubtractions.array;
-		return iota(types.length).all!(i=>types[i] is tt.types[i])?type:tupleTy(types);
-	}
-	if(auto ut=cast(UnionTy)type){
-		auto cod=withNaturalSubtractions(ut.cod);
-		return cod is ut.cod?type:unionLayer(ut.name,ut.dom,cod);
-	}
-	if(auto ce=cast(CallExp)type){ // (e.g., `uint[n-1]`)
-		auto arg=size(ce.arg);
-		if(arg is ce.arg) return type;
-		auto r=new CallExp(ce.e,arg,ce.isSquare,ce.isClassical_);
-		r.loc=ce.loc;
-		r.type=ce.type;
-		r.setSemCompleted();
-		return r.eval();
-	}
-	return type;
+	return mapSizes(type,(Expression e)=>size(e));
 }
 private Expression packWitness(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) packed){ // (`⋃[n:τ]. ρ[n/w]` for an eliminated witness or packed variable `w:τ` that `type` mentions and that the types of the others do not mention: the last witness, otherwise the last variable in `type`)
 	static size_t index(Declaration d){ // (the number of the witness, see `ast.semantic_.witnessName`)
@@ -2425,8 +2434,33 @@ private Expression packWitness(Expression type,scope bool delegate(Declaration) 
 	if(ofLength){ dom=ℕt(true); name=Id.s!"n"; }
 	while(type.freeIdentifiers.any!(id=>id.id==name&&id.meaning !is last)) name=name.apos;
 	auto var=varTy(name,dom);
-	auto r=unionOf(name,dom,withNaturalSubtractions(type).substitute(last.getId,ofLength?varTy(last.getId,vectorTy(at.next,var)):var)); // (the facts about the variable do not hold for the bound variable; the length of a vector is that of its type, see `FieldExp.evalImpl`)
+	auto cod=withNaturalSubtractions(type).substitute(last.getId,ofLength?varTy(last.getId,vectorTy(at.next,var)):var);
+	auto r=unionOf(name,dom,dom==ℕt(true)?withoutDifferences(cod,name):cod); // (the facts about the variable do not hold for the bound variable; the length of a vector is that of its type, see `FieldExp.evalImpl`)
 	return isSubtype(type,r)?r:type; // (otherwise, the conversions into the union would not find the witness, e.g., for `!𝔹^dup(t)[dup(i)]`)
+}
+private Expression withoutDifferences(Expression type,Id name){ // (`type` with `n` for `n sub c`, where it mentions the variable `n` named `name`, a bound variable of type `!ℕ`, only in this difference: the values of the difference are all natural numbers, so that a union over `n` is the same, e.g., `𝔹[]` for `⋃[n:!ℕ]. 𝔹^(n sub 1)`)
+	size_t uses=0,differences=0;
+	Expression subtracted=null;
+	bool isDifference(Expression x){
+		auto se=cast(NSubExp)x;
+		auto id=se?cast(Identifier)se.e1:null;
+		return id&&id.id==name&&!se.e2.hasFreeVar(name)&&(!subtracted||isEqual(se.e2,subtracted,null));
+	}
+	foreach(id;type.freeIdentifiers) if(id.id==name) uses++;
+	foreach(x;type.subexpressions){
+		if(cast(LetExp)x||cast(LambdaExp)x||cast(FunctionDef)x||cast(CompoundExp)x) return type;
+		if(!isDifference(x)) continue;
+		subtracted=(cast(NSubExp)x).e2;
+		differences++;
+	}
+	if(!differences||uses!=differences) return type;
+	Expression.CopyArgs cargs={preserveSemantic: true};
+	cargs.mapExp=(Expression x,ref Expression.CopyArgs args){
+		if(!isDifference(x)) return null;
+		Expression.CopyArgs nargs={preserveSemantic: true};
+		return (cast(NSubExp)x).e1.copy(nargs);
+	};
+	return type.copy(cargs).eval();
 }
 bool lengthOnly(Expression cod,Id name){ // (`cod` reads only the length of the parameter `name`, e.g., `!𝔹^x.length`, and contains no code, whose substitution would analyze it again, e.g., a `let` expression)
 	size_t uses=0,lengths=0;

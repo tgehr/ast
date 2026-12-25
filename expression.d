@@ -209,6 +209,8 @@ abstract class Expression: Node{
 		Expression upperBound=null;
 		bool witness=false; // (of a union, where any value will do, see `BinaryExp.unifySum`)
 		bool sparing=false; // (in a join, not `0` without need, see `ast.type.combineTypes`)
+		Scope scope_=null; // (of a call that infers its arguments, whose facts can make a difference a natural number, see `ast.semantic_.naturalValue`)
+		this(Scope scope_){ this.scope_=scope_; }
 		this(bool witness,bool sparing){ this.witness=witness; this.sparing=sparing; }
 		Expression bound(bool meet){
 			if(meet) return upperBound;
@@ -547,6 +549,7 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 		if(auto type=witnesses.length?cast(UnionTy)opened[0]:openedUnion) r.openedUnion=type.copy(args);
 		r.declares=declares;
 		r.scalar=scalar;
+		static if(language==silq) r.relates=relates;
 		if(args.preserveSemantic){
 			r.witnesses=witnesses;
 			r.opened=opened;
@@ -608,6 +611,7 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 	bool openedArray; // (as for `DefineExp`)
 	Expression openedUnion; // (as for `DefineExp`)
 	bool declares=true; // (otherwise, they are the witnesses of a `const` parameter, see `ast.semantic_.openParameters`, or of another argument that is the same variable, see `openArguments`)
+	static if(language==silq) bool relates=false; // (a fact relates its length to its witnesses, see `ast.semantic_.relateOpening`: in the copy of a call in a lowered loop, where another argument mentions the length, see `ast.looplowering.coerceKnownLengths`)
 	override void setConstLookup(bool constLookup){
 		e.setConstLookup(constLookup);
 		super.setConstLookup(constLookup);
@@ -1218,7 +1222,7 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 
 bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (with the values that the definitions of variables determine, e.g., `n+1` and `4` after `n:=3`, see `knownValueOf`)
 	if(ctx.syntactic||!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
-	import ast.semantic_:factSubstitution;
+	import ast.semantic_:factSubstitution,contradicted,arithmeticallyEqual;
 	auto facts=factSubstitution(a,b); // (see `ast.scope_.BlockScope.facts`)
 	auto ka=knownForm(a,&ctx,facts.representative),kb=knownForm(b,&ctx,facts.representative);
 	auto syntactic=ctx.syntactic,congruent=ctx.congruent;
@@ -1231,12 +1235,14 @@ bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (wi
 		else if(isEqual(ka,kb,&ctx)) return true;
 	}
 	if(unchangedInLoopsEqual(a,b,ka,kb,facts.representative,facts.congruent,ctx)) return true;
-	if(same) return false;
-	import ast.semantic_:arithmeticallyEqual;
-	ctx.congruent=(Expression x,Expression y,ref EqualityContext c)=>arithmeticallyEqual(x,y,c,null); // (without known values and facts, only by the laws of arithmetic, which compare the variables as the syntactic comparison does, e.g., `n+m` and `m+n` for the type of a value that a loop carries and the one that its body computes)
+	auto contradiction=same&&facts.at&&contradicted(facts.at);
+	if(same&&!contradiction) return false;
+	ctx.congruent=(Expression x,Expression y,ref EqualityContext c)=>arithmeticallyEqual(x,y,c,null);
+	if(contradiction) return isEqual(knownForm(a,&ctx),knownForm(b,&ctx),&ctx); // (in code that does not run, whose facts contradict the known values: by the known values alone, e.g., `k+n` and `k+2` in the `else` branch of `if n≠0` after `n:=2`, where the facts give `0` for `n`)
+	// (without known values and facts, only by the laws of arithmetic, which compare the variables as the syntactic comparison does, e.g., `n+m` and `m+n` for the type of a value that a loop carries and the one that its body computes)
 	return ctx.congruent(a,b,ctx);
 }
-private bool unchangedInLoopsEqual(Expression a,Expression b,Expression ka,Expression kb,scope Expression delegate(Identifier) representative,bool delegate(Expression,Expression,ref EqualityContext) congruent,ref EqualityContext ctx){ // (`a` and `b`, whose known forms `ka` and `kb` use variables in loops, with the uses in loops and outside of them of the variables that the loops do not change as the same variables, see `sameLoopContexts`, and only with the known values of the variables declared in those loops, not of those from outside of them, which `--remove-loops` passes to the functions of the loops unless the types of the variables at the loops mention them, e.g., `m` for `k:=m+1` before a loop and `m+1` in its body, where the function captures `k`, but has `m` as a parameter, see `ast.scope_.Scope.ScopeState.loopParams`)
+private bool unchangedInLoopsEqual(Expression a,Expression b,Expression ka,Expression kb,scope Expression delegate(Identifier) representative,bool delegate(Expression,Expression,ref EqualityContext) congruent,ref EqualityContext ctx){ // (`a` and `b`, whose known forms `ka` and `kb` use variables in loops, with the uses in loops and outside of them of the variables that the loops do not change as the same variables, see `sameLoopContexts`, first only with the known values of the variables declared in those loops)
 	import ast.declaration:VarDecl,loopContext,insideLoop;
 	import ast.type:freeIdentifiers;
 	Scope[] loops; // (the loops around uses that are not around their variables)
@@ -1249,9 +1255,8 @@ private bool unchangedInLoopsEqual(Expression a,Expression b,Expression ka,Expre
 	if(!loops.length) return false;
 	bool inLoops(Declaration d){ return d.scope_&&loops.all!(l=>insideLoop(d.scope_,l)); }
 	auto ia=knownForm(a,&ctx,representative,&inLoops),ib=knownForm(b,&ctx,representative,&inLoops);
-	if(!sameLoopContexts(ia,ib,ctx,true)) return false;
 	ctx.congruent=congruent;
-	return isEqual(ia,ib,&ctx);
+	return sameLoopContexts(ia,ib,ctx,true)&&isEqual(ia,ib,&ctx)||sameLoopContexts(ka,kb,ctx,true)&&isEqual(ka,kb,&ctx);
 }
 bool sameLoopContexts(Expression a,Expression b,ref EqualityContext ctx,bool unchanged=false){ // (a use in a loop of a variable from outside the loop stands for another variable than its uses outside the loop, as for `--remove-loops`, which passes it as a parameter; `unchanged`: not if the loops that contain one of the uses but not the other do not change the variable, see `BlockScope.loopChanged`, as the function of a loop captures the variables that the types of the variables at the loop mention, see `ast.scope_.Scope.ScopeState.loopParams`, whose uses in the loop then have their values outside of it, e.g., `m` for `n:=x.length` in the body for `x:𝔹^m`)
 	import ast.declaration:VarDecl,loopContext;
@@ -1310,7 +1315,7 @@ bool hasBinders(Expression e){ // (substitution does not avoid capture)
 	return false;
 }
 Expression knownForm(Expression e,EqualityContext* ctx,scope Expression delegate(Identifier) facts=null,scope bool delegate(Declaration) known=null){ // (`e` with the known values of the variables that it mentions, e.g., `4` for `n+1` after `n:=3`, see `knownValueOf`; `facts`: the representatives of the variables that facts equate to others, also within the known values, see `ast.semantic_.factSubstitution`; `known`: only of those variables)
-	import ast.declaration:knownValueOf,acrossLoop;
+	import ast.declaration:knownValueOf,changesAcrossLoop;
 	import ast.type:freeIdentifiers;
 	if(!e.isSemCompleted()||hasBinders(e)) return e;
 	MapSX!(Id,Expression) subst;
@@ -1318,7 +1323,7 @@ Expression knownForm(Expression e,EqualityContext* ctx,scope Expression delegate
 	foreach(id;e.freeIdentifiers){
 		auto bound=ctx&&id.meaning&&ctx.isBound(id.meaning);
 		auto v=facts&&!bound?facts(id):null;
-		if(!v) v=id.meaning&&!bound&&!acrossLoop(id.scope_,id.meaning.scope_)&&(!known||known(id.meaning))?knownValueOf(id.meaning):null; // (not for a use in a loop of a variable from outside the loop, whose later iterations may see another value)
+		if(!v) v=id.meaning&&!bound&&!changesAcrossLoop(id.scope_,id.meaning)&&(!known||known(id.meaning))?knownValueOf(id.meaning):null;
 		if(v&&facts&&!cast(Identifier)v&&!v.asIntegerConstant()) v=knownForm(v,ctx,facts,known); // (a known value, which mentions variables without known values)
 		else if(auto vid=cast(Identifier)v) if(facts&&vid !is id) if(auto r=facts(vid)) v=r;
 		if(!v) other.insert(id.id);
@@ -2320,10 +2325,10 @@ class CallExp: Expression{
 		}else return null;
 	}
 	override bool mayBeClassical(){
-		return super.mayBeClassical()||isType(this); // may evaluate to unit type
+		return super.mayBeClassical()||isType(this)&&!isFixedIntTy(this)&&!isℤmodTy(this); // may evaluate to unit type
 	}
 	override bool mayBeQuantum(){
-		return super.mayBeQuantum()||isType(this); // may evaluate to unit type
+		return super.mayBeQuantum()||isType(this)&&!isFixedIntTy(this)&&!isℤmodTy(this); // may evaluate to unit type
 	}
 
 	override bool isTotal(){
@@ -2610,6 +2615,22 @@ Expression[] summands(Expression e){ // (e.g., `a`, `b` and `c` for `(a+b)+c`)
 	if(auto ae=cast(AddExp)e) return summands(ae.e1)~summands(ae.e2);
 	return [e];
 }
+private Expression[] distributed(Expression e){ // (e.g., `2·a` and `2·b` for `2·(a+b)`)
+	auto me=cast(MulExp)e;
+	if(!me) return [e];
+	auto first=!!cast(AddExp)me.e1;
+	auto parts=summands(first?me.e1:me.e2),factor=first?me.e2:me.e1;
+	if(parts.length==1) return [e];
+	Expression[] r;
+	foreach(x;parts){
+		auto y=new MulExp(factor,x);
+		y.loc=e.loc;
+		y.type=e.type;
+		y.setSemCompleted();
+		r~=y.eval();
+	}
+	return r;
+}
 private Expression sum(Expression[] summands,ℤ constant,Expression type,Location loc){ // (see `summands`)
 	if(constant!=0||!summands.length){
 		auto c=LiteralExp.makeInteger(constant);
@@ -2667,8 +2688,8 @@ private bool isUndetermined(Expression e,ref MapSX!(Id,Expression.UnificationRes
 	foreach(id;e.freeIdentifiers) if(auto p=subst.getPtr(id.id)) if(!p.lowerBound&&!p.upperBound&&!ids.canFind(id.id)) ids~=id.id;
 	return ids.length>=variables;
 }
-bool hasUndeterminedSum(Expression type,ref MapSX!(Id,Expression.UnificationResult) subst){ // (a sum of variables that other types can determine, which the unification matches first, e.g., `𝔹^(m+n)` in `𝔹^(m+n) × 𝔹^n`)
-	return type.subexpressions.any!(x=>cast(AddExp)x&&isUndetermined(x,subst,2));
+bool hasUndeterminedSum(Expression type,ref MapSX!(Id,Expression.UnificationResult) subst){ // (a sum or a product of variables that other types can determine, which the unification matches first, e.g., `𝔹^(m+n)` in `𝔹^(m+n) × 𝔹^n`)
+	return type.subexpressions.any!(x=>(cast(AddExp)x||cast(MulExp)x)&&isUndetermined(x,subst,2));
 }
 private bool isLogicToken(TokenType op){ return op==Tok!"&&"||op==Tok!"||"; }
 template BinaryExpParent(TokenType op)if(isLogicToken(op)){ alias BinaryExpParent = ALogicExp; }
@@ -2693,7 +2714,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	static if(op==Tok!":=") bool decay; // (a decay, see `ast.semantic_.decayTypeMentions`)
 	static if(op==Tok!":=") Expression assignee; // (of an assignment to a component whose value this definition computes first, e.g., `v[0]` for `v[0]=v[0][1..v[0].length]`, see `ast.semantic_.weakenUpdated`)
 	static if(op==Tok!":=") Id decayOf; // (of a decay: the variable whose update it is for, whose value before the update its witness is, see `ast.semantic_.decayDependents`)
-	static if(op==Tok!":=") bool exitOpening; // (it opens an array after a loop whose exit facts mention its length, see `ast.semantic_.openExitArrays`: the fact that the witness is the length of the array relates the witness to those facts, see `ast.semantic_.openingFact`)
+	static if(op==Tok!":=") bool exitOpening; // (it opens an array after a loop whose exit facts mention its length, see `ast.semantic_.openExitArrays`: the fact that the witness is the length of the array relates the witness to those facts, see `ast.semantic_.relateOpening`)
 	static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
 		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression or of the transformation of a `with` statement, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
 		static if(op==Tok!":=") bool loopVariable; // (it defines the variable of a `for` loop from the parameter of the function of the loop of `--remove-loops`, see `ast.semantic_.loopVariableFact`)
@@ -2852,7 +2873,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		auto be=cast(typeof(this))rhs;
-		static if(util.among(op,Tok!"+",Tok!"-",Tok!"sub")){
+		static if(util.among(op,Tok!"+",Tok!"-",Tok!"sub",Tok!"·")){
 			bool operands(Expression r1,Expression r2){ return attempt(subst,(ref nsubst)=>e1.unify(r1,nsubst,meet)&&e2.unify(r2,nsubst,meet)); }
 			if(be&&operands(be.e1,be.e2)) return true;
 		}else if(be) return e1.unify(be.e1,subst,meet)&&e2.unify(be.e2,subst,meet);
@@ -2862,12 +2883,13 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 			auto factor=open(e1)?e2:e1,rest=open(e1)?e1:e2;
 			if(!open(factor)&&open(rest)) if(auto q=.quotient(rhs,factor)) return rest.unify(q,subst,meet);
 		}
-		static if(op==Tok!"+") return unifyArithmetic(rhs,subst,meet)||attempt(subst,(ref nsubst)=>unifySum(rhs,nsubst,meet));
+		static if(op==Tok!"+") return unifyArithmetic(rhs,subst,meet)||attempt(subst,(ref nsubst)=>unifySum(rhs,nsubst,meet))||attempt(subst,(ref nsubst)=>unifySum(rhs,nsubst,meet,true))||unifyLinear(rhs,subst,meet);
+		else static if(op==Tok!"·") return unifyArithmetic(rhs,subst,meet)||unifyLinear(rhs,subst,meet);
 		else static if(util.among(op,Tok!"-",Tok!"sub")){
 			if(type==ℕt(true)&&rhs.type==ℕt(true)) if(auto se=cast(BinaryExp!(op==Tok!"-"?Tok!"sub":Tok!"-"))rhs) if(operands(se.e1,se.e2)) return true; // (the same number, see `ast.semantic_.naturalDifference`)
 			if(unifyDifference(rhs,subst,meet)) return true;
 		}
-		static if(util.among(op,Tok!"+",Tok!"-",Tok!"sub",Tok!"·")) return unifyArithmetic(rhs,subst,meet);
+		static if(util.among(op,Tok!"-",Tok!"sub")) return unifyArithmetic(rhs,subst,meet);
 		else return false;
 	}
 	static if(util.among(op,Tok!"-",Tok!"sub"))
@@ -2882,8 +2904,29 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		sum.setSemCompleted();
 		return id.unify(sum.eval(),subst,meet);
 	}
+	private static Expression known(Expression x,ref MapSX!(Id,UnificationResult) subst){ // (with the values of the variables that the unification has determined)
+		import ast.type:freeIdentifiers;
+		MapSX!(Id,Expression) values;
+		foreach(id;x.freeIdentifiers) if(auto p=subst.getPtr(id.id)) if(p.lowerBound||p.upperBound) values[id.id]=p.lowerBound?p.lowerBound:p.upperBound;
+		return values.length?x.substitute(values).eval():x;
+	}
+	static if(op==Tok!"+"||op==Tok!"·")
+	private bool unifyLinear(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){ // (integers where the unification has not determined one of the variables yet, whose value follows from the laws of arithmetic, e.g., `k+1` for `m` in `(m+1)+m` and `2·k+3`, see `ast.semantic_.linearSolution`)
+		import ast.type:freeIdentifiers,ℕt;
+		import ast.semantic_:linearSolution,naturalValue;
+		if(!hasKnownValueType(this)||!hasKnownValueType(rhs)) return false;
+		Identifier variable=null;
+		foreach(id;this.freeIdentifiers) if(isUndetermined(id,subst)){
+			if(variable&&variable.id!=id.id||subst[id.id].sparing) return false; // (not in a join: the types of a loop that appends arrays would grow with each iteration of the analysis)
+			variable=id;
+		}
+		if(!variable) return isEqual(known(this,subst),rhs,null);
+		auto value=linearSolution(known(this,subst),variable.id,rhs);
+		if(value&&variable.type&&isSubtype(variable.type,ℕt(true))) value=naturalValue(value,subst[variable.id].scope_);
+		return value&&variable.type&&isSubtype(value.type,variable.type)&&variable.unify(value,subst,meet);
+	}
 	static if(op==Tok!"+")
-	private bool unifySum(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){ // (integers with the same summands where a variable that the unification has not determined yet is the sum of those that the others do not match, e.g., `a+b` for `c` in `n+c` and `(n+a)+b`, or `3` in `n+c` and `5` with `n=2`; of several such witnesses of unions, the one with the largest type is that sum and the others are `0`, or each boolean is one of the summands, see `hasUndeterminedSum`)
+	private bool unifySum(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet,bool zeros=false){ // (`zeros`: with `0` for the witnesses in products, e.g., for `k` in `(k+n)+2·k` and `a+2·b`, where `2·k` would match `2·b`; integers with the same summands where a variable that the unification has not determined yet is the sum of those that the others do not match, e.g., `a+b` for `c` in `n+c` and `(n+a)+b`, or `3` in `n+c` and `5` with `n=2`; of several such witnesses of unions, the one with the largest type is that sum and the others are `0`, or each boolean is one of the summands, see `hasUndeterminedSum`)
 		import ast.type:freeIdentifiers;
 		if(!type||!isSubtype(type,ℤt(true))||!rhs.type||!isSubtype(rhs.type,ℤt(true))) return false;
 		ℤ constant=0;
@@ -2892,21 +2935,30 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 			if(auto c=y.asIntegerConstant(true)) constant+=c.get;
 			else rest~=y;
 		}
-		Expression known(Expression x){ // (with the values of the variables that the unification has determined)
-			MapSX!(Id,Expression) values;
-			foreach(id;x.freeIdentifiers) if(auto p=subst.getPtr(id.id)) if(p.lowerBound||p.upperBound) values[id.id]=p.lowerBound?p.lowerBound:p.upperBound;
-			return values.length?x.substitute(values).eval():x;
-		}
 		bool cancel(Expression x){ // (the variables of `x` are determined)
-			foreach(y;.summands(known(x))){
-				if(auto c=y.asIntegerConstant(true)){ constant-=c.get; continue; }
+			bool remove(Expression y){
+				if(auto c=y.asIntegerConstant(true)){ constant-=c.get; return true; }
 				Expression base,other;
 				auto times=.coefficient(y,base);
-				auto i=rest.countUntil!((z){ Expression b; return .coefficient(z,b)>=times&&isEqual(base,b,null); });
-				if(i<0) return false;
+				ptrdiff_t find(){ return rest.countUntil!((z){ Expression b; return .coefficient(z,b)>=times&&isEqual(base,b,null); }); }
+				auto i=find();
+				if(i<0){ // (e.g., `2·(a+b)` in `(c+2·a)+2·b`, or the other way around)
+					auto parts=.distributed(y);
+					if(parts.length>1){
+						foreach(z;parts) if(!remove(z)) return false;
+						return true;
+					}
+					auto all=rest.map!distributed.join;
+					if(all.length==rest.length) return false;
+					rest=all;
+					i=find();
+					if(i<0) return false;
+				}
 				auto left=.coefficient(rest[i],other)-times; // (e.g., `k` is left for `k` and `2·k`)
 				rest=rest[0..i]~(left>0?[.product(left,other)]:[])~rest[i+1..$];
+				return true;
 			}
+			foreach(y;.summands(known(x,subst))) if(!remove(y)) return false;
 			return true;
 		}
 		static bool fits(Identifier id,Expression[] parts,ℤ part){ // (the sum of `parts` and `part` has the type of `id`, e.g., not `a+b` for `!𝔹`, where `a` and `b` are booleans)
@@ -2919,7 +2971,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 				Expression variable=first?me.e1:me.e2,factor=first?me.e2:me.e1;
 				auto id=cast(Identifier)variable;
 				if(id&&!isUndetermined(factor,subst)){
-					factor=known(factor);
+					factor=known(factor,subst);
 					Expression[] parts,others;
 					foreach(y;rest) if(auto q=.quotient(y,factor)) parts~=q; else others~=y;
 					ℤ part=0;
@@ -2950,9 +3002,11 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		foreach(x;open) if(!isUndetermined(x,subst)&&!cancel(x)) return false;
 		open=open.filter!(x=>isUndetermined(x,subst)).array;
 		auto variables=open.any!(x=>!!cast(Identifier)x);
+		if(zeros&&!open.any!(x=>!!cast(MulExp)x)) return false;
 		foreach(x;open) if(!cast(Identifier)x){
-			if(!isUndetermined(x,subst)?cancel(x):match(x,!variables)) continue;
 			auto me=cast(MulExp)x; // (e.g., `2·a`)
+			if(zeros&&me&&isUndetermined(me,subst)&&(zero(me.e1)||zero(me.e2))) continue;
+			if(!isUndetermined(x,subst)?cancel(x):match(x,!variables)) continue;
 			if(!me||!zero(me.e1)&&!zero(me.e2)) return false;
 		}
 		Identifier[] vars;

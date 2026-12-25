@@ -231,6 +231,7 @@ class VarDecl: Declaration{
 	}
 	Expression initializer;
 	Expression knownValue; // (see `knownValueOf`)
+	static if(language==silq) Expression knownSource; // (see `knownSourceOf`)
 	bool knownValuePending; // (`knownValueOf` is computing it, also further up the stack, e.g., through the comparisons of the values of merged versions with facts that mention it, see `ast.expression.knownValuesEqual`)
 	DefineExp definition;
 	Expression typeSource; // (for diagnostics) the loop or assignment that determines the type of the variable, e.g., `x = n/2`
@@ -242,25 +243,34 @@ class VarDecl: Declaration{
 }
 
 Expression knownValueOf(Declaration d){ // (the value that the definition of a classical variable determines, e.g., `3` for `n:=3` or for `m:=n` after it, see `knownValuesEqual`)
-	MapX!(Declaration,Expression) memo; // (merges that share their predecessors)
-	Expression rec(Declaration d){
+	auto vd=knownDefinition(d);
+	return vd?vd.knownValue:null;
+}
+static if(language==silq)
+Expression knownSourceOf(Declaration d){ // (the expression that defines the known value of `d` in the program, e.g., `n` for `m:=n` after `n:=3`, or the variable that a `const` parameter of the function of a lowered loop stands for, see `ast.semantic_.knownParameters`)
+	auto vd=knownDefinition(d);
+	return vd?vd.knownSource:null;
+}
+private VarDecl knownDefinition(Declaration d){ // (the version whose definition determines the value of `d`)
+	MapX!(Declaration,VarDecl) memo; // (merges that share their predecessors)
+	VarDecl rec(Declaration d){
 		auto vd=cast(VarDecl)d;
 		if(!vd) return null;
-		if(vd.knownValue||vd.initializer) return vd.knownValue;
+		if(vd.knownValue||vd.initializer) return vd.knownValue?vd:null;
 		if(d in memo) return memo[d];
 		if(vd.knownValuePending) return null; // (unknown while it is computed, as for `memo`)
 		memo[d]=null;
 		vd.knownValuePending=true;
 		scope(exit) vd.knownValuePending=false;
-		Expression r=null;
+		VarDecl r=null;
 		auto source=vd.canonicalSource;
 		if(source !is vd){ // (no path changes it, e.g., in a branch, or after a loop that does not change it)
-			if(!acrossLoop(vd.scope_,source.scope_)) r=rec(source);
+			if(!changesAcrossLoop(vd.scope_,source)) r=rec(source);
 		}else if(!vd.splitFrom&&vd.mergedFrom.length&&!vd.mergedFrom.any!(m=>acrossLoop(m.scope_,vd.scope_))){ // (not, e.g., after a loop that changes it)
 			r=rec(vd.mergedFrom[0]);
 			if(r) foreach(m;vd.mergedFrom[1..$]){
 				auto v=rec(m);
-				if(!v||!isEqual(r,v,null)){ r=null; break; }
+				if(!v||!isEqual(r.knownValue,v.knownValue,null)){ r=null; break; }
 			}
 		}
 		memo[d]=r;
@@ -293,6 +303,17 @@ bool loopContext(Scope use,Scope decl,out Scope[] loops){ // (the loops whose bo
 		if(auto l=loopWithBody(sc)) loops~=l;
 	}
 	return false;
+}
+bool changesAcrossLoop(Scope use,Declaration d){ // (a loop whose body contains `use` but not `d` may change `d`, so that its later iterations may see another value, see `BlockScope.loopChanged`, or the scopes are not related otherwise, see `loopContext`; the function of a loop of `--remove-loops` only captures variables that the loop does not change)
+	if(!use||!d.scope_) return true;
+	Scope[] ancestors;
+	for(auto sc=d.scope_;sc;sc=sc.parentScope()) ancestors~=sc;
+	for(auto sc=use;sc;sc=sc.parentScope()){
+		auto i=ancestors.countUntil!(x=>x is sc);
+		if(i>=0) return ancestors[0..i].any!(x=>!!loopWithBody(x));
+		if(auto bs=cast(BlockScope)sc) if(bs.isLoopBody&&(!d.name||d.name.id in bs.loopChanged)) return true;
+	}
+	return true;
 }
 bool acrossLoop(Scope a,Scope b){
 	Scope[] loops;
@@ -655,6 +676,8 @@ class FunctionDef: FixedPointDeclaration{
 	}
 
 	FunctionDef reversed=null;
+	static if(language==silq) FunctionDef[] reversedFor; // (for calls that take other parameters as inputs, see `ast.reverse.reverseFunction`)
+	static if(language==silq) bool[] reversedInputs; // (of a function in `reversedFor`: the parameters of the original function that it takes as inputs)
 	FunctionDef classicalSlice=null; // (see `ast.reverse.classicalSlice`; the function itself if there is none)
 	bool isMain=false;
 }
