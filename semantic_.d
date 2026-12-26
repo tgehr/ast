@@ -216,7 +216,9 @@ void prepareFunctionDef(FunctionDef fd,Scope sc){
 		if(!fd.context) fd.context=addVar(Id.s!"`outer",contextTy(true),fd.loc,null); // TODO: replace contextTy by suitable record type; make name `outer` available
 		static if(language==psi) fd.contextVal=fd.context;
 	}
-	if(fd.capturedDecls.any!(d=>d.isLinear||typeForDecl(d)&&typeForDecl(d).hasQuantumComponent())){
+	static if(language==silq) auto quantumEntry=fd.capturedDecls.any!((d){ auto type=fd.startType(d); return type&&type.hasQuantumComponent(); }); // (also a classical variable that the function makes quantum before it calls itself, see `captureChanged`)
+	else enum quantumEntry=false;
+	if(quantumEntry||fd.capturedDecls.any!(d=>d.isLinear||typeForDecl(d)&&typeForDecl(d).hasQuantumComponent())){
 		assert(!!fd.context);
 		fd.context.vtype=contextTy(false);
 	}
@@ -1789,6 +1791,9 @@ bool writesVariable(Expression body_,Id name){ // (whether the statements assign
 		else if(auto fe=cast(ForgetExp)x){ if(named(fe.var)) return true; }
 		else if(auto id=cast(Identifier)x){ if(id.moved&&id.id==name) return true; }
 		else if(auto ce=cast(CallExp)x){ if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move"&&named(ce.arg)) return true; }
+		auto fd=cast(FunctionDef)x;
+		if(auto le=cast(LambdaExp)x) fd=le.fd;
+		if(fd&&fd.body_&&!fd.params.any!(p=>p.name&&p.name.id==name)&&fd.freeIdentifiers.any!(id=>id.id==name)&&writesVariable(fd.body_,name)) return true; // (a local function that changes the variable that it captures)
 	}
 	return false;
 }
@@ -3637,6 +3642,7 @@ bool insideLoopBody(Scope sc){
 // analysis pass in which a deferred lowering could still happen.)
 bool shouldLowerLoop(Expression loop,Scope sc){
 	if(!removesLoop(loop,sc)) return false;
+	static if(language==silq) for(auto fd=sc.getFunction();fd;fd=fd.scope_?fd.scope_.getFunction():null) if(fd.captureReanalysis) return false; // (the function is analyzed again, as this analysis did not see from the start that it consumes a capture, e.g., `k` in `for i in 0..2{ k:=f(n-1); }` with a recursive call that reads `k`)
 	return lowersLoop(loop,sc)&&!insideLoopBody(sc);
 }
 static if(language==silq)
@@ -5936,6 +5942,11 @@ Fact[] closureFacts(FunctionDef fd){ // (the facts at the definition of a nested
 	auto sc=fd.scope_;
 	if(!sc||!fd.body_||!fd.body_.blscope_) return null;
 	auto r=sc.visibleFacts();
+	static if(language==silq) if(fd.changedCaptures.length){ // (they do not hold for the values that recursive calls capture)
+		SetX!Id changed;
+		foreach(name,_;fd.changedCaptures) changed.insert(name);
+		r=r.filter!(f=>!factMentions(f,changed)).array;
+	}
 	foreach(ref f;r) if(f.equal) f.aliasOnly=true;
 	return r;
 }
@@ -12636,6 +12647,7 @@ void undefinedIdentifierError(Identifier id,DeadDecl[] failures,Scope sc,bool sh
 	if(showError)
 		foreach(f;failures)
 			handled=f.reportUndefinedIdentifier(id,sc)||handled;
+	static if(language==silq) if(!handled&&showError) handled=reportMissingInReversal(id,sc);
 	if(!handled&&showError){
 		sc.error(format("undefined identifier `%s`",id.name),id.loc);
 		if(!failures.length) explainUndefinedIdentifier(id,sc,called,inType);
@@ -14349,7 +14361,8 @@ Expression expressionSemanticImpl(TypeAnnotationExp tae,ExpSemContext context){
 		final switch(tae.annotationType){
 			case TypeAnnotationType.annotation:
 				sc.error(format("type is `%s`, not `%s`",tae.e.type,tae.type),tae.loc);
-				if(explainAnnotationMismatch(tae,sc)){}
+				if(explainChangedCaptures(tae.e,sc)){}
+				else if(explainAnnotationMismatch(tae,sc)){}
 				else if(explicitConversion(tae.e,tae.type,TypeAnnotationType.conversion,stated))
 					sc.note(format("explicit conversion possible, use `%s as %s`",tae.e,tae.type),tae.loc);
 				else if(explicitConversion(tae.e,tae.type,TypeAnnotationType.coercion,stated))
@@ -14357,7 +14370,7 @@ Expression expressionSemanticImpl(TypeAnnotationExp tae,ExpSemContext context){
 				break;
 			case TypeAnnotationType.conversion:
 				sc.error(format("cannot convert from type `%s` to `%s`",tae.e.type,tae.type),tae.loc);
-				explainNumericType(sc,tae.e,integralKind(tae.type));
+				if(!explainChangedCaptures(tae.e,sc)) explainNumericType(sc,tae.e,integralKind(tae.type));
 				if(explicitConversion(tae.e,tae.type,TypeAnnotationType.coercion,stated))
 					sc.note(format("(unsafe type coercion possible)"),tae.loc);
 				break;
@@ -15720,6 +15733,75 @@ bool subscribeToTypeUpdates(Declaration meaning,Scope sc,Location loc){
 }
 
 
+static if(language==silq){
+private Expression typeAtDefinition(FunctionDef fd,Expression type,bool own=false){ // (`type`, of a value that a recursive call captures, in terms of the variables at the definition of `fd`, or a weaker one where it mentions other variables, or captures that the function changes; `own`: it is the type of a capture there)
+	if(!own) type=sanitize(type,fd.fscope_);
+	bool changed(Declaration d){ return d.name&&d.name.id in fd.changedCaptures; }
+	MapSX!(Id,Expression) outer; // (captures that the function consumes, but does not change)
+	foreach(id;type.freeIdentifiers){
+		auto d=id.meaning;
+		if(!d||!d.scope_||!d.scope_.isNestedIn(fd.fscope_)||changed(d)) continue;
+		foreach(c;fd.capturedDecls) if(d.isDerivedFrom(c)){
+			auto nid=mk!Identifier(id.loc,c.getId);
+			nid.meaning=c;
+			nid.scope_=fd.scope_;
+			nid.type=nid.typeFromMeaning;
+			nid.setSemCompleted();
+			outer[id.id]=nid;
+		}
+	}
+	if(outer.length) type=type.substitute(outer);
+	return eliminateVariables(type,(Declaration d)=>changed(d)||d.scope_&&d.scope_.isNestedIn(fd.fscope_));
+}
+bool captureChanged(FunctionDef fd,Declaration capture,Identifier recapture,Identifier call){ // (`call`, `fd` in a recursive call, captures `recapture`, the current version of the variable `capture`, which `fd` consumes: if the function changed it, the values that it starts with have the types of both, and nothing else is known about them, see `FunctionDef.changedCaptures`; returns `false` if there is no such type)
+	if(!capture.name||!cast(VarDecl)capture&&!cast(Parameter)capture) return false;
+	auto name=capture.name.id;
+	auto known=!!(name in fd.changedCaptures);
+	if(!known&&recapture.meaning.isDerivedFrom(capture)) return true;
+	auto before=known?fd.changedCaptures[name]:ChangedCapture(typeForDecl(capture),call,recapture.type);
+	if(!before.type||!recapture.type||!before.type.isSemEvaluated()||!recapture.type.isSemEvaluated()) return false;
+	fd.changedCaptures[name]=before; // (the type does not mention the captures that change)
+	auto from=typeAtDefinition(fd,before.type,true),to=typeAtDefinition(fd,recapture.type);
+	auto joined=from&&to?isSubtype(to,from)?from:joinTypes(from,to):null;
+	if(!joined){
+		if(!known) fd.changedCaptures.remove(name);
+		return false;
+	}
+	joined=widenUnions(joined,from);
+	auto after=ChangedCapture(joined,before.call,before.captured,before.weakened);
+	if(joined!=before.type){
+		after.call=call;
+		after.captured=recapture.type;
+		after.weakened=true;
+	}
+	fd.changedCaptures[name]=after;
+	if(!known||after.weakened&&joined!=before.type) fd.captureTypesChanged=true;
+	return true;
+}
+bool explainChangedCapture(Declaration decl,Scope sc){ // (`decl` has the value that a function starts with, of a capture that a recursive call captures with a changed value: why its type is weaker than where the function is defined, or why its value is not known, e.g., for its uncomputation)
+	if(!decl) return false;
+	auto vd=cast(VarDecl)decl.canonicalSource;
+	if(!vd||!vd.splitFrom||!vd.loopExitSplit||!vd.name) return false;
+	auto fsc=cast(FunctionScope)vd.scope_;
+	auto c=fsc?fsc.fd.changedCaptures.getPtr(vd.name.id):null;
+	if(!c||!c.call) return false;
+	if(c.weakened&&c.captured) sc.note(format("capture `%s` has type `%s` when `%s` starts, as this recursive call captures it with type `%s`",vd.name,c.type,fsc.fd.name,c.captured),c.call.loc);
+	else sc.note(format("the value of capture `%s` when `%s` starts is not known, as this recursive call captures a changed value",vd.name,fsc.fd.name),c.call.loc);
+	return true;
+}
+bool explainChangedCaptures(Expression e,Scope sc){ // (of the variables of an expression whose type is not the expected one)
+	bool r=false;
+	if(e) foreach(id;e.freeIdentifiers) if(id.meaning) r|=explainChangedCapture(id.meaning,sc);
+	return r;
+}
+private void startsWithChanged(FunctionDef fd,Declaration capture,Declaration version_){ // (`version_`: of `capture` at the start of `fd`)
+	auto type=fd.startType(capture);
+	auto vd=type?cast(VarDecl)version_:null;
+	if(!vd||vd is capture) return;
+	vd.vtype=type;
+	vd.cutDerivation(); // (not the value at the definition of the function)
+}
+}else bool explainChangedCaptures(Expression e,Scope sc){ return false; }
 void resetFunction(FunctionDef fd,FunctionDef cause)in{
 	//imported!"util.io".writeln("RESETTING: ",fd," FROM ",cause);
 	assert(!fd.isSemFinal());
@@ -15756,6 +15838,31 @@ void resetFunction(FunctionDef fd,FunctionDef cause)in{
 		static if(language==silq) if(consumed&&capture.name&&capture.name.id in fd.consumingCaptures&&capture.scope_)
 			if(auto efd=fd.scope_.getFunction()) if(!capture.scope_.isNestedIn(efd.fscope_))
 				consumed=false;
+		static if(language==silq) if(capture.name&&capture.name.id in fd.changedCaptures&&fd.isConsumedCapture(capture)&&!fd.scope_.canInsert(capture.name.id)){ // (a classical variable that the earlier analysis did not consume before the function defined it again, see `Scope.checkCaptureRedefinition`: consumed from the start, as by a use there)
+			auto use=mk!Identifier(fd.captures[capture][0].loc,capture.name.id);
+			use.scope_=newfscope_;
+			use.moved=true;
+			auto fscope=fd.fscope_,captures=fd.captures,capturedDecls=fd.capturedDecls;
+			fd.fscope_=newfscope_;
+			fd.captures=ncaptures;
+			fd.capturedDecls=ncapturedDecls;
+			auto version_=newfscope_.lookup(use,false,false,Lookup.consuming,null);
+			ncaptures=fd.captures;
+			ncapturedDecls=fd.capturedDecls;
+			fd.fscope_=fscope;
+			fd.captures=captures;
+			fd.capturedDecls=capturedDecls;
+			if(version_&&!cast(DeadDecl)version_&&version_.scope_ is newfscope_){
+				newfscope_.unconsume(version_);
+				startsWithChanged(fd,capture,version_);
+				use.meaning=version_;
+				use.type=use.typeFromMeaning;
+				use.constLookup=false;
+				propErr(use.meaning,use);
+				use.setSemCompleted();
+				continue;
+			}
+		}
 		if(consumed&&fd.scope_.canInsert(capture.name.id)){
 			assert(capture.scope_ is fd.scope_); // TODO: ok?
 			//imported!"util.io".writeln("INSERTING: ",capture);
@@ -15764,8 +15871,10 @@ void resetFunction(FunctionDef fd,FunctionDef cause)in{
 			newfscope_.symtabInsert(capture);
 		}
 		auto loc=fd.captures[capture][0].loc;
+		static if(language==silq) if(consumed) foreach(use;fd.captures[capture]) if(use.byRef||use.moved){ loc=use.loc; break; } // (where the function changes it, e.g., `s` in `s+=n;` after `if n==0 { return s; }`, which explains why it is not available after the function)
 		auto id=mk!Identifier(loc,capture.getName);
 		id.meaning=consumed?newfscope_.split(capture,id):capture;
+		static if(language==silq) if(consumed) startsWithChanged(fd,capture,id.meaning);
 		id.type=id.typeFromMeaning;
 		id.constLookup=!consumed;
 		propErr(id.meaning, id);
@@ -16037,6 +16146,11 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		if(sc.handler.nerrors!=nerrors) fd.setSemError(); // (as for the errors of the analysis of the body: e.g., the final pass of the function does not report them again)
 	}
 	if(!fd.sealed) fd.seal();
+	static if(language==silq){
+		auto captureTypesChanged=fd.captureTypesChanged&&!fd.isSemError(); // (a recursive call captured a changed variable, or one of another type, see `captureChanged`)
+		fd.captureTypesChanged=false;
+		if(captureTypesChanged) fd.unsealed=true;
+	}else enum captureTypesChanged=false;
 	if(fd.unsealed||fd.numUpdatesPending!=0){
 		fd.sealed=false;
 		fd.unsealed=false;
@@ -16082,8 +16196,8 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		resetFunction(fd,fd);
 		return functionDefSemantic(fd,sc);
 	}
-	if(fd.ftypeFinal) fd.setSemCompleted();
-	static if(language==silq) auto capturesChanged=capturesRequireAnalysis(fd,numCapturesBefore);
+	if(fd.ftypeFinal&&!captureTypesChanged) fd.setSemCompleted();
+	static if(language==silq) auto capturesChanged=captureTypesChanged||capturesRequireAnalysis(fd,numCapturesBefore);
 	else auto capturesChanged=numCapturesAfter!=numCapturesBefore;
 	if(!fd.isSemError()&&(fd.ftype!=ftypeBefore&&(ftypeBefore||dependents.length)||capturesChanged)){
 		//imported!"util.io".writeln("NOTIFYING: ",fd," ",ftypeBefore," ⇒ ",fd.ftype," ",numCapturesBefore," ⇒ ",numCapturesAfter);
@@ -16290,6 +16404,7 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 		if(!widenReturnType(ret.e.type)&&!(fd.ret&&convertsStated(ret.e,fd.ret))){ // (also with the witnesses of unions from the type that the program states for the value, see `statedType`)
 			sc.error(format("`%s` is incompatible with return type `%s`",ret.e.type,fd.ret),ret.e.loc);
 			explainNumericType(sc,ret.e,integralKind(fd.ret));
+			explainChangedCaptures(ret.e,sc);
 			ret.setSemError();
 			return ret;
 		}

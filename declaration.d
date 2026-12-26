@@ -416,6 +416,12 @@ struct LoweredForRange{ // (of the function of a `for` loop over a range that `a
 	bool staticCondition; // (the condition compares the parameter with the right bound, without a branch on the sign of the step)
 	bool opCast(T:bool)()const{ return !!right; }
 }
+static if(language==silq) struct ChangedCapture{ // (see `FunctionDef.changedCaptures`)
+	Expression type; // (when the function starts: of the variable where the function is defined, or a weaker one that also has the values that the recursive calls capture)
+	Identifier call; // (the function in a recursive call that captures a changed value, the last one that weakened `type` if there is one)
+	Expression captured; // (the type of that value)
+	bool weakened; // (`type` is weaker than the type of the variable where the function is defined)
+}
 class FunctionDef: FixedPointDeclaration{
 	alias ftypeFinal=typeFinal;
 	Parameter[] params;
@@ -552,6 +558,8 @@ class FunctionDef: FixedPointDeclaration{
 	static if(language==silq){
 		SetX!Id consumingCaptures; // consumed classical captures
 		bool captureReanalysis=false;
+		MapSX!(Id,ChangedCapture) changedCaptures; // (the consumed captures that the function can change before it calls itself, by name: a recursive call captures their current values, e.g., `x` in `def f(n:!ℕ){ x:=H(x); if n==0 { return x; } return f(n-1); }`, see `ast.semantic_.captureChanged`)
+		bool captureTypesChanged=false; // (the current analysis added some of them or weakened their types: the function is analyzed again)
 		size_t numRecaptured=size_t.max; // (the number of captures at the first recursive lookup in the current analysis: its `recaptures` are only those, see `ast.semantic_.capturesRequireAnalysis`; 0 in the first analysis of a copy whose identifiers keep their meanings, which looks nothing up)
 		Scope typeBoundary=null; // (of a closure within a type: the scope in which the analysis of the type started)
 		bool readsReplacedComponent=false; // (its source reads the component from the aggregate, see `LambdaExp.copyImpl`)
@@ -565,6 +573,11 @@ class FunctionDef: FixedPointDeclaration{
 	}do{
 		if(meaning !in captures) capturedDecls~=meaning;
 		captures[meaning]~=id;
+	}
+	static if(language==silq) final Expression startType(Declaration capture){ // (of a capture that a recursive call captures with a changed value, when the function starts; `null` for others)
+		if(!changedCaptures.length||!capture.name) return null;
+		auto c=changedCaptures.getPtr(capture.name.id);
+		return c?c.type:null;
 	}
 	final bool isConsumedCapture(Declaration capture)in{
 		assert(capture in captures);
@@ -582,6 +595,7 @@ class FunctionDef: FixedPointDeclaration{
 		foreach(capture;capturedDecls){
 			import ast.semantic_:typeForDecl;
 			auto type=typeForDecl(capture);
+			static if(language==silq) if(auto start=startType(capture)) type=start;
 			if(!type||type.isClassical()) continue;
 			if(isConsumedCapture(capture)) hasConsumed=true;
 			else hasConst=true;
@@ -681,6 +695,7 @@ class FunctionDef: FixedPointDeclaration{
 	}
 
 	FunctionDef reversed=null;
+	static if(language==silq) FunctionDef reverses=null; // (the function that this one reverses, while the reversal is analyzed, see `ast.reverse.reportMissingInReversal`)
 	static if(language==silq) FunctionDef[] reversedFor; // (for calls that take other parameters as inputs, see `ast.reverse.reverseFunction`)
 	static if(language==silq) bool separateInputs=false; // (of a function that the reversal at run time defines: each input is a parameter of its own, which the type of the last parameter mentions, see `ast.reverse.reverseFunction`)
 	static if(language==silq) bool[] reversedInputs; // (of a function in `reversedFor`: the parameters of the original function that it takes as inputs)

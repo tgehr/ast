@@ -991,6 +991,8 @@ void explainMismatch(Scope sc,Expression e,Expression from,Expression to,Locatio
 			return;
 		}
 	}
+	import ast.semantic_:explainChangedCaptures;
+	if(explainChangedCaptures(e,sc)) return;
 	if(e&&explainNumericType(sc,e,integralKind(to))) return;
 	if(!concrete||!e) return;
 	if(literalAnnotatable(e,to))

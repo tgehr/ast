@@ -960,7 +960,7 @@ class Checker {
 		assert(e.type == expectedType, format("index type mismatch: %s has type %s, indexed with %s results in %s instead of %s at %s", e.e, e.e.type, e.a, expectedType, e.type, e.loc));
 	}
 
-	void getFunc(ast_decl.FunctionDef fd, ast_decl.Declaration[] capturedDecls, bool isBorrow, ast_exp.Expression causeExpr) {
+	void getFunc(ast_decl.FunctionDef fd, ast_decl.Declaration[] capturedDecls, bool isBorrow, ast_exp.Expression causeExpr, ast_exp.Identifier[] recaptures = null) {
 		assert(fd.sstate == ast_exp.SemState.completed);
 		foreach(i, decl; capturedDecls) {
 			if(auto comps = ast_sem.heldComponents(fd, fd.capturedDecls[i])) { // (the context holds them instead, see `ast.semantic_.captureComponent`)
@@ -972,6 +972,7 @@ class Checker {
 			}
 			auto ty = typeForDecl(decl);
 			bool keep = isBorrow || !fd.isConsumedCapture(fd.capturedDecls[i]);
+			if(recaptures && !recaptures[i].constLookup) keep = recaptures[i].implicitDup; // (see `ast.scope_.CapturingScope.addCapture`)
 			if(inType) decl = currentSplit(decl); // (e.g., a closure in the return type of a function, substituted at a call)
 			getVar(decl, keep, "capture", causeExpr);
 		}
@@ -1498,13 +1499,15 @@ class Checker {
 
 		if(fd && (!fd.scope_.getFunction() || nscope.isNestedIn(fd.fscope_))) {
 			auto capturedDecls = fd.capturedDecls;
+			ast_exp.Identifier[] recaptures;
 			if(auto lookup = cast(ast_exp.Identifier)causeExpr) {
 				if(lookup.recaptures) {
 					assert(lookup.recaptures.length == capturedDecls.length, format("ERROR: number of captures does not match for function %s, looked up at %s, captures %s, recaptured as %s", fd.getName, lookup.loc, capturedDecls, lookup.recaptures));
 					capturedDecls = lookup.recaptures.map!(id => id.meaning).array;
+					recaptures = lookup.recaptures;
 				}
 			}
-			getFunc(fd, capturedDecls, isBorrow, causeExpr);
+			getFunc(fd, capturedDecls, isBorrow, causeExpr, recaptures);
 			return;
 		}
 

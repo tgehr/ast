@@ -597,6 +597,10 @@ abstract class Scope{
 	}do{
 		error(format("redefinition of \"%s\"",decl.name), decl.name.loc);
 		note("previous definition was here",prev.name.loc);
+		static if(language==silq){
+			import ast.semantic_:explainChangedCapture;
+			explainChangedCapture(prev,this);
+		}
 		decl.setSemError();
 	}
 
@@ -3260,6 +3264,10 @@ abstract class Scope{
 		return canForgetAppend(this,decl);
 	}
 	final void explainUnknownDependency(Declaration decl,Dependency dep){
+		static if(language==silq) if(dep.isTop&&!dep.lostVar){
+			import ast.semantic_:explainChangedCapture;
+			if(explainChangedCapture(decl,this)) return;
+		}
 		if(!dep.isTop||!dep.lostVar||!dep.lostAt||dep.lostVar.getId==decl.getId) return;
 		note(format("`%s` depends on `%s`, which is consumed here",decl.getName,dep.lostVar.getName),dep.lostAt.loc);
 		if(dep.lostAt.sstate==SemState.started) dep.lostAt.setSemError(); // (being looked up: no additional note that the lookup caused the error)
@@ -4738,7 +4746,7 @@ abstract class Scope{
 		SymbolTable symtab;
 		SymbolTable rnsymtab;
 		MapX!(Declaration,LastUse) lastUses;
-		Declaration[] prevCapturedDecls; // TODO: only store how many there are?
+		size_t numCapturedDecls; // (their declarations change when they are split, see `DeclProp.replaceDecl`)
 		bool restoreable=false;
 		size_t numMergedNestedScopes;
 		size_t numLastUses;
@@ -4753,7 +4761,7 @@ abstract class Scope{
 		MapX!(Declaration,LastUse) nlastUses;
 		DeclProps declProps;
 		TrackedTemporary[] trackedTemporaries;
-		Declaration[] prevCapturedDecls;
+		size_t numCapturedDecls;
 		size_t numMovedCaptures;
 		SetX!Declaration consumedBefore;
 		if(restoreable){
@@ -4763,10 +4771,10 @@ abstract class Scope{
 			foreach(d,lu;nlastUses) if(lu&&lu.isConsumption()) consumedBefore.insert(d);
 		}
 		if(auto fd=getFunction()){ // (also of a snapshot that is not restored: `updateStateSnapshot` adds the captures since then)
-			prevCapturedDecls=fd.capturedDecls;
+			numCapturedDecls=fd.capturedDecls.length;
 			numMovedCaptures=fd.movedCaptures.length;
 		}
-		auto r=ScopeState(dependencies.dup,declProps,toRemove,trackedTemporaries,nsymtab,nrnsymtab,nlastUses,prevCapturedDecls,restoreable);
+		auto r=ScopeState(dependencies.dup,declProps,toRemove,trackedTemporaries,nsymtab,nrnsymtab,nlastUses,numCapturedDecls,restoreable);
 		r.consumedBefore=consumedBefore;
 		r.numMergedNestedScopes=mergedNestedScopes.length;
 		r.numLastUses=lastUses.numAdded;
@@ -4792,8 +4800,7 @@ abstract class Scope{
 
 	void updateStateSnapshot(ref ScopeState state){
 		if(auto fd=getFunction()){
-			assert(state.prevCapturedDecls.length<=fd.capturedDecls.length);
-			assert(state.prevCapturedDecls==fd.capturedDecls[0..state.prevCapturedDecls.length]);
+			assert(state.numCapturedDecls<=fd.capturedDecls.length);
 			assert(state.numMovedCaptures<=fd.movedCaptures.length);
 			void provide(Declaration decl){
 				if(decl.getId !in state.rnsymtab||cast(DeadDecl)state.rnsymtab[decl.getId]){
@@ -4805,11 +4812,11 @@ abstract class Scope{
 						state.dependencies.replace(tracked,decl);
 				}
 			}
-			foreach(decl;fd.capturedDecls[state.prevCapturedDecls.length..$])
+			foreach(decl;fd.capturedDecls[state.numCapturedDecls..$])
 				if(fd.isConsumedCapture(decl)) provide(decl);
 			foreach(decl;fd.movedCaptures[state.numMovedCaptures..$]) // (also a capture from before the snapshot)
 				provide(decl);
-			state.prevCapturedDecls=fd.capturedDecls;
+			state.numCapturedDecls=fd.capturedDecls.length;
 			state.numMovedCaptures=fd.movedCaptures.length;
 		}
 		void splitSymtab(ref SymbolTable symtab,ref SymbolTable current,bool replace){ // (only the entries that differ from those of the table of this scope can be stale: a split into this scope replaces the entry there)
@@ -5400,6 +5407,11 @@ class CapturingScope(T): NestedScope{
 	protected override void captureTypeCapturersImpl(Expression type){
 		if(!typeofOperand) parent.recordCapturers(type);
 	}
+	static if(language==silq&&is(T==FunctionDef)) private bool isLoopParameter(Id name,Scope origin){ // (whether the variable called `name` at `origin` is a parameter of a function that the lowering of a loop generates)
+		for(auto fd=origin.getFunction();fd&&fd !is decl;fd=fd.scope_?fd.scope_.getFunction():null)
+			if(fd.params.any!(p=>p.name&&p.name.id==name)) return Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes;
+		return false;
+	}
 	protected Declaration addCapture(Identifier id,Declaration meaning,Lookup kind,Scope origin){
 		if(kind==Lookup.probing) return null;
 		if(!meaning) return null;
@@ -5419,35 +5431,42 @@ class CapturingScope(T): NestedScope{
 				static if(language==silq) decl.numRecaptured=min(decl.numRecaptured,decl.capturedDecls.length);
 				id.lazyCapture=true;
 				Identifier[] recaptures;
-				foreach(capture;decl.capturedDecls){
+				Q!(Declaration,DeadDecl[])[] missing; // (the captures that are not available, with the reasons)
+				foreach(i;0..decl.capturedDecls.length){
+					auto capture=decl.capturedDecls[i]; // (its declaration changes when the lookup splits it, see `DeclProp.replaceDecl`)
 					if(capture.isSplitFrom(decl)) continue;
-					auto recapture=mk!Identifier(id.loc,capture.getId);
+					static if(language==silq) auto redefined=capture.name&&(decl.captureReanalysis&&capture.name.id in decl.consumingCaptures||isLoopParameter(capture.name.id,origin)); // (a variable that a lowered loop around the call changes, which is a parameter of its function, or (a classical variable that the current analysis did not consume before the function defined it again, so that the new version has another name until the next analysis, see `Scope.checkCaptureRedefinition`)
+					else enum redefined=false;
+					auto recapture=mk!Identifier(id.loc,redefined?capture.name.id:capture.getId);
 					recapture.scope_=origin;
 					//imported!"util.io".writeln("RECAPTURING: ",capture," ",decl.isConsumedCapture(capture)," ",kind);
 					bool isConsuming=decl.isConsumedCapture(capture)&&kind==Lookup.consuming;
+					enum classicalUse=language==silq;
+					bool copies=false; // (a classical variable that the function changes: the call uses its value, as other uses that consume it, so that it remains available, unless the code defines it again, e.g., `k` for `l:=f(n-1); return l+k;` or `k:=f(n-1); return k;`)
+					static if(language==silq) if(decl.isConsumedCapture(capture)){ // (a classical variable that the function makes quantum, so that the function is not classical either, see `ast.semantic_.captureChanged`, e.g., `b` in `b:=0; def f(n:!ℕ){ if n==0 { return b; } b:=H(b); return f(n-1); }`)
+						import ast.semantic_:typeForDecl;
+						auto current=origin.lookup(mk!Identifier(id.loc,recapture.id),!redefined,false,Lookup.probing,null);
+						auto ctype=current&&!cast(DeadDecl)current?typeForDecl(current):null,ptype=typeForDecl(capture);
+						if(ctype&&ctype.hasQuantumComponent()&&ptype&&!ptype.hasQuantumComponent()) isConsuming=true;
+						copies=ctype&&ctype.isClassical();
+						if(copies) isConsuming=false;
+					}
 					static if(language==silq) recapture.moved=isConsuming; // (also a classical capture, e.g., for an enclosing closure)
 					DeadDecl[] failures;
-					recapture.meaning=origin.lookup(recapture,true,false,isConsuming?Lookup.consuming:Lookup.constant,&failures);
-					bool callErrorShown=false;
-					void callError(){
-						if(callErrorShown) return;
-						callErrorShown=true;
-						origin.error(format("cannot recursively call function `%s` at this location",decl.name),id.loc);
-						id.setSemError();
-					}
+					if(copies) recapture.constLookup=false, recapture.implicitDup=true;
+					recapture.meaning=origin.lookup(recapture,!redefined,false,isConsuming?Lookup.consuming:copies?Lookup.probingWithCapture:Lookup.constant,&failures);
+					capture=decl.capturedDecls[i];
 					if(!recapture.meaning){
-						callError();
-						origin.note(format("capture `%s` is missing",capture),capture.loc);
-						if(failures.length){
-							if(auto cd=cast(ConsumedDecl)failures[0]) cd.explain("capture",origin);
-							else origin.note("captures cannot be modified on a path leading to a recursive call",id.loc);
-						}
+						bool reported=false; // (error recovery, as for other uses, see `ast.semantic_.undefinedIdentifierError`)
+						foreach(f;failures) reported=f.reportUndefinedIdentifier(recapture,origin)||reported;
+						if(!reported) missing~=q(capture,failures);
 						recapture.setSemError();
 					}else if(recapture.meaning.isSemError()) recapture.setSemError(); // (e.g., the capture was redefined erroneously)
 					recapture.type=recapture.typeFromMeaning;
 					assert(recapture.type||recapture.isSemError());
 					if(!recapture.isSemError()){
 						recapture.setSemCompleted();
+						if(copies) origin.recordImplicitDup(recapture);
 						/+import ast.semantic_:typeForDecl;
 						auto oldType=typeForDecl(capture);
 						if(!isSubtype(recapture.type,oldType)){
@@ -5459,16 +5478,44 @@ class CapturingScope(T): NestedScope{
 								recapture.setSemError();
 							}
 						}+/
-						if(!recapture.meaning.isDerivedFrom(capture)){
-							callError();
-							origin.note(format("capture `%s` was modified",capture),capture.loc);
-							// TODO: show first modification instead?
-							origin.note("last modification is here",recapture.meaning.loc);
+						static if(language==silq){
+							import ast.semantic_:captureChanged,typeForDecl;
+							auto accepted=decl.isConsumedCapture(capture)&&captureChanged(decl,capture,recapture,id);
+						}else enum accepted=false;
+						if(!accepted&&!recapture.meaning.isDerivedFrom(capture)){
+							static if(language==silq){
+								auto expected=decl.startType(capture);
+								if(!expected) expected=typeForDecl(capture);
+								auto retyped=expected&&recapture.type!=expected;
+							}else enum retyped=false;
+							if(retyped){
+								static if(language==silq){
+									origin.error(format("cannot call `%s` recursively here, as the type of its capture `%s` changes from `%s` to `%s`",decl.name,capture.name,expected,recapture.type),id.loc);
+									origin.note(format("`%s` is defined here",capture),capture.loc);
+									origin.note(format("new type `%s` of `%s` is from here",recapture.type,capture.name),recapture.meaning.loc);
+								}
+							}else{
+								origin.error(format("cannot call `%s` recursively here, as its capture `%s` was modified",decl.name,capture.name),id.loc);
+								origin.note(format("`%s` is defined here",capture),capture.loc);
+								origin.note("last modification is here",recapture.meaning.loc);
+							}
+							id.setSemError();
 						}
 					}
 					if(recapture.isSemError())
 						id.setSemError();
 					recaptures~=recapture;
+				}
+				if(missing.length){
+					origin.error(format("cannot call `%s` recursively here, as %-(`%s`%|, %) %s not available",decl.name,missing.map!(m=>m[0].name),missing.length==1?"is":"are"),id.loc);
+					foreach(m;missing){
+						if(m[1].length) m[1][0].explain("capture",origin);
+						else origin.note(format("`%s` is not available on every path to the call",m[0]),m[0].loc);
+					}
+					static if(language==silq) auto rule="uses their current values";
+					else auto rule="captures them";
+					origin.note(format("`%s` captures %-(`%s`%|, %), and a recursive call %s",decl.name,missing.map!(m=>m[0].name),missing.length==1?rule.replace("their current values","its current value").replace("them","it"):rule),decl.captures[missing[0][0]][0].loc);
+					id.setSemError();
 				}
 				id.recaptures=recaptures;
 			}else if(decl.sealed&&meaning.isLinear()&&meaning !in decl.captures){
@@ -5554,7 +5601,7 @@ class CapturingScope(T): NestedScope{
 			}+/
 			static if(is(T==FunctionDef)){
 				auto fd=decl;
-				if(fd&&fd.context&&fd.context.vtype==contextTy(true)){
+				if(fd&&fd.context&&fd.context.vtype==contextTy(true)&&!id.lazyCapture){ // (not for a recursive call of an enclosing function: the captures that it uses are captures of `fd` themselves, unless they are variables of `fd`, e.g., the parameters of the function of a lowered loop)
 					if(fd.ftype&&fd.ftypeFinal){
 						assert(fd.ftype.isClassical_);
 						if(!id.isSemError()){

@@ -516,8 +516,14 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 	}
 	Expression forget(){ return res=new ForgetExp(rhs,lhs); }
 	if(auto vec=cast(VectorExp)olhs){
-		static if(language==silq) auto newLhs=new TupleExp((cast(VectorExp)reevaluationCopy(vec)).e);
-		else auto newLhs=new TupleExp(vec.copy().e);
+		static if(language==silq){
+			bool repeated(size_t i){
+				auto id=cast(Identifier)unwrap(vec.e[i]);
+				return id&&vec.e[0..i].any!((e){ auto oid=cast(Identifier)unwrap(e); return oid&&nameOf(oid)==nameOf(id); });
+			}
+			auto entries=createFresh&&iota(vec.e.length).any!repeated?vec.e:(cast(VectorExp)reevaluationCopy(vec)).e; // (analyzed entries are defined one by one, the last one first, see `validDefLhs`, e.g., for the inverse of `a:=[u,u]`, which moves `u` at its last use, and which the other entry checks)
+			auto newLhs=new TupleExp(entries);
+		}else auto newLhs=new TupleExp(vec.copy().e);
 		newLhs.loc=olhs.loc;
 		auto newRhs=orhs;
 		if(auto aty=cast(ArrayTy)orhs.type){
@@ -666,23 +672,33 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		}
 		auto tpl=cast(TupleExp)rhs;
 		enforce(!tpl||tpl.length==0);
-		static if(language==silq){
-			auto dup=getDup(fe.val.loc,sc);
-			Expression nval=new CallExp(dup,reevaluationCopy(fe.val),false,false);
-		}else{
-			Expression nval=fe.val.copy();
+		auto val=fe.val;
+		static if(language==silq) if(auto tae=fe.convertedValue?cast(TypeAnnotationExp)val:null) if(tae.type&&tae.e.type&&tae.type.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))){ // (the reversal does not have the witnesses that the type of the variable mentions, e.g., `n₍₀₎` for `(q,ks):=g(q,n); forget(ks=ls);` with `ks:!ℕ^(n₍₀₎+1)`: a value whose type is as precise keeps its type, as the coercion would lose the relation between the lengths, which the reversal of the definition of the variable needs)
+			static Expression anyLength(Expression type){
+				static bool local(Expression e){ return e.freeIdentifiers.any!(id=>!id.meaning||isUnionWitness(id.meaning)); }
+				if(auto vt=cast(VectorTy)type) if(local(vt.num)) type=arrayTy(vt.next);
+				return local(type)?null:type;
+			}
+			auto from=anyLength(tae.e.type),to=anyLength(tae.type);
+			if(from&&to&&isSubtype(from,to)) val=tae.e;
 		}
-		nval.type=fe.val.type;
-		nval.loc=fe.val.loc;
+		static if(language==silq){
+			auto dup=getDup(val.loc,sc);
+			Expression nval=new CallExp(dup,reevaluationCopy(val),false,false);
+		}else{
+			Expression nval=val.copy();
+		}
+		nval.type=val.type;
+		nval.loc=val.loc;
 		bool opens=false; // (a value of a union type of which the type of the variable is a member, or which it contains: the definition opens it again, as the definition that the forget follows did, e.g., `w:=g(3,x)` with `g(3,x):⋃[n:!ℕ]. 𝔹^(n+1)`, for which the type of `w` is `𝔹^(n₍₀₎+1)`, with the witness of that opening; the reversal does not have that witness, so a coercion to that type, which it generalizes to `𝔹[]`, would lose the union, which the reversal of the definition packs again)
 		static if(language==silq) opens=cast(UnionTy)nval.type&&fe.var.type&&(isSubtype(fe.var.type,nval.type)||isSubtype(nval.type,fe.var.type));
-		if(nval.type!=fe.var.type&&!opens){
+		if(nval.type!=fe.var.type&&!opens&&val is fe.val){
 			nval=new TypeAnnotationExp(nval,fe.var.type,TypeAnnotationType.coercion);
 			nval.type=fe.var.type;
 			nval.loc=fe.val.loc;
 		}
 		Expression var=fe.var;
-		static if(language==silq) if(opens) if(auto id=cast(Identifier)fe.var) if(id.byRef){ // (the variable of an implicit forget refers to the declaration that it forgets, see `ast.lastuse`, which keeps its type: the definition defines the variable anew, from a value that it opens)
+		static if(language==silq) if(opens||fe.var.type&&fe.var.type.isClassical()) if(auto id=cast(Identifier)fe.var) if(id.byRef){ // (the variable of an implicit forget refers to the declaration that it forgets, see `ast.lastuse`, which keeps its type: the definition defines the variable anew, from a value that it opens)
 			auto nid=new Identifier(id.id);
 			nid.loc=id.loc;
 			var=nid;
@@ -1333,8 +1349,9 @@ private CompoundExp copiedResults(FunctionDef fd){ // (the source of the body of
 	if(!fd.origBody_||!fd.origBody_.s.length||!fd.body_) return null;
 	Id[] changed;
 	foreach(x;fd.body_.subexpressions) if(replacing(x)) changed~=changedNames(x);
-	if(!changed.length||!cast(ReturnExp)fd.origBody_.s[$-1]) return null;
-	auto r=fd.origBody_.copy();
+	if(!changed.length) return null;
+	auto r=flatSource(fd);
+	if(!r.s.length||!cast(ReturnExp)r.s[$-1]) return null;
 	auto ret=cast(ReturnExp)r.s[$-1];
 	Expression[] copies;
 	Expression copied(Expression e){
@@ -1348,6 +1365,68 @@ private CompoundExp copiedResults(FunctionDef fd){ // (the source of the body of
 	ret.e=copied(ret.e);
 	if(!copies.length) return null;
 	r.s=r.s[0..$-1]~copies~ret;
+	return r;
+}
+static if(language==silq)
+private CompoundExp flatSource(FunctionDef fd){ // (a copy of the source of the body of `fd`, without the nested blocks of statements that share its scope, e.g., those that the analysis of a function that contains `fd` makes of a definition `(q,k):=(X(q),k);`)
+	import ast.looplowering:flattenStatementBlocks;
+	auto r=fd.origBody_.copy();
+	r.s=flattenStatementBlocks(r.s);
+	return r;
+}
+static if(language==silq)
+private Expression receivedResult(Expression e,Expression value,Location loc,Scope sc,bool unchecked,bool noImplicitDup){ // (the inverse of the result `e` of a function, which defines the classical variables in nested tuples, as those in a tuple of variables, e.g., for `return ((x,n),m);` and `return (x,n);`: they are checked if the reversal recomputes them)
+	enum flags=LowerDefineFlags.createFresh|LowerDefineFlags.reverseMode;
+	auto tpl=cast(TupleExp)e;
+	if(!tpl||!tpl.e.any!(c=>cast(TupleExp)c&&(cast(TupleExp)c).length)) return lowerDefine!flags(e,value,loc,sc,unchecked,noImplicitDup);
+	auto parts=mk!TupleExp(value.loc,iota(tpl.length).map!(delegate Expression(i)=>temporaryIdentifier(value.loc)).array);
+	Expression[] r=[lowerDefine!(flags&~LowerDefineFlags.createFresh)(parts,value,loc,sc,unchecked,noImplicitDup)];
+	foreach_reverse(i,c;tpl.e){
+		auto id=cast(Identifier)c;
+		if(id&&!id.implicitDup&&id.type&&id.type.isClassical()) r~=mk!DefineExp(loc,reevaluationCopy(c),moveExp(parts.e[i]).copy());
+		else{
+			auto part=moveExp(parts.e[i]),use=part.copy();
+			use.type=part.type;
+			r~=receivedResult(c,use,loc,sc,unchecked,noImplicitDup);
+		}
+	}
+	if(r.any!(x=>!x)) return null;
+	return mk!CompoundExp(loc,r);
+}
+static if(language==silq)
+private void renameFree(Expression e,Id from,Id to){ // (the free occurrences of a variable in a source)
+	if(!e) return;
+	if(auto id=cast(Identifier)e){ if(id.id==from) id.id=to; return; }
+	auto le=cast(LambdaExp)e;
+	if(auto fd=le?le.fd:cast(FunctionDef)e){
+		if(!fd.freeIdentifiers.any!(id=>id.id==from)) return;
+		foreach(p;fd.params) renameFree(p.dtype,from,to);
+		renameFree(fd.rret,from,to);
+		renameFree(fd.body_,from,to);
+		if(le) le.orig=fd.copy(); // (for copies)
+		return;
+	}
+	if(auto fe=cast(ForExp)e){
+		if(auto r=fe.aggr.isRange){ renameFree(r.left,from,to); renameFree(r.step,from,to); renameFree(r.right,from,to); }
+		else if(auto c=fe.aggr.isContainer) renameFree(c.e,from,to);
+		renameFree(fe.bdy,from,to);
+		return;
+	}
+	foreach(c;e.components) renameFree(c,from,to);
+}
+static if(language==silq)
+private CompoundExp copiedParameters(FunctionDef fd){ // (the source of the body of the analyzed function `fd`, which changes copies of the classical parameters of array and union types that it opens, see `ast.semantic_.openParameters`, e.g., `ys:=xs; ys~=[1];` for `xs~=[1];`, or `null` if there are none: the reversal receives the parameters)
+	if(!fd.origBody_||!fd.body_) return null;
+	auto opened=fd.params.filter!(p=>p.name&&p.witnessNames.length&&!p.isConst&&p.vtype&&p.vtype.isClassical()).array;
+	if(!opened.length) return null;
+	auto r=flatSource(fd);
+	Expression[] copies;
+	foreach(p;opened){
+		auto name=freshName();
+		renameFree(r,p.name.id,name);
+		copies~=mk!DefineExp(p.loc,mk!Identifier(p.loc,name),mk!Identifier(p.loc,p.name.id));
+	}
+	r.s=copies~r.s;
 	return r;
 }
 static if(language==silq)
@@ -1395,11 +1474,16 @@ private CompoundExp separateClassicalVersions(FunctionDef fd){ // (the source of
 	}
 	Id[] names;
 	foreach(name,_;classical) if(name in quantum&&name !in excluded) names~=name;
-	static bool redefines(Expression s,Id name){ return target(s,name)&&!cast(LetExp)unwrap((cast(DefineExp)s).e2); } // (not, e.g., `(xs,j):=let { j+=1; … } in (xs,j);`, which changes `j`)
-	auto redefined=fd.params.filter!(p=>p.name&&isOnlyClassical(p.vtype)&&p.name.id !in excluded&&fd.origBody_.s.any!(s=>redefines(s,p.name.id))).map!(p=>p.name.id).array; // (parameters)
+	bool[Key] definesAgain; // (the other statements that define a parameter again which earlier statements consume, e.g., `if c { k:=1; } else { k:=2; }` after `forget(k)`)
+	foreach(s;mergeCompound(fd.body_.s)) if(!cast(DefineExp)s&&!cast(FunctionDef)s&&s.loc.rep.ptr){
+		auto changes=changedNames(s);
+		foreach(n;definedNames(s)) if(!changes.canFind(n)&&!readsBeforeDefining(s,n,true)) definesAgain[Key(s.loc.rep.ptr,n)]=true;
+	}
+	bool redefines(Expression s,Id name){ return target(s,name)?!cast(LetExp)unwrap((cast(DefineExp)s).e2):s.loc.rep.ptr&&Key(s.loc.rep.ptr,name) in definesAgain; } // (not, e.g., `(xs,j):=let { j+=1; … } in (xs,j);`, which changes `j`)
+	auto r=flatSource(fd);
+	auto redefined=fd.params.filter!(p=>p.name&&isOnlyClassical(p.vtype)&&p.name.id !in excluded&&r.s.any!(s=>redefines(s,p.name.id))).map!(p=>p.name.id).array; // (parameters)
 	if(!names.length&&!redefined.length) return null;
 	names.sort!((a,b)=>a.str<b.str);
-	auto r=fd.origBody_.copy();
 	bool changed=false,failed=false;
 	static struct Version{ // (the current classical version of a variable, and the statements that mention it, with their occurrences of the variable, the first one the definition)
 		size_t[] statements; // (indices)
@@ -1533,7 +1617,8 @@ private CompoundExp separateClassicalVersions(FunctionDef fd){ // (the source of
 		auto i=r.s.countUntil!(s=>redefines(s,name));
 		if(i<0) continue;
 		auto fresh=freshName();
-		target(r.s[i],name).id=fresh;
+		if(auto id=target(r.s[i],name)) id.id=fresh;
+		else foreach(id;occurrencesOf(r.s[i],name)) id.id=fresh;
 		foreach(s;r.s[i+1..$]) foreach(id;occurrencesOf(s,name)) id.id=fresh;
 		changed=true;
 	}
@@ -1606,6 +1691,685 @@ private void eliminateLocalWitnesses(Expression e,Scope sc){ // (the types in th
 	}
 	visit(e);
 }
+static if(language==silq){
+private Q!(Declaration,Expression)[] consumedCaptures(FunctionDef fd){ // (with the types that they have when the function starts)
+	import ast.semantic_:typeForDecl;
+	Q!(Declaration,Expression)[] r;
+	if(!fd.fscope_) return r;
+	foreach(c;fd.capturedDecls) if(c.name&&!c.isToplevelDeclaration()&&!c.isSplitFrom(fd)&&fd.isConsumedCapture(c)){
+		auto type=fd.startType(c);
+		r~=q(c,type?type:typeForDecl(c));
+	}
+	return r;
+}
+private struct LiftedFunctions{ // (local functions that consume variables that they capture, e.g., as they change them, as functions that take these variables as parameters, whose reversals return the quantum ones and recompute the classical ones, e.g., `def f(n:!ℕ,x:𝔹){ x:=H(x); if n==0 { return x; } return f(n-1,x); }` for `def f(n:!ℕ){ x:=H(x); if n==0 { return x; } return f(n-1); }`, with `f(3,x)` for `f(3)`)
+	FunctionDef[const(char)*] analyzed; // (by location, also of lambda expressions)
+	bool found; // (whether there are such functions)
+	bool failed; // (one of them is not only called)
+	static Expression parameterType(Expression type){ // (as the program can state it, or `null`)
+		static bool local(Expression e){ return e.freeIdentifiers.any!(id=>!id.meaning||isUnionWitness(id.meaning)); }
+		if(!type) return null;
+		if(auto vt=cast(VectorTy)type) if(local(vt.num)) type=arrayTy(vt.next);
+		if(local(type)) return null;
+		auto t=type.copy();
+		foreach(x;t.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&id.meaning.name) id.id=nameOf(id);
+		return t;
+	}
+	static bool addParameters(FunctionDef fd,Q!(Declaration,Expression)[] captures){
+		if(fd.isSquare) return false;
+		auto types=captures.map!(c=>parameterType(c[1])).array;
+		if(types.any!(t=>!t)) return false;
+		foreach(i,c;captures) fd.params~=mk!Parameter(fd.loc,false,mk!Identifier(fd.loc,c[0].name.id),types[i]);
+		fd.isTuple=true;
+		return true;
+	}
+	static bool addArguments(CallExp ce,size_t nargs,bool isTuple,Id[] names){
+		if(ce.isSquare) return false;
+		auto arg=unwrap(ce.arg);
+		auto tpl=isTuple?cast(TupleExp)arg:null;
+		if(isTuple&&(!tpl||tpl.e.length!=nargs)) return false;
+		auto args=(tpl?tpl.e:[ce.arg])~names.map!(delegate Expression(n){ auto id=mk!Identifier(ce.loc,n); return id; }).array;
+		auto loc=ce.arg.loc;
+		ce.arg=new TupleExp(args);
+		ce.arg.loc=loc;
+		return true;
+	}
+	struct Lifted{ size_t nargs; bool isTuple; Id[] names; } // (the arguments that the calls get, by the names of the variables there)
+	Lifted[Id] active;
+	void calls(Expression e){ // (of the lifted functions in the source `e`)
+		if(!e||failed) return;
+		if(auto ce=cast(CallExp)e) if(auto id=cast(Identifier)unwrap(ce.e)) if(auto l=id.id in active){
+			calls(ce.arg);
+			if(!addArguments(ce,l.nargs,l.isTuple,l.names)) failed=true;
+			return;
+		}
+		if(auto ce=cast(CallExp)e) if(auto le=cast(LambdaExp)unwrap(ce.e)) if(auto captures=lifted(le)){ // (e.g., `(λ()⇒H(x))()`)
+			calls(ce.arg);
+			auto nargs=le.fd.params.length,isTuple=le.fd.isTuple;
+			if(!addParameters(le.fd,captures)||!addArguments(ce,nargs,isTuple,captures.map!(c=>c[0].name.id).array)) failed=true;
+			calls(le);
+			found=true;
+			return;
+		}
+		if(auto id=cast(Identifier)e){
+			if(id.id in active) failed=true;
+			return;
+		}
+		auto fd=cast(FunctionDef)e;
+		if(auto le=cast(LambdaExp)e) fd=le.fd;
+		if(fd){
+			foreach(p;fd.params) calls(p.dtype);
+			calls(fd.rret);
+			calls(fd.body_);
+			if(auto le=cast(LambdaExp)e) le.orig=fd.copy(); // (for copies)
+			return;
+		}
+		if(auto ce=cast(CompoundExp)e){ block(ce); return; }
+		if(auto fe=cast(ForExp)e){
+			if(auto r=fe.aggr.isRange){ calls(r.left); calls(r.step); calls(r.right); }
+			else if(auto c=fe.aggr.isContainer) calls(c.e);
+			calls(fe.bdy);
+			return;
+		}
+		foreach(c;e.components) calls(c);
+	}
+	bool named(LambdaExp le){ // (one that becomes a local function, whose classical results may have to be recomputed, see `classicalSlice`)
+		auto fd=le.loc.rep.ptr?analyzed.get(le.loc.rep.ptr,null):null;
+		return fd&&(lifted(le)||fd.ftype&&!fd.isSquare&&!fd.ftype.cod.isClassical()&&classicalPaths(fd.ftype.cod).length);
+	}
+	Expression[] withDefinitions(Expression[] statements){ // (with definitions of functions for such lambda expressions, e.g., `def g()⇒…; x:=g();` for `x:=(λ()⇒…)();`)
+		Expression[] r;
+		foreach(s;statements){
+			if(auto de=cast(DefineExp)s){
+				if(auto le=cast(LambdaExp)de.e2) if(cast(Identifier)de.e1&&named(le)){
+					r~=definition(de);
+					found=true;
+					continue;
+				}
+				if(auto ce=cast(CallExp)de.e2) if(auto le=cast(LambdaExp)unwrap(ce.e)) if(named(le)){
+					auto id=mk!Identifier(le.loc,freshName());
+					r~=definition(mk!DefineExp(le.loc,id,le));
+					ce.e=mk!Identifier(le.loc,id.id);
+					found=true;
+				}
+			}
+			r~=s;
+		}
+		return r;
+	}
+	Q!(Declaration,Expression)[] lifted(Expression e){ // (the captures that become parameters of a function or a lambda expression in the source, or `null`)
+		auto fd=e.loc.rep.ptr?analyzed.get(e.loc.rep.ptr,null):null;
+		auto captures=fd&&Id.s!"silq-join" !in fd.attributes?consumedCaptures(fd):null;
+		return captures.any!(c=>!cast(VarDecl)c[0])?null:captures;
+	}
+	static FunctionDef definition(DefineExp de){ // (`def f()⇒…;` for `f:=λ()⇒…;`)
+		auto id=cast(Identifier)de.e1;
+		auto le=id?cast(LambdaExp)de.e2:null;
+		if(!le) return null;
+		auto r=new FunctionDef(mk!Identifier(id.loc,id.id),le.fd.params,le.fd.isTuple,le.fd.rret,le.fd.body_);
+		r.copyIntrinsicFieldsFrom(le.fd);
+		r.loc=le.loc;
+		return r;
+	}
+	void block(CompoundExp ce){
+		auto outer=active.dup;
+		scope(exit) active=outer;
+		Expression[] r;
+		foreach(s;withDefinitions(ce.s)){
+			auto fd=cast(FunctionDef)s;
+			auto captures=fd?lifted(fd):null;
+			auto nargs=fd?fd.params.length:0,isTuple=fd&&fd.isTuple;
+			if(!captures.length||!addParameters(fd,captures)){
+				calls(s);
+				r~=s;
+				continue;
+			}
+			found=true;
+			Id[] names; // (of the values that the function captures here, for the calls after its definition)
+			foreach(c;captures){
+				names~=freshName();
+				r~=mk!DefineExp(fd.loc,mk!Identifier(fd.loc,names[$-1]),mk!Identifier(fd.loc,c[0].name.id));
+			}
+			active[fd.name.id]=Lifted(nargs,isTuple,captures.map!(c=>c[0].name.id).array);
+			calls(fd);
+			active[fd.name.id]=Lifted(nargs,isTuple,names);
+			r~=fd;
+		}
+		ce.s=r;
+	}
+	static CompoundExp source(FunctionDef fd,bool own){ // (of the body of the analyzed function `fd` with these functions, or `null` if there are none or this is not supported; `own`: with a copy of `fd` itself that takes the classical variables that it consumes, which the body calls)
+		if(!fd.origBody_||!fd.body_) return null;
+		LiftedFunctions l;
+		auto r=(fd.erpOrigBody_?fd.erpOrigBody_:fd.origBody_).copy(); // (before the elimination of early returns)
+		if(own){
+			auto captures=consumedCaptures(fd);
+			if(!captures.length||captures.any!(c=>!cast(VarDecl)c[0]||!c[1]||!c[1].isClassical())||fd.isSquare||fd.params.any!(p=>!p.name)) return null;
+			auto copy_=new FunctionDef(mk!Identifier(fd.loc,freshName()),fd.params.map!(p=>p.copy()).array,fd.isTuple,fd.rret?fd.rret.copy():null,r);
+			copy_.copyIntrinsicFieldsFrom(fd);
+			copy_.loc=fd.loc;
+			if(!addParameters(copy_,captures)) return null;
+			auto names=captures.map!(c=>c[0].name.id).array;
+			if(fd.name) l.active[fd.name.id]=Lifted(fd.params.length,fd.isTuple,names);
+			l.calls(r);
+			if(l.failed) return null;
+			void rename(Expression e){ // (its recursive calls)
+				if(!e) return;
+				if(auto id=cast(Identifier)e){ if(fd.name&&id.id==fd.name.id) id.id=copy_.name.id; return; }
+				auto nfd=cast(FunctionDef)e;
+				if(auto le=cast(LambdaExp)e) nfd=le.fd;
+				if(nfd){ foreach(p;nfd.params) rename(p.dtype); rename(nfd.rret); rename(nfd.body_); return; }
+				if(auto fe=cast(ForExp)e){
+					if(auto range=fe.aggr.isRange){ rename(range.left); rename(range.step); rename(range.right); }
+					else if(auto c=fe.aggr.isContainer) rename(c.e);
+				}
+				foreach(c;e.components) rename(c);
+			}
+			rename(r);
+			Expression arg=new TupleExp((fd.params.map!(p=>p.name.id).array~names).map!(delegate Expression(n){ auto id=mk!Identifier(fd.loc,n); return id; }).array);
+			arg.loc=fd.loc;
+			auto call=mk!CallExp(fd.loc,mk!Identifier(fd.loc,copy_.name.id),arg,false,false);
+			auto ret=mk!ReturnExp(fd.loc,call);
+			auto body_=new CompoundExp([cast(Expression)copy_,ret]);
+			body_.loc=fd.loc;
+			return body_;
+		}
+		visitAnalyzed(fd.body_,(Expression x){
+			auto le=cast(LambdaExp)x;
+			if(auto nfd=le?le.fd:cast(FunctionDef)x) if(x.loc.rep.ptr&&x.loc.rep.ptr !in l.analyzed) l.analyzed[x.loc.rep.ptr]=nfd;
+		});
+		l.block(r);
+		return l.found&&!l.failed?r:null;
+	}
+}
+private void visitAnalyzed(Expression e,scope void delegate(Expression) dg){ // (also in the functions that it defines and in the loops that lowered loops replace)
+	if(!e) return;
+	dg(e);
+	auto fd=cast(FunctionDef)e;
+	if(auto le=cast(LambdaExp)e) fd=le.fd;
+	if(fd) return visitAnalyzed(fd.body_,dg);
+	if(auto ce=cast(CompoundExp)e) if(ce.loweredFrom) visitAnalyzed(ce.loweredFrom,dg);
+	foreach(c;e.components) visitAnalyzed(c,dg);
+}
+private void visitFunctions(CompoundExp source,scope void delegate(FunctionDef) dg,scope void delegate(LambdaExp) after){ // (the definitions of functions in a source, those in the body of a function after the function, and the lambda expressions after their bodies)
+	void rec(Expression e){
+		if(!e) return;
+		if(auto fd=cast(FunctionDef)e){
+			dg(fd);
+			return rec(fd.body_);
+		}
+		if(auto le=cast(LambdaExp)e){
+			rec(le.fd.body_);
+			return after(le);
+		}
+		if(auto fe=cast(ForExp)e) return rec(fe.bdy);
+		foreach(c;e.components) rec(c);
+	}
+	rec(source);
+}
+private struct ComponentVariables{ // (the variables that hold tuples with classical and quantum components, as variables for the components, e.g., `(t₀,t₁):=(q,n+1); (p,k):=(t₀,t₁);` for `t:=(q,n+1); (p,k):=t;`: the reversal recomputes the classical components and receives the quantum ones)
+	static struct Shape{
+		Shape*[] components;
+		Id name; // (without components)
+	}
+	FunctionDef[const(char)*] analyzed; // (by location, also of lambda expressions)
+	Shape*[Id][FunctionDef] variables; // (`null` for variables that are not replaced)
+	bool[Id][FunctionDef] declared;
+	DefineExp[const(char)*] definitions; // (the analyzed definitions by such tuples, by location)
+	bool[const(char)*] forgets; // (the forgets of such tuples, by location)
+	bool found,failed;
+	static bool mixed(Expression type){ return type&&!cast(FunTy)type&&!type.isClassical()&&openedTuple(type)&&classicalPaths(type).length; }
+	static Shape* shapeOf(Expression type){
+		auto r=new Shape;
+		if(mixed(type)){
+			auto tt=openedTuple(type);
+			foreach(i;0..tt.length) r.components~=shapeOf(tt[i]);
+		}else r.name=freshName();
+		return r;
+	}
+	static bool matches(Shape* shape,Expression type){
+		if(!mixed(type)) return !shape.components.length;
+		auto tt=openedTuple(type);
+		return shape.components.length==tt.length&&iota(tt.length).all!(i=>matches(shape.components[i],tt[i]));
+	}
+	private static Expression[] components(Expression e){ // (of a tuple or vector expression)
+		if(auto tpl=cast(TupleExp)e) return tpl.e;
+		if(auto vec=cast(VectorExp)e) return vec.e;
+		return null;
+	}
+	void collect(FunctionDef fd){
+		Identifier[] whole; // (the variables that a statement forgets with a value whose components it does not state, e.g., `t` for `forget(t=f(x))`)
+		void forgotten(Expression var,Expression val){
+			static bool stated(Expression val,Expression type){
+				if(!mixed(type)) return true;
+				auto vs=components(val);
+				auto tt=openedTuple(type);
+				return vs.length==tt.length&&iota(tt.length).all!(i=>stated(vs[i],tt[i]));
+			}
+			if(auto id=cast(Identifier)var){ if(mixed(id.type)&&!stated(val,id.type)) whole~=id; return; }
+			auto ns=components(var),vs=components(val);
+			if(ns.length&&ns.length==vs.length) foreach(i,n;ns) forgotten(n,vs[i]);
+			else foreach(x;var.subexpressions) if(auto id=cast(Identifier)x) if(mixed(id.type)) whole~=id;
+		}
+		void variable(Declaration m,Id name,Expression type){
+			while(m.splitFrom) m=m.splitFrom;
+			auto f=m.scope_?m.scope_.getFunction():null;
+			if(!f||!type) return;
+			declared[f][name]=true;
+			auto p=f in variables?name in variables[f]:null;
+			if(!p) variables[f][name]=mixed(type)&&!isUnionWitness(m)&&!m.isConst?shapeOf(type):null;
+			else if(*p&&!matches(*p,type)) *p=null;
+		}
+		foreach(p;fd.params) if(p.name) variable(p,p.name.id,p.vtype);
+		visitAnalyzed(fd.body_,(Expression x){
+			auto le=cast(LambdaExp)x;
+			if(auto nfd=le?le.fd:cast(FunctionDef)x){
+				if(x.loc.rep.ptr&&x.loc.rep.ptr !in analyzed) analyzed[x.loc.rep.ptr]=nfd;
+				foreach(p;nfd.params) if(p.name) variable(p,p.name.id,p.vtype);
+			}
+			if(auto id=cast(Identifier)x) if(auto vd=cast(VarDecl)id.meaning) variable(vd,nameOf(id),id.type);
+			if(auto de=cast(DefineExp)x) if(de.loc.rep.ptr&&!de.isSwap&&mixed(de.e2.type)&&de.loc.rep.ptr !in definitions) definitions[de.loc.rep.ptr]=de;
+			if(auto fe=cast(ForgetExp)x) if(fe.val){
+				auto tae=fe.convertedValue?cast(TypeAnnotationExp)fe.val:null;
+				forgotten(fe.var,tae?tae.e:fe.val);
+				if(fe.loc.rep.ptr&&mixed(fe.var.type)) forgets[fe.loc.rep.ptr]=true;
+			}
+		});
+		void parameters(FunctionDef f){ // (not those that the function only takes apart, e.g., `t` for `(x,k):=t;`)
+			auto own=f in variables;
+			if(own) foreach(p;f.params) if(p.name&&p.name.id in *own&&(*own)[p.name.id]){
+				size_t uses=0;
+				bool opened=false;
+				visitAnalyzed(f.body_,(Expression x){
+					if(auto id=cast(Identifier)x) if(nameOf(id)==p.name.id) uses++;
+					if(auto de=cast(DefineExp)x) if(auto id=cast(Identifier)unwrap(de.e2)) if(nameOf(id)==p.name.id) opened|=takesApart(de.e1,p.vtype);
+				});
+				if(uses==1&&opened) (*own)[p.name.id]=null;
+			}
+		}
+		parameters(fd);
+		foreach(_,f;analyzed) parameters(f);
+		foreach(id;whole) if(auto m=id.meaning){
+			while(m.splitFrom) m=m.splitFrom;
+			auto f=m.scope_?m.scope_.getFunction():null;
+			if(auto own=f in variables) if(nameOf(id) in *own) (*own)[nameOf(id)]=null;
+		}
+	}
+	static bool takesApart(Expression pattern,Expression type){ // (a definition of variables for all components)
+		if(!mixed(type)) return !!cast(Identifier)pattern;
+		auto tpl=cast(TupleExp)pattern;
+		auto tt=openedTuple(type);
+		return tpl&&tpl.length==tt.length&&iota(tt.length).all!(i=>takesApart(tpl.e[i],tt[i]));
+	}
+	static Expression value(Shape* shape,Location loc){
+		if(!shape.components.length) return mk!Identifier(loc,shape.name);
+		return mk!TupleExp(loc,shape.components.map!(c=>value(c,loc)).array);
+	}
+	Shape* component(Expression e,Shape*[Id] env){ // (e.g., of `t[1]`)
+		if(auto id=cast(Identifier)e) return env.get(id.id,null);
+		auto idx=cast(IndexExp)e;
+		auto shape=idx?component(idx.e,env):null;
+		if(!shape||!shape.components.length) return null;
+		auto i=idx.a.asIntegerConstant();
+		return i&&0<=i.get()&&i.get()<shape.components.length?shape.components[cast(size_t)i.get().toLong()]:null;
+	}
+	Expression copied(Expression e,Shape*[Id] env){
+		Expression.CopyArgs cargs;
+		cargs.mapExp=(Expression x,ref Expression.CopyArgs args)=>replaced(x,env);
+		return e.copy(cargs);
+	}
+	Expression replaced(Expression x,Shape*[Id] env){
+		if(cast(Identifier)x||cast(IndexExp)x){
+			auto shape=component(x,env);
+			if(!shape) return null;
+			found=true;
+			return value(shape,x.loc);
+		}
+		if(auto fe=cast(FieldExp)x) if(fe.f.name=="length") if(auto shape=component(fe.e,env)) if(shape.components.length){
+			auto r=LiteralExp.makeInteger(shape.components.length);
+			r.loc=x.loc;
+			return r;
+		}
+		if(auto le=cast(LambdaExp)x){
+			auto r=new LambdaExp(definition(le.fd,le.loc,env));
+			r.loc=le.loc;
+			return r;
+		}
+		if(auto nfd=cast(FunctionDef)x) return definition(nfd,nfd.loc,env);
+		if(auto fe=cast(ForgetExp)x) if(fe.val){ // (component by component, e.g., `forget(t₀=q); forget(t₁=n+1);` for `forget(t=(q,n+1));`)
+			Expression[] parts;
+			bool separated=fe.loc.rep.ptr&&fe.loc.rep.ptr in forgets&&components(fe.var).length&&components(fe.var).length==components(fe.val).length;
+			auto each=separated;
+			void forget(Expression var,Expression val){ auto r=mk!ForgetExp(fe.loc,var,copied(val,env)); r.written=fe.written; parts~=r; }
+			void component(Shape* shape,Expression val){
+				if(!shape.components.length) return forget(mk!Identifier(fe.var.loc,shape.name),val);
+				auto vs=components(val);
+				if(vs.length!=shape.components.length){ failed=true; return; }
+				foreach(i,c;shape.components) component(c,vs[i]);
+			}
+			void rec(Expression var,Expression val){
+				if(auto id=cast(Identifier)var) if(auto shape=env.get(id.id,null)){ separated=true; return component(shape,val); }
+				auto ns=components(var),vs=components(val);
+				if(ns.length&&ns.length==vs.length&&(each||var.subexpressions.any!(y=>cast(Identifier)y&&env.get((cast(Identifier)y).id,null)))) foreach(i,n;ns) rec(n,vs[i]);
+				else forget(copied(var,env),val);
+			}
+			rec(fe.var,fe.val);
+			if(!separated) return null;
+			found=true;
+			return mk!CompoundExp(fe.loc,parts);
+		}
+		if(auto de=cast(DefineExp)x) if(auto ade=de.loc.rep.ptr?definitions.get(de.loc.rep.ptr,null):null) return defined(copied(de.e1,env),copied(de.e2,env),ade.e2,de.loc);
+		return null;
+	}
+	Expression defined(Expression lhs,Expression rhs,Expression analyzed,Location loc){ // (component by component, e.g., `(a,b,c):=(x,y,z);` for `((a,b),c):=((x,y),z);`, and `if c { x:=e; } else { x:=f; }` for `x:=if c then e else f;`; `analyzed`: the analyzed value, or `null`)
+		if(auto ite=cast(IteExp)rhs) if(auto aite=cast(IteExp)analyzed) if(ite.othw&&aite.othw&&ite.then.s.length==1&&ite.othw.s.length==1&&aite.cond.type&&aite.cond.type.isClassical()){
+			CompoundExp branch(CompoundExp b,CompoundExp ab){ return mk!CompoundExp(b.loc,[defined(lhs.copy(),b.s[0],ab.s.length==1?ab.s[0]:null,b.s[0].loc)]); }
+			found=true;
+			return mk!IteExp(ite.loc,ite.cond,branch(ite.then,aite.then),branch(ite.othw,aite.othw));
+		}
+		Expression[] hoisted; // (the calls whose results are arguments, e.g., `(t₀,t₁):=g(x); y:=f((t₀,t₁));` for `y:=f(g(x));`)
+		void hoist(ref Expression arg,Expression analyzed){
+			if(!mixed(analyzed.type)||!cast(CallExp)unwrap(arg)) return;
+			auto shape=shapeOf(analyzed.type);
+			hoisted~=defined(value(shape,arg.loc),arg,analyzed,arg.loc);
+			arg=value(shape,arg.loc);
+		}
+		if(auto ce=cast(CallExp)rhs) if(auto ace=analyzed?SeparatedResults.callOf(analyzed):null) if(auto ft=ce.isSquare?null:cast(FunTy)ace.e.type){
+			auto tpl=cast(TupleExp)ce.arg,atpl=cast(TupleExp)unwrap(ace.arg);
+			if(!ft.isTuple){ if(!ft.isConst[0]) hoist(ce.arg,ace.arg); }
+			else if(tpl&&atpl&&tpl.length==ft.nargs&&atpl.length==ft.nargs) foreach(i,ref arg;tpl.e) if(!ft.isConst[i]) hoist(arg,atpl.e[i]);
+		}
+		Expression[] redefined; // (of classical arguments, e.g., `(q,m):=f(q,k); k:=m;` for `(q,k):=f(q,k);`)
+		if(cast(CallExp)rhs&&analyzed&&mixed(analyzed.type)){
+			Expression renamed(Expression l,Expression type){
+				if(auto id=cast(Identifier)l) if(type.isClassical()&&rhs.freeIdentifiers.any!(x=>x.id==id.id)){
+					auto n=freshName();
+					redefined~=mk!DefineExp(loc,l,mk!Identifier(l.loc,n));
+					return mk!Identifier(l.loc,n);
+				}
+				auto tpl=cast(TupleExp)l;
+				auto tt=tpl?openedTuple(type):null;
+				if(!tt||tt.length!=tpl.length) return l;
+				return mk!TupleExp(l.loc,iota(tpl.length).map!(i=>renamed(tpl.e[i],tt[i])).array);
+			}
+			lhs=renamed(lhs,analyzed.type);
+		}
+		if(hoisted.length||redefined.length) found=true;
+		bool nested=false; // (tuples as components)
+		Expression[] ls,rs,pre;
+		void flat(Expression l,Expression r,bool outermost){
+			auto lt=cast(TupleExp)l;
+			auto rc=components(r);
+			if(lt&&rc.length&&lt.length==rc.length){
+				if(!outermost) nested=true;
+				foreach(i;0..lt.length) flat(lt.e[i],rc[i],false);
+				return;
+			}
+			if(lt&&!outermost&&lt.length) nested=true;
+			ls~=l;
+			rs~=r;
+		}
+		flat(lhs,rhs,true);
+		if(!nested||ls.length<2){
+			auto r=mk!DefineExp(loc,lhs,rhs);
+			if(!hoisted.length&&!redefined.length) return r;
+			return mk!CompoundExp(loc,hoisted~[cast(Expression)r]~redefined);
+		}
+		found=true;
+		if(ls.any!(l=>cast(TupleExp)l&&(cast(TupleExp)l).length)){ // (e.g., `(t₀,t₁):=g(x); t₂:=z; (a,b,c):=(t₀,t₁,t₂);` for `((a,b),c):=(g(x),z);`)
+			Expression[] nls,nrs;
+			foreach(i,l;ls){
+				Expression pattern(Expression l){
+					if(auto tpl=cast(TupleExp)l) return mk!TupleExp(l.loc,tpl.e.map!pattern.array);
+					auto n=freshName();
+					nls~=l;
+					nrs~=mk!Identifier(l.loc,n);
+					return mk!Identifier(l.loc,n);
+				}
+				auto p=pattern(l);
+				pre~=mk!DefineExp(rs[i].loc,p,rs[i]);
+			}
+			ls=nls, rs=nrs;
+		}
+		auto r=mk!DefineExp(loc,mk!TupleExp(lhs.loc,ls),mk!TupleExp(rhs.loc,rs));
+		if(!pre.length) return r;
+		return mk!CompoundExp(loc,pre~[cast(Expression)r]);
+	}
+	FunctionDef definition(FunctionDef fd,Location loc,Shape*[Id] env){
+		auto afd=loc.rep.ptr?analyzed.get(loc.rep.ptr,null):null;
+		if(!afd){ failed=true; return fd.copy(); }
+		Parameter[] params;
+		foreach(p;fd.params){
+			auto np=p.copy();
+			if(np.dtype) np.dtype=copied(p.dtype,env);
+			params~=np;
+		}
+		auto r=new FunctionDef(fd.name?fd.name.copy():null,params,fd.isTuple,fd.rret?copied(fd.rret,env):null,body_(fd.body_,afd,env));
+		r.copyIntrinsicFieldsFrom(fd);
+		r.loc=fd.loc;
+		return r;
+	}
+	CompoundExp body_(CompoundExp source,FunctionDef afd,Shape*[Id] env){
+		Shape*[Id] inner;
+		auto own=declared.get(afd,null);
+		foreach(n,s;env) if(n !in own) inner[n]=s;
+		foreach(n,s;variables.get(afd,null)) if(s) inner[n]=s;
+		Expression[] first;
+		foreach(p;afd.params) if(p.name) if(auto s=inner.get(p.name.id,null)) first~=mk!DefineExp(p.loc,value(s,p.loc),mk!Identifier(p.loc,p.name.id));
+		auto r=cast(CompoundExp)copied(source,inner);
+		r.s=first~r.s;
+		return r;
+	}
+	static CompoundExp source(FunctionDef fd){ // (of the body of the analyzed function `fd`, or `null` if there are no such variables)
+		import ast.looplowering:flattenStatementBlocks;
+		if(!fd.origBody_||!fd.body_) return null;
+		ComponentVariables r;
+		r.collect(fd);
+		if(!r.definitions.length&&!r.variables.byValue.any!(vs=>vs.byValue.any!(s=>!!s))) return null;
+		auto src=r.body_(flatSource(fd),fd,null);
+		src.s=flattenStatementBlocks(src.s);
+		return r.found&&!r.failed?src:null;
+	}
+}
+private SeparatedResults* separating; // (see `callProjection`)
+private struct SeparatedResults{ // (the classical results of the calls of local functions that also return quantum values, which other local functions compute from the classical arguments, e.g., `k':=g'(l); (q,k''):=g(q,l); forget(k''=k'); k:=k';` for `(q,k):=g(q,l);` with `def g'(l:!ℕ)⇒l+1;` for `def g(q:𝔹,l:!ℕ){ …; return (q,l+1); }`, see `classicalSlice` for functions at the top level: the reversal of the call receives these results, and it recomputes them without the quantum values)
+	FunctionDef fd;
+	FunctionDef[const(char)*] analyzed; // (the local functions, by location)
+	CallExp[const(char)*] calls; // (the analyzed calls of such functions, by the location of the definition that binds the results)
+	Id[FunctionDef] names; // (of the functions that compute the classical results)
+	FunctionDef[] work;
+	bool[FunctionDef] failed;
+	FunctionDef[FunctionDef] slices;
+	Q!(FunctionDef,CompoundExp)[] places; // (of the definitions of functions in the slices)
+	private static bool[Id] received; // (the variables for the results that such calls bind)
+	static bool mixed(FunctionDef fd){ // (a local function that returns classical and quantum values)
+		if(!fd||!fd.name||fd.isSquare||fd.isToplevelDeclaration()||!fd.ftype||!fd.body_||fd.isSemError()) return false;
+		auto cod=fd.ftype.cod;
+		return !cod.isClassical()&&classicalPaths(cod).length&&fd.ftype.annotation>=Annotation.mfree&&fd.ftype.captureAnnotation<=CaptureAnnotation.const_;
+	}
+	static FunctionDef callee(CallExp ce){
+		auto id=ce&&!ce.isSquare?cast(Identifier)unwrap(ce.e):null;
+		auto fd=id&&id.meaning?cast(FunctionDef)id.meaning.canonicalSource:null; // (also in blocks that have their own versions of a function, e.g., as a branch forgets it)
+		return mixed(fd)?fd:null;
+	}
+	static CallExp callOf(Expression e){ // (also of a closure that the call consumes, e.g., `let { t:=g(q); forget(g); } in t`)
+		e=unwrap(e);
+		if(auto le=cast(LetExp)e) if(auto id=cast(Identifier)unwrap(le.e)) foreach(s;le.s.s) if(auto de=cast(DefineExp)s) if(auto did=cast(Identifier)de.e1) if(did.id==id.id) return callOf(de.e2);
+		return cast(CallExp)e;
+	}
+	Id sliceName(FunctionDef g){
+		if(g in failed) return Id.init;
+		if(auto n=g in names) return *n;
+		names[g]=freshName();
+		work~=g;
+		return names[g];
+	}
+	void collect(){
+		visitAnalyzed(fd.body_,(Expression x){
+			if(auto nfd=cast(FunctionDef)x) if(nfd.loc.rep.ptr&&nfd.loc.rep.ptr !in analyzed) analyzed[nfd.loc.rep.ptr]=nfd;
+			auto de=cast(DefineExp)x;
+			auto ce=de&&de.loc.rep.ptr?callOf(de.e2):null;
+			auto g=callee(ce);
+			if(!g||g !is fd&&!isLocal(g)&&capturesLocal(g)) return; // (TODO: a function of an enclosing function that captures variables of that function)
+			bool done(Expression e){
+				e=unwrap(e);
+				if(auto tpl=cast(TupleExp)e) return tpl.e.all!done;
+				auto id=cast(Identifier)e;
+				return !id||!id.type||!id.type.isClassical()||id.id in received;
+			}
+			if(done(de.e1)&&!(cast(Identifier)unwrap(de.e1)&&!de.e1.type.isClassical())) return;
+			if(de.loc.rep.ptr !in calls) calls[de.loc.rep.ptr]=ce;
+		});
+	}
+	bool isLocal(FunctionDef g){ return fd.fscope_&&g.scope_&&g.scope_.isNestedIn(fd.fscope_); }
+	static bool capturesLocal(FunctionDef g){ return g.capturedDecls.any!(d=>d&&d !is g&&!d.isToplevelDeclaration()); }
+	static CompoundExp named(FunctionDef fd){ // (the source of the body of the analyzed function `fd` whose local functions with such calls return their classical results by name, without early returns, or `null` if they do)
+		if(!fd.origBody_||!fd.body_) return null;
+		SeparatedResults r;
+		r.fd=fd;
+		r.collect();
+		if(!r.calls.length) return null;
+		bool found=false;
+		auto source=fd.origBody_.copy();
+		visitFunctions(source,(FunctionDef nfd){
+			auto g=nfd.loc.rep.ptr?r.analyzed.get(nfd.loc.rep.ptr,null):null;
+			if(!g||!mixed(g)) return;
+			if(auto nbody=withoutEarlyReturns(g,null,true)){
+				nfd.body_=nbody;
+				found=true;
+			}
+		},(LambdaExp le){ le.orig=le.fd.copy(); }); // (for copies)
+		return found?source:null;
+	}
+	FunctionDef slice(FunctionDef g){ // (not analyzed)
+		auto ss=mergeCompound(g.body_.s);
+		auto ret=ss.length?cast(ReturnExp)ss[$-1]:null;
+		if(!ret||ss[0..$-1].any!(s=>!!mayReturn(s))||hasNestedBlock(g.body_.s)) return null;
+		return sliceDefinition(g,g.ftype.cod,ret,names[g]);
+	}
+	Expression[] separated(DefineExp de,CallExp ace,FunctionDef g){ // (`ace`: the analyzed call, or `null` if this is not supported)
+		auto ce=cast(CallExp)unwrap(de.e2);
+		if(!ce) return null;
+		auto loc=de.loc;
+		Expression variable(Id n){ return mk!Identifier(loc,n); }
+		Expression define(Expression l,Expression r){ return mk!DefineExp(loc,l,r); }
+		Expression[] r,args;
+		auto tpl=cast(TupleExp)unwrap(ce.arg),atpl=cast(TupleExp)unwrap(ace.arg);
+		if(g.isTuple&&(!tpl||!atpl||tpl.length!=g.params.length||atpl.length!=tpl.length)) return null;
+		foreach(input;classicalInputs(g)){
+			auto a=atPath(g.isTuple?tpl.e[input[0]]:ce.arg,input[1]),aa=atPath(g.isTuple?atpl.e[input[0]]:ace.arg,input[1]);
+			if(!a||!aa||aa.subexpressions.any!(x=>x.type&&!x.type.isClassical())) return null; // (see `callProjection`)
+			if(a.subexpressions.any!(x=>!!cast(CallExp)x)){ // (evaluated once)
+				auto n=freshName();
+				r~=define(variable(n),a);
+				auto id=variable(n);
+				if(input[1].length) (cast(TupleExp)unwrap(atPath(g.isTuple?tpl.e[input[0]]:ce.arg,input[1][0..$-1]))).e[input[1][$-1]]=id;
+				else if(g.isTuple) tpl.e[input[0]]=id;
+				else ce.arg=id;
+				a=id;
+			}
+			args~=a.copy();
+		}
+		Expression[] computed;
+		Expression[] bind(Expression type,Expression p,ref Expression value,Expression result){ // (the statements for `p:=result`; `p`: the pattern of the definition or a part of it, or `null` for one whose value `value` becomes; `null` if this is not supported)
+			auto tt=openedTuple(type);
+			auto pt=p?cast(TupleExp)p:null;
+			if(!tt||(pt?pt.length!=tt.length:p&&!cast(Identifier)p)) return null;
+			Expression[] ps,vs,checks,nested,definitions;
+			foreach(i;0..tt.length){
+				auto c=pt?pt.e[i]:null;
+				Expression v=null;
+				if(tt[i].isClassical()){
+					auto k=freshName(),n=freshName();
+					received[n]=true;
+					computed~=variable(k);
+					checks~=mk!ForgetExp(loc,variable(n),variable(k));
+					if(c) definitions~=define(c,variable(k));
+					v=variable(k);
+					ps~=variable(n);
+				}else if(classicalPaths(tt[i]).length){ // (which the analysis would define from a temporary)
+					auto n=freshName();
+					auto r=bind(tt[i],c,v,variable(n));
+					if(!r) return null;
+					nested~=r;
+					ps~=variable(n);
+				}else if(c) ps~=c;
+				else{
+					auto n=freshName();
+					v=variable(n);
+					ps~=variable(n);
+				}
+				vs~=v;
+			}
+			if(!pt){
+				value=mk!TupleExp(loc,vs);
+				if(p) definitions~=define(p,value);
+			}
+			auto r=mk!DefineExp(loc,mk!TupleExp(loc,ps),result);
+			return [cast(Expression)r]~checks~nested~definitions;
+		}
+		Expression value;
+		auto bound=bind(g.ftype.cod,de.e1,value,de.e2);
+		if(!bound) return null;
+		return r~define(tupleIfMany(computed,loc),mk!CallExp(loc,variable(names[g]),tupleIfMany(args,loc),false,false))~bound;
+	}
+	void rewrite(Expression e){ // (the source `e`)
+		if(!e) return;
+		if(auto ce=cast(CompoundExp)e){
+			Expression[] r;
+			foreach(s;ce.s){
+				rewrite(s);
+				if(auto nfd=cast(FunctionDef)s) if(auto g=nfd.loc.rep.ptr?analyzed.get(nfd.loc.rep.ptr,null):null) if(auto l=slices.get(g,null)) r~=l;
+				auto de=cast(DefineExp)s;
+				auto ace=de&&de.loc.rep.ptr?calls.get(de.loc.rep.ptr,null):null;
+				auto g=callee(ace);
+				if(g&&g in slices) if(auto n=separated(de,ace,g)){ r~=n; continue; }
+				r~=s;
+			}
+			ce.s=r;
+			return;
+		}
+		if(auto nfd=cast(FunctionDef)e) return rewrite(nfd.body_);
+		if(auto le=cast(LambdaExp)e){
+			rewrite(le.fd.body_);
+			le.orig=le.fd.copy(); // (for copies)
+			return;
+		}
+		if(auto fe=cast(ForExp)e) return rewrite(fe.bdy);
+		if(auto we=cast(WithExp)e) return rewrite(we.bdy); // (the reversal keeps the transformation)
+		foreach(c;e.components) rewrite(c);
+	}
+	static CompoundExp source(FunctionDef fd){ // (of the body of the analyzed function `fd` with these functions, or `null` if there are no such calls or this is not supported)
+		if(!fd.origBody_||!fd.body_) return null;
+		SeparatedResults r;
+		r.fd=fd;
+		r.collect();
+		if(!r.calls.length) return null;
+		auto outer=separating;
+		separating=&r;
+		scope(exit) separating=outer;
+		for(;;){
+			r.names=null; r.work=null; r.slices=null; r.places=null;
+			foreach(_,ce;r.calls) r.sliceName(callee(ce));
+			bool ok=true;
+			while(ok&&r.work.length){
+				auto g=r.work[0];
+				r.work=r.work[1..$];
+				if(auto l=r.slice(g)) r.slices[g]=l;
+				else{ r.failed[g]=true; ok=false; }
+			}
+			if(ok) break;
+		}
+		if(!r.slices.length) return null;
+		foreach(p;r.places) if(auto l=r.slices.get(p[0],null)) p[1].s~=l.copy();
+		auto src=flatSource(fd);
+		r.rewrite(src);
+		Expression[] first; // (of the function itself or of functions outside of it)
+		foreach(g,l;r.slices) if(!r.isLocal(g)) first~=l;
+		src.s=first~src.s;
+		return src;
+	}
+}
+}
 static if(language==silq)
 private Expression[] returningStatements(Expression[] s){ // (with the statements of nested blocks that return, e.g., of a lowered loop, whose function contains the code after the loop)
 	import ast.looplowering:containsReturn;
@@ -1618,19 +2382,24 @@ private Expression[] returningStatements(Expression[] s){ // (with the statement
 	return r;
 }
 static if(language==silq)
-private CompoundExp withoutEarlyReturns(FunctionDef fd,CompoundExp body_=null){ // (the source `body_` of the body of the analyzed function `fd` with a single `return` at its end, or `null` if it has no other ones or they are within loops, e.g., `if n==0 { r:=q; } else { …; r:=e; } return r;` for `if n==0 { return q; } …; return e;`)
+private CompoundExp withoutEarlyReturns(FunctionDef fd,CompoundExp body_=null,bool named=false){ // (`named`: also if there are no other ones, but the function returns classical and quantum values that are not the components of a tuple expression, e.g., `(r,s):=g(q); return (r,s);` for `return g(q);`; the source `body_` of the body of the analyzed function `fd` with a single `return` at its end, or `null` if it has no other ones or they are within loops, e.g., `if n==0 { r:=q; } else { …; r:=e; } return r;` for `if n==0 { return q; } …; return e;`)
 	import ast.looplowering:containsReturn,visitStm;
 	if(!body_) body_=fd.origBody_;
 	if(!body_) return null;
 	auto stms=body_.s;
-	if(!stms.length||!stms[0..$-1].any!containsReturn&&(cast(ReturnExp)stms[$-1]||!containsReturn(stms[$-1]))) return null;
+	if(!stms.length) return null;
+	auto types=fd.ftype&&!fd.ftype.cod.isClassical()&&classicalPaths(fd.ftype.cod).length?openedTuple(fd.ftype.cod):null; // (of the components of the results)
+	if(!stms[0..$-1].any!containsReturn&&(cast(ReturnExp)stms[$-1]||!containsReturn(stms[$-1]))){
+		auto ret=cast(ReturnExp)stms[$-1];
+		if(!named||!types||!ret||cast(TupleExp)ret.e) return null; // TODO: nested tuples
+	}
 	Id[] results; // (one for each component if all of them return tuples, as classical and quantum components are reversed in different ways)
 	size_t length=size_t.max;
 	visitStm(body_,(Expression x){
 		auto ret=cast(ReturnExp)x;
 		if(!ret) return;
 		auto tpl=cast(TupleExp)ret.e;
-		auto n=tpl&&tpl.length?tpl.length:0;
+		auto n=tpl&&tpl.length?tpl.length:types&&!tpl?types.length:0;
 		length=length==size_t.max||length==n?n:0;
 	});
 	bool tuple=length&&length!=size_t.max;
@@ -1644,6 +2413,7 @@ private CompoundExp withoutEarlyReturns(FunctionDef fd,CompoundExp body_=null){ 
 		});
 	}
 	Expression[] define(Expression e,Location loc){
+		if(tuple&&!cast(TupleExp)e) return [mk!DefineExp(loc,mk!TupleExp(loc,results.map!(delegate Expression(n)=>mk!Identifier(loc,n)).array),e)]; // (e.g., a call)
 		if(tuple) return iota(length).map!(delegate Expression(i)=>mk!DefineExp(loc,mk!Identifier(loc,results[i]),(cast(TupleExp)e).e[i])).array;
 		if(fd.rret) e=mk!TypeAnnotationExp(loc,e,fd.rret.copy(),TypeAnnotationType.annotation);
 		return [mk!DefineExp(loc,mk!Identifier(loc,results[0]),e)];
@@ -1800,9 +2570,34 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 		import ast.looplowering:containsReturn,hasReturningLoop;
 		auto returnsInLoop=fd.body_&&fd.origBody_&&hasReturningLoop(fd.origBody_); // (early returns become those of recursive functions, whose reversals are supported)
 	}else enum returnsInLoop=false;
-	if(returnsInLoop||astopt.removeLoops&&fd.body_&&fd.origBody_&&hasLoop(fd.origBody_)) analyzeAgain(fd.origBody_.copy());
+	static if(language==silq){
+		for(int i=0;i<8;i++) if(auto source=LiftedFunctions.source(bfd,!i)){ // (first the function itself, then the functions in it, also those that capture lifted ones)
+			auto before=bfd;
+			{
+				sc.handler.suppress++;
+				scope(exit) sc.handler.suppress--;
+				analyzeAgain(source);
+			}
+			if(bfd is before) break;
+		}else if(i) break;
+		foreach(c;consumedCaptures(bfd)) if(c[1]&&c[1].isClassical()&&fd.body_){ // (the reversal would start from the value that the function captures, not from the changed one)
+			sc.error(format("reversal of function that changes the captured variable `%s` not supported yet",c[0].name),fd.loc);
+			enforce(0,text("errors while reversing function"));
+		}
+	}
+	if(returnsInLoop||astopt.removeLoops&&bfd.body_&&bfd.origBody_&&hasLoop(bfd.origBody_)) analyzeAgain(bfd.origBody_.copy());
 	static if(language==silq) if(returnsInLoop&&bfd !is fd) bfd.body_.s=returningStatements(bfd.body_.s);
 	static if(language==silq) if(auto source=withoutEarlyReturns(bfd,returnsInLoop&&bfd !is fd&&hasReturningLoop(bfd.origBody_)?bfd.body_:null)){ // (also those before or after a lowered loop with returns, or in branches with such loops)
+		sc.handler.suppress++;
+		scope(exit) sc.handler.suppress--;
+		analyzeAgain(source);
+	}
+	static if(language==silq) foreach(prepare;classicalResultPreparations) if(auto source=prepare(bfd)){
+		sc.handler.suppress++;
+		scope(exit) sc.handler.suppress--;
+		analyzeAgain(source);
+	}
+	static if(language==silq) if(auto source=copiedParameters(bfd)){
 		sc.handler.suppress++;
 		scope(exit) sc.handler.suppress--;
 		analyzeAgain(source);
@@ -2040,7 +2835,8 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 		bool retDefNecessary=!(isEmptyTupleTy(r.returnType)&&cast(TupleExp)ret.e||retDefReplaced);
 		static if(language==silq) auto retForgets=uncomputationOf(ret.uncomputation,ret.forgottenVars,ret.loc); // (forgotten after the return value)
 		else Expression[] retForgets=[];
-		auto retDef=retDefNecessary?lowerDefine!flags(ret.e,retRhs,ret.loc,result.fscope_,unchecked,noImplicitDup):null;
+		static if(language==silq) auto retDef=retDefNecessary?receivedResult(ret.e,retRhs,ret.loc,result.fscope_,unchecked,noImplicitDup):null;
+		else auto retDef=retDefNecessary?lowerDefine!flags(ret.e,retRhs,ret.loc,result.fscope_,unchecked,noImplicitDup):null;
 		auto movedNames=r.movedIndices.map!(i=>fd.params[i].name.name).array;
 		Expression[] movedTypes;
 		if(r.movedTuple){
@@ -2067,7 +2863,7 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 		CompoundExp reversal(Expression[] stmts){ // (`null` if it is not supported)
 		copied=excludedCopied=null;
 		static if(language==silq) foreach(i;r.constIndices) if(auto p=fd.params[i].name) if(!fd.params[i].isConst){
-			if(stmts.any!(s=>s.subexpressions.any!(x=>cast(DefineExp)x&&definedNames(x).canFind(p.id)&&!changedNames(x).canFind(p.id)))) continue; // (another variable of the same name)
+			if(stmts.any!(s=>!changedNames(s).canFind(p.id)&&s.subexpressions.any!(x=>cast(DefineExp)x&&definedNames(x).canFind(p.id)&&!changedNames(x).canFind(p.id)&&!movedIntoItself(x,p.id)))) continue; // (another variable of the same name, unlike, e.g., `m` in `if c { l:=m; …; m:=l; }` or in `if c { (y,m):=(H(y),m); }`)
 			if(given.canFind(p.id)||stmts.any!(s=>changedNames(s).canFind(p.id))) copied~=p.id;
 		}
 		auto nerrors=sc.handler.nerrors;
@@ -2126,7 +2922,9 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 		stderr.writeln("-reverse→");
 		stderr.writeln(result);
 	}
+	static if(language==silq) result.reverses=fd;
 	result=functionDefSemantic(result,sc);
+	static if(language==silq) result.reverses=null;
 	static if(language==silq) foreach(rc;renamedCaptures){ // (the reversed function and the code of the function that the run continues refer to them by these names, under which the contexts of the closures hold them: they leave the symbol tables again, as when the run reverses the function, the version under the earlier name had left its scope)
 		auto decl=rc[0],scope_=decl.scope_;
 		if(!scope_||scope_.rnsymtab.get(decl.getId,null) !is decl) continue;
@@ -2143,6 +2941,24 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 	if(equal(fd.ftype.isConst,only(true,false))) result.reversed=fd; // TODO: fix condition
 	fd.reversed=result;
 	return result;
+}
+
+static if(language==silq)
+bool reportMissingInReversal(Identifier id,Scope sc){ // (reports that the reversal of a function needs a value that it does not receive and cannot recompute, e.g., `k` for `def f(t:𝔹×!ℕ)mfree{ (x,k):=t; return (x,k+1); }`; `false` if `id` is not used in a reversal)
+	FunctionDef fd=null;
+	for(auto f=sc.getFunction();f&&!fd;f=f.scope_?f.scope_.getFunction():null) fd=f.reverses;
+	if(!fd) return false;
+	Identifier use=null; // (in the function)
+	visitAnalyzed(fd.body_,(Expression x){ if(auto xid=cast(Identifier)x) if(!use&&nameOf(xid)==id.id&&xid.type) use=xid; });
+	auto classical=!use||use.type.isClassical();
+	auto what=classical?"cannot recompute classical":"uses quantum";
+	auto temporary=id.isTemporary||id.name.startsWith("__");
+	auto variable=temporary?"value":format("variable `%s`",id.name);
+	sc.error(format("reversal of %s %s %s%s",fd.name?format("function `%s`",fd.name.name):"function",what,variable,classical?"":" where it is not available"),id.loc);
+	auto decl=use&&!temporary?use.meaning:null;
+	while(decl&&decl.splitFrom) decl=decl.splitFrom;
+	if(decl&&decl.name&&decl.name.loc.line&&decl.name.loc.rep !is id.loc.rep) sc.note("declared here",decl.name.loc);
+	return true;
 }
 
 enum ComputationClass{
@@ -3350,6 +4166,13 @@ private CompoundExp classicalPart(CompoundExp b,Scope sc,Id[] drop,Id[] vars,Exp
 	foreach_reverse(j,s;ss){
 		later[j]=defs;
 		if(auto fe=cast(ForgetExp)s) if(!fe.val) continue;
+		if(separating) if(auto nfd=cast(FunctionDef)s){ // (a function that computes with quantum values is only called in the parts that are left out, other than for its classical results, see `SeparatedResults`)
+			auto ce=mk!CompoundExp(s.loc,(Expression[]).init);
+			if(nfd.ftype&&nfd.ftype.cod.isClassical()&&nfd.params.all!(p=>p.vtype&&p.vtype.isClassical())) ce.s~=recomputation(s,sc,vars,later[j]);
+			separating.places~=q(nfd,ce);
+			parts[j]=ce;
+			continue;
+		}
 		auto changes=changedNames(s);
 		auto changesDropped=changes.any!(n=>drop.canFind(n));
 		skipped[j]=skip.length&&!changes.length&&definedNames(s).length&&definedNames(s).all!(n=>skip.canFind(n));
@@ -3359,7 +4182,7 @@ private CompoundExp classicalPart(CompoundExp b,Scope sc,Id[] drop,Id[] vars,Exp
 				if(readsDropped(s)) omitted[j]=true;
 				else parts[j]=recomputation(s,sc,vars,later[j]);
 			}else if(auto p=projection(s,sc,drop,vars,received,later[j])) parts[j]=p;
-			else if(changes.length) omitted[j]=true; // (the values that it changes would not be recomputed)
+			else if(changes.length||cast(DefineExp)s&&definedIdentifiers(s).any!(id=>id.type&&id.type.isClassical())) omitted[j]=true; // (the values that it changes or defines would not be recomputed, e.g., `b` for `(a,b):=(x,m);` without the changes of `m`)
 			if(parts[j]&&withoutEffect(parts[j])) parts[j]=null; // (e.g., `if u==3 { }` for `if u==3 { x[2]:=X(x[2]); }`, which then does not need `u`)
 			if(parts[j]){ // (variables of nested blocks with the names of variables from outside that the block consumes before, e.g., `m` for `forget(m); repeat 2 { n*=2; m:=n+2; }`: with other names, the classical part need not forget those from outside, see `later`)
 				auto escaping=definedNames(parts[j]);
@@ -3565,10 +4388,14 @@ Expression projection(Expression s,Scope sc,Id[] drop=null,Id[] inner=null,Id[] 
 }
 
 static if(language==silq){
+private ITupleTy openedTuple(Expression type){ // (the tuple type of the values of a type, also of a union, e.g., `𝔹×!ℕ^n` for `⋃[n:!ℕ]. 𝔹×!ℕ^n`, or `null`)
+	while(auto ut=cast(UnionTy)type) type=ut.cod;
+	return type.isTupleTy();
+}
 private size_t[][] classicalPaths(Expression type){ // (the classical components of values of type `type` that are not parts of larger classical components, e.g., `[[1]]` for `𝔹^4 × !ℕ`)
 	if(type.isClassical()) return [[]];
 	size_t[][] r;
-	if(auto tt=type.isTupleTy()) foreach(i;0..tt.length) foreach(p;classicalPaths(tt[i])) r~=[i]~p;
+	if(auto tt=openedTuple(type)) foreach(i;0..tt.length) foreach(p;classicalPaths(tt[i])) r~=[i]~p;
 	return r;
 }
 private Expression atPath(Expression e,size_t[] path){ // (the component of a tuple expression, see `classicalPaths`)
@@ -3584,6 +4411,77 @@ private Expression tupleIfMany(Expression[] es,Location loc){ // (not analyzed, 
 	auto tpl=mk!TupleExp(loc,es);
 	return tpl;
 }
+private bool hasNestedBlock(Expression[] s){ // (blocks with scopes of their own, which `mergeCompound` does not merge, e.g., the rest of a body that returns early in a quantum branch, which the analysis continues in a block: such a body has no classical slice, as it returns early)
+	foreach(e;s){
+		if(auto ce=cast(CompoundExp)e){
+			if(ce.loweredFrom) continue;
+			if(ce.blscope_||hasNestedBlock(ce.s)) return true;
+		}else if(auto ce=cast(CommaExp)e){
+			if(hasNestedBlock([ce.e1,ce.e2])) return true;
+		}else if(auto ite=cast(IteExp)e){
+			if(ite.then&&hasNestedBlock(ite.then.s)||ite.othw&&hasNestedBlock(ite.othw.s)) return true;
+		}
+	}
+	return false;
+}
+private Q!(size_t,size_t[])[] classicalInputs(FunctionDef fd){ // (the parameters of the slice of a function: its classical parameters and the classical components of its `moved` ones, by the index of the parameter and as in `classicalPaths`)
+	Q!(size_t,size_t[])[] r;
+	foreach(i,p;fd.params) if(p.vtype){
+		if(p.vtype.isClassical()) r~=q(i,(size_t[]).init);
+		else if(!p.isConst&&!cast(UnionTy)p.vtype) foreach(path;classicalPaths(p.vtype)) r~=q(i,path);
+	}
+	return r;
+}
+private enum classicalResultPreparations=[&ComponentVariables.source,&SeparatedResults.named,&ComponentVariables.source,&SeparatedResults.source]; // (of a function whose reversal recomputes classical results of calls: sources of its body in terms of simpler statements, each made from the analyzed function with the one before)
+private FunctionDef sliceDefinition(FunctionDef fd,Expression cod,ReturnExp ret,Id name,scope void delegate(FunctionDef) use=null){ // (a function called `name` that computes the classical components of the value of type `cod` that the analyzed function `fd` returns at its end, or `null`, see `classicalSlice`; not analyzed; `use`: called before the calls in the body are considered)
+	Expression[] results;
+	foreach(p;classicalPaths(cod)){
+		auto r=atPath(ret.e,p);
+		if(!r) return null;
+		results~=r;
+	}
+	if(!results.length) return null;
+	Parameter[] params;
+	auto rest=mergeCompound(fd.body_.s); // (without the definitions of the components of parameters)
+	foreach(input;classicalInputs(fd)){
+		auto p=fd.params[input[0]];
+		if(!p.dtype||!p.name) return null;
+		if(!input[1].length){
+			auto np=mk!Parameter(p.loc,p.isConst,p.name.copy(),p.dtype.copy());
+			params~=np;
+			continue;
+		}
+		Identifier component=null; // (e.g., `k` for `(x,k):=t;`)
+		foreach(s;mergeCompound(fd.body_.s)) if(auto de=cast(DefineExp)s) if(auto id=cast(Identifier)unwrap(de.e2)) if(id.meaning&&(id.meaning is p||id.meaning.isSplitFrom(p))){
+			auto l=atPath(de.e1,input[1]);
+			component=l?cast(Identifier)unwrap(l):null;
+			rest=rest.filter!(t=>t !is s).array;
+			break;
+		}
+		auto type=component?LiftedFunctions.parameterType(component.type):null;
+		if(!type) return null;
+		auto np=mk!Parameter(p.loc,false,mk!Identifier(component.loc,nameOf(component)),type);
+		params~=np;
+	}
+	auto id=new Identifier(name);
+	id.loc=fd.name?fd.name.loc:fd.loc;
+	auto body_=new CompoundExp([]);
+	body_.loc=fd.body_.loc;
+	auto slice=new FunctionDef(id,params,params.length!=1,null,body_);
+	slice.annotation=pure_;
+	slice.inferAnnotation=true;
+	slice.keepLoops=true; // (as `fd`)
+	slice.loc=fd.loc;
+	if(use) use(slice);
+	auto consuming=ConsumingReads(fd.body_.s); // (e.g., for `for i in 0..2 { l:=k; k:=l+1; }`, which changes `k`)
+	auto block=new CompoundExp(rest);
+	block.loc=fd.body_.loc;
+	auto part=classicalPart(block,fd.fscope_,[],[],tupleIfMany(results,ret.e.loc));
+	if(!part) return null;
+	auto nret=mk!ReturnExp(ret.loc,tupleIfMany(results.map!(r=>recomputation(r,fd.fscope_)).array,ret.e.loc));
+	body_.s=part.s~[cast(Expression)nret];
+	return slice;
+}
 /// a function that computes the classical components of the result of `fd` (see `classicalPaths`) from its classical parameters, without the quantum computations, e.g., `k+1` for `def g(xs:𝔹^4,const k:!ℕ)mfree{ xs[k]:=H(xs[k]); return (xs,k+1); }`; with it, the reversal of a call recomputes the classical results that the reversed call receives (see `callProjection`); `null` if the classical part of `fd` cannot be separated, e.g., if it reads a quantum parameter or returns early
 FunctionDef classicalSlice(FunctionDef fd){
 	if(fd.classicalSlice) return fd.classicalSlice is fd?null:fd.classicalSlice;
@@ -3594,64 +4492,29 @@ FunctionDef classicalSlice(FunctionDef fd){
 	handler.suppress++; // (the slice may not be valid, e.g., if its body reads a quantum parameter)
 	scope(exit) handler.suppress--;
 	auto bfd=fd;
-	auto source=astopt.removeLoops&&fd.origBody_&&hasLoop(fd.origBody_)?fd.origBody_.copy():null; // (as for `reverseFunction`)
-	static if(language==silq) if(auto explicit=withoutEarlyReturns(fd)) source=explicit;
-	if(source){
+	bool analyzeAgain(CompoundExp source){ // (as for `reverseFunction`)
 		auto src=new FunctionDef(null,fd.params.map!(p=>p.copy()).array,fd.isTuple,fd.rret?fd.rret.copy():null,source);
 		src.copyIntrinsicFieldsFrom(fd);
-		static if(language==silq) src.reversalSource=true;
-		else src.keepLoops=true;
+		src.reversalSource=true;
 		src.loc=fd.loc;
 		src.scope_=sc;
 		src=cast(FunctionDef)presemantic(src,sc);
 		if(src) src=functionDefSemantic(src,sc);
-		if(!src||!src.isSemCompleted()&&src.sstate!=SemState.passive) return null;
+		if(!src||!src.isSemCompleted()&&src.sstate!=SemState.passive) return false;
 		bfd=src;
+		return true;
 	}
-	static bool hasBlock(Expression[] s){ // (blocks with scopes of their own, which `mergeCompound` does not merge, e.g., the rest of a body that returns early in a quantum branch, which the analysis continues in a block: such a body has no classical slice, as it returns early)
-		foreach(e;s){
-			if(auto ce=cast(CompoundExp)e){
-				static if(language==silq) if(ce.loweredFrom) continue;
-				if(ce.blscope_||hasBlock(ce.s)) return true;
-			}else if(auto ce=cast(CommaExp)e){
-				if(hasBlock([ce.e1,ce.e2])) return true;
-			}else if(auto ite=cast(IteExp)e){
-				if(ite.then&&hasBlock(ite.then.s)||ite.othw&&hasBlock(ite.othw.s)) return true;
-			}
-		}
-		return false;
-	}
-	if(hasBlock(bfd.body_.s)) return null;
+	auto source=astopt.removeLoops&&fd.origBody_&&hasLoop(fd.origBody_)?fd.origBody_.copy():null;
+	if(auto explicit=withoutEarlyReturns(fd,null,true)) source=explicit;
+	if(source&&!analyzeAgain(source)) return null;
+	if(auto lifted=LiftedFunctions.source(bfd,false)) analyzeAgain(lifted);
+	foreach(prepare;classicalResultPreparations) if(auto prepared=prepare(bfd)) analyzeAgain(prepared);
+	if(hasNestedBlock(bfd.body_.s)) return null;
 	auto ss=mergeCompound(bfd.body_.s);
 	auto ret=ss.length?cast(ReturnExp)ss[$-1]:null;
 	if(!ret||ss[0..$-1].any!(s=>!!mayReturn(s))) return null;
-	Expression[] results;
-	foreach(p;classicalPaths(fd.ftype.cod)){
-		auto r=atPath(ret.e,p);
-		if(!r) return null;
-		results~=r;
-	}
-	if(!results.length) return null;
-	Parameter[] params;
-	foreach(p;bfd.params) if(p.vtype&&p.vtype.isClassical()){
-		if(!p.dtype) return null;
-		auto np=mk!Parameter(p.loc,p.isConst,p.name.copy(),p.dtype.copy());
-		params~=np;
-	}
-	auto name=new Identifier(freshName());
-	name.loc=fd.name?fd.name.loc:fd.loc;
-	auto body_=new CompoundExp([]);
-	body_.loc=bfd.body_.loc;
-	auto slice=new FunctionDef(name,params,params.length!=1,null,body_);
-	slice.annotation=pure_;
-	slice.inferAnnotation=true;
-	slice.keepLoops=true; // (as `bfd`)
-	slice.loc=fd.loc;
-	fd.classicalSlice=slice; // (for recursive calls)
-	auto part=classicalPart(bfd.body_,bfd.fscope_,[],[],tupleIfMany(results,ret.e.loc));
-	if(!part){ fd.classicalSlice=fd; return null; }
-	auto nret=mk!ReturnExp(ret.loc,tupleIfMany(results.map!(r=>recomputation(r,bfd.fscope_)).array,ret.e.loc));
-	body_.s=part.s~[cast(Expression)nret];
+	auto slice=sliceDefinition(bfd,fd.ftype.cod,ret,freshName(),(FunctionDef slice){ fd.classicalSlice=slice; }); // (for recursive calls)
+	if(!slice){ fd.classicalSlice=fd; return null; }
 	slice=cast(FunctionDef)presemantic(slice,sc);
 	if(slice) slice=functionDefSemantic(slice,sc);
 	if(!slice||!slice.isSemCompleted()&&slice.sstate!=SemState.passive){ fd.classicalSlice=fd; return null; }
@@ -3660,10 +4523,14 @@ FunctionDef classicalSlice(FunctionDef fd){
 }
 private Expression callProjection(DefineExp de,CallExp ce,Scope sc,Id[] drop,Id[] inner){ // (the classical results of a call, which the classical slice of the function recomputes, e.g., `c:=s(j)` for `(xs,c):=g(xs,j)`, see `classicalSlice`)
 	auto id=cast(Identifier)unwrap(ce.e);
-	auto fd=id?cast(FunctionDef)id.meaning:null;
+	auto fd=id&&id.meaning?cast(FunctionDef)id.meaning.canonicalSource:null;
 	if(!fd||ce.isSquare||!ce.type||ce.type.isClassical()) return null;
-	auto slice=classicalSlice(fd);
-	if(!slice) return null;
+	Id name=separating&&SeparatedResults.mixed(fd)?separating.sliceName(fd):Id.init;
+	if(!name){
+		auto slice=classicalSlice(fd);
+		if(!slice) return null;
+		name=slice.name.id;
+	}
 	Id[] results;
 	bool pattern(Expression e){
 		e=unwrap(e);
@@ -3680,14 +4547,14 @@ private Expression callProjection(DefineExp de,CallExp ce,Scope sc,Id[] drop,Id[
 	}
 	Expression[] args;
 	auto tpl=cast(TupleExp)ce.arg;
-	foreach(i,p;fd.params){
-		if(!p.vtype||!p.vtype.isClassical()) continue;
-		auto a=!fd.isTuple?ce.arg:tpl&&tpl.length==fd.params.length?tpl.e[i]:null;
+	foreach(input;classicalInputs(fd)){
+		auto a=!fd.isTuple?ce.arg:tpl&&tpl.length==fd.params.length?tpl.e[input[0]]:null;
+		if(a) a=atPath(a,input[1]);
 		if(!a||a.subexpressions.any!(x=>x.type&&!x.type.isClassical())) return null; // (the reversal does not see the quantum values before the call, e.g., `xs.length`)
-		if(chain(drop,results).any!(n=>mentionsVariable(a,n))) return null; // (e.g., a result that redefines a classical argument that the call consumes, whose reversal is not supported)
+		if(chain(drop,separating?null:results).any!(n=>mentionsVariable(a,n))) return null; // (e.g., a result that redefines a classical argument that the call consumes, whose reversal is not supported, while a slice only computes forward)
 		args~=recomputation(a,sc,inner);
 	}
-	auto fid=mk!Identifier(ce.e.loc,slice.name.id);
+	auto fid=mk!Identifier(ce.e.loc,name);
 	auto call=mk!CallExp(ce.loc,fid,tupleIfMany(args,ce.arg.loc),false,false);
 	return new DefineExp(tupleIfMany(lhs,de.e1.loc),call);
 }
@@ -4191,7 +5058,6 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 		return true;
 	}
 	MapSX!(Id,Id) current; // (during `value`: the copies of the needed versions of variables that the recomputation defines)
-	Id[] keep; // (during `value`: variables whose copies an enclosing `if` statement or loop still needs)
 	Id[] bound; // (during `value`: the variables of the enclosing loops that the recomputation evaluates again)
 	Expression renamedCopy(Expression e,Id[] renamed){
 		MapSX!(Id,Id) renames;
@@ -4232,7 +5098,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 					sl.replay~=c;
 				}
 				auto fresh=n.defines.filter!(m=>!n.reads.canFind(m)).array;
-				foreach(m;fresh) if(!keep.canFind(m)) current.remove(m);
+				foreach(m;fresh) current.remove(m);
 				sl.needed=sl.needed.filter!(m=>!fresh.canFind(m)).array;
 				add(sl.needed,renamed.filter!(m=>!fresh.canFind(m)).array);
 			}
@@ -4251,27 +5117,43 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 			return r;
 		}
 		auto changed=chain(sl.changed,names(s).writes).array; // (also by the statement, e.g., in the other branch or in later iterations)
-		auto outer=keep;
-		scope(exit) keep=outer;
+		auto end=current.dup; // (the names of the copies after the statement)
+		void enter(ref Slice bs,ref MapSX!(Id,Id) inner,Id[] before,ref MapSX!(Id,Id) outer,Location loc){ // (statements at the start of a branch or an iteration that defines a variable again, whose copy before it is needed under another name, or only by the other branch, e.g., `forget(t)` in `t:=dup(w); if x { forget(t); t:=0; }` for the value of `a` after `a:=dup(w); if x { a=0; }`)
+			foreach(m;before) if(auto o=outer.getPtr(m)){
+				if(!bs.needed.canFind(m)){
+					if(auto p=end.getPtr(m)) if(*p==*o) bs.replay~=mk!ForgetExp(loc,mk!Identifier(loc,*o),null);
+				}else if(auto p=inner.getPtr(m)) if(*p!=*o) bs.replay~=mk!DefineExp(loc,mk!Identifier(loc,*p),mk!Identifier(loc,*o));
+			}
+		}
 		if(auto ite=cast(IteExp)s){
-			keep=chain(outer,sl.needed).array; // (the variables that are needed after it keep their copies in both branches)
 			Id[] before;
-			CompoundExp[2] branches;
-			foreach(i,b;[ite.then,ite.othw]){
-				if(!b){ add(before,sl.needed); continue; }
+			CompoundExp[2] blocks=[ite.then,ite.othw],branches;
+			Slice[2] slices;
+			MapSX!(Id,Id)[2] inner; // (the names at the start of each branch)
+			foreach(i,b;blocks){
+				current=end.dup;
+				if(b&&divergesWithoutReturn(b)) continue;
+				slices[i]=Slice(sl.needed.dup,chain(sl.changed,b?forgottenNames(b):null).array,null);
+				if(b&&!sliceStatements(components(flatten(b.s)),slices[i])){ failed=true; return null; }
+				inner[i]=current.dup;
+				add(before,slices[i].needed);
+			}
+			MapSX!(Id,Id) start;
+			foreach(m;before) foreach(i;0..2) if(slices[i].needed.canFind(m)) if(auto p=inner[i].getPtr(m)){ // (the copy after the statement, if a path does not change it)
+				auto e=end.getPtr(m);
+				if(m !in start||e&&*e==*p) start[m]=*p;
+			}
+			foreach(i,b;blocks) if(b){
 				if(divergesWithoutReturn(b)){ // (no run reaches the forget through it, so its recomputation aborts, e.g., for the forget of `u` after `if c { assert(false); } else { u:=dup(x); }`)
 					auto no=LiteralExp.makeBoolean(false);
 					no.loc=b.loc;
 					branches[i]=body_([cast(Expression)mk!AssertExp(b.loc,no)],b.loc);
 					continue;
 				}
-				auto bs=Slice(sl.needed.dup,chain(sl.changed,forgottenNames(b)).array,null);
-				if(!sliceStatements(components(flatten(b.s)),bs)){ failed=true; return null; }
-				add(before,bs.needed);
-				branches[i]=body_(bs.replay,b.loc);
+				enter(slices[i],inner[i],before,start,b.loc);
+				branches[i]=body_(slices[i].replay,b.loc);
 			}
-			keep=outer;
-			foreach(m;sl.needed) if(!before.canFind(m)&&!keep.canFind(m)) current.remove(m); // (defined in both branches)
+			current=start;
 			auto cond=headerNames([ite.cond],changed);
 			auto res=mk!IteExp(ite.loc,renamedCopy(ite.cond,cond),branches[0],branches[1]);
 			sl.needed=before;
@@ -4279,6 +5161,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 			return res;
 		}
 		CompoundExp bdy;
+		Slice carriedSlice;
 		auto outerBound=bound;
 		scope(exit) bound=outerBound;
 		if(auto fe=cast(ForExp)s){
@@ -4288,19 +5171,22 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 		else return null;
 		auto carried=sl.needed.dup; // (the variables that the recomputation needs at the end of each iteration)
 		for(;;){ // (until the ones that it needs at the start of an iteration are among them)
-			auto saved=current.dup;
-			keep=chain(outer,carried).array;
+			current=end.dup;
+			foreach(m;carried) if(m !in current) current[m]=freshName();
+			auto outer=current.dup;
 			auto bs=Slice(carried.dup,changed.dup,null);
-			auto ok=sliceStatements(components(flatten(bdy.s)),bs);
-			current=saved;
-			if(!ok){ failed=true; return null; }
-			if(bs.needed.all!(m=>carried.canFind(m))) break;
+			if(!sliceStatements(components(flatten(bdy.s)),bs)){ failed=true; return null; }
+			if(bs.needed.all!(m=>carried.canFind(m))){
+				auto inner=current.dup;
+				end=outer; // (also of the variables that only the iterations need)
+				enter(bs,inner,carried,outer,bdy.loc);
+				current=outer;
+				carriedSlice=bs;
+				break;
+			}
 			add(carried,bs.needed);
 		}
-		auto bs=Slice(carried.dup,changed.dup,null);
-		sliceStatements(components(flatten(bdy.s)),bs);
-		keep=outer;
-		auto nbdy=body_(bs.replay,bdy.loc);
+		auto nbdy=body_(carriedSlice.replay,bdy.loc);
 		Expression res;
 		Id[] header;
 		if(auto fe=cast(ForExp)s){
@@ -4326,7 +5212,6 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 	Expression value(Identifier var,ForgetFrame* frame,Id[] changed){ // (of `var` at the forget, from the variables that are available there, or `null`; `changed`: variables that change between the statements of `frame` and the forget)
 		auto name=nameOf(var);
 		current.clear();
-		keep=[];
 		bound=[];
 		auto result=freshName();
 		current[name]=result;
@@ -4676,6 +5561,11 @@ private struct PreparedStatements{ // (replaces the loops over the components of
 			changed=true;
 			i=size_t.max;
 		}
+		for(size_t i=0;i<s.length;i++) if(auto ae=cast(AssignExp)s[i]) if(auto r=assigned(ae)){
+			s=s[0..i]~r~s[i+1..$];
+			changed=true;
+			i+=r.length-1;
+		}
 		if(!changed) return;
 		found=true;
 		ce.s=s;
@@ -4701,6 +5591,46 @@ private struct PreparedStatements{ // (replaces the loops over the components of
 			found=true;
 			b.s~=forgets;
 		}
+	}
+	private static Expression[] assigned(AssignExp ae){ // (an assignment to quantum variables as a definition after forgets of the versions that it replaces, e.g., `forget(a); a:=0;` for `a=0`, or `t:=a⊕1; forget(a); a:=move(t);` for `a=a⊕1`, or `null`: the reversal recomputes these versions)
+		if(ae.isSemError()||!ae.e2.type||ae.witnesses.length) return null;
+		Identifier[] vars;
+		static bool variables(Expression e,ref Identifier[] vars){
+			if(auto id=cast(Identifier)e){ vars~=id; return id.meaning&&id.type; }
+			if(auto tpl=cast(TupleExp)e) return tpl.e.all!(x=>variables(x,vars));
+			return false;
+		}
+		if(!variables(ae.e1,vars)||ae.e2.type.isClassical()&&vars.all!(v=>v.type.isClassical())) return null;
+		bool consumed(Identifier v){ return ae.e2.subexpressions.any!(x=>cast(Identifier)x&&nameOf(cast(Identifier)x)==nameOf(v)&&!(cast(Identifier)x).constLookup&&!(cast(Identifier)x).implicitDup); }
+		static Identifier variable(Id name,Declaration meaning,Expression type,Location loc){ // (that a definition defines or a statement consumes)
+			auto id=new Identifier(name);
+			id.meaning=meaning;
+			id.constLookup=false;
+			return analyzed(id,type,loc);
+		}
+		Expression[] forgets;
+		foreach(v;vars) if(!consumed(v)){
+			forgets~=makeForget(variable(nameOf(v),v.meaning,v.type,v.loc),null,ae.loc);
+		}
+		Expression renamed(Expression e){ // (the new versions)
+			if(auto tpl=cast(TupleExp)e){
+				auto r=new TupleExp(tpl.e.map!renamed.array);
+				return analyzed(r,r.e.all!(x=>!!x.type)?tupleTy(r.e.map!(x=>x.type).array):null,tpl.loc);
+			}
+			auto id=cast(Identifier)e;
+			auto repl=ae.replacements.find!(r=>r.new_&&r.new_.name&&r.new_.name.id==nameOf(id));
+			auto meaning=repl.length?repl[0].new_:null;
+			return variable(nameOf(id),meaning,meaning?typeForDecl(meaning):null,id.loc);
+		}
+		auto lhs=renamed(ae.e1);
+		if(!lhs.type) return null;
+		if(!forgets.length||!ae.e2.subexpressions.any!(x=>cast(Identifier)x&&vars.any!(v=>nameOf(v)==nameOf(cast(Identifier)x)))) return forgets~analyzed(new DefineExp(lhs,ae.e2),unit,ae.loc);
+		auto name=freshName();
+		auto decl=new VarDecl(new Identifier(name));
+		decl.vtype=ae.e2.type;
+		decl.loc=ae.loc;
+		Expression temporary(){ return variable(name,decl,ae.e2.type,ae.loc); }
+		return cast(Expression)analyzed(new DefineExp(temporary(),ae.e2),unit,ae.loc)~forgets~analyzed(new DefineExp(lhs,temporary()),unit,ae.loc);
 	}
 	private static ForExp loopOf(Expression e){
 		if(auto ce=cast(CompoundExp)e) return ce.loweredFrom?loopOf(ce.loweredFrom):null;
@@ -4969,6 +5899,7 @@ private struct ExpandedWiths{ // (replaces `with` statements whose bodies define
 	void restore(){
 		foreach_reverse(b;blocks) b[0].s=b[1];
 		blocks=null;
+		mentioned=typeof(mentioned).init;
 		updatedAs=null;
 		expanding=false;
 	}
@@ -4979,9 +5910,11 @@ private Expression[] separatedComponents(Expression s){ // (`a:=n+1; z:=dup(x);`
 	if(!de||de.isSwap||!de.isSemCompleted()||!cast(TupleExp)unwrap(de.e1)||!cast(TupleExp)unwrap(de.e2)) return [s];
 	static bool classicalValue(Expression e){ return !e.subexpressions.any!(x=>x.type&&!x.type.isClassical()); }
 	Expression[] clhs,crhs,lhs,rhs;
+	bool kept=false; // (classical variables that it only moves into their own new versions, e.g., `j` for `(x,j):=(H(x),j);`)
 	bool pair(Expression l,Expression r){
 		auto lt=cast(TupleExp)unwrap(l),rt=cast(TupleExp)unwrap(r);
 		if(lt&&rt&&lt.length==rt.length&&r.type==rt.type) return zip(lt.e,rt.e).all!(x=>pair(x[0],x[1]));
+		if(auto id=cast(Identifier)unwrap(l)) if(r.type&&r.type.isClassical()&&!singleValued(r.type)&&movedIntoItself(new DefineExp(l,r),nameOf(id))) return kept=true;
 		if(cast(Identifier)unwrap(l)&&classicalValue(r)&&!(r.type&&singleValued(r.type))){
 			clhs~=l;
 			crhs~=r;
@@ -4991,13 +5924,14 @@ private Expression[] separatedComponents(Expression s){ // (`a:=n+1; z:=dup(x);`
 		rhs~=r;
 		return !definedIdentifiers(new DefineExp(l,r)).any!(id=>id.type&&id.type.isClassical()&&!singleValued(id.type));
 	}
-	if(!pair(de.e1,de.e2)||!clhs.length||!lhs.length) return [s];
+	if(!pair(de.e1,de.e2)||!clhs.length&&!kept||!lhs.length) return [s];
 	Expression define(Expression[] l,Expression[] r){
 		auto res=mk!DefineExp(de.loc,tupleOf(l,de.e1.loc),tupleOf(r,de.e2.loc));
 		res.type=de.type;
 		res.setSemCompleted();
 		return res;
 	}
+	if(!clhs.length) return [define(lhs,rhs)];
 	auto classical=define(clhs,crhs),others=define(lhs,rhs);
 	static bool affects(Expression a,Expression b){ // (`b` reads a variable that `a` defines or consumes)
 		return definedNames(a).any!(n=>mentionsVariable(b,n))||a.subexpressions.any!((x){ auto id=cast(Identifier)x; return id&&(id.moved||!id.constLookup&&!id.implicitDup)&&mentionsVariable(b,nameOf(id)); });
@@ -6003,6 +6937,35 @@ private void keepOuterVersions(CompoundExp b,Id[] names,Scope sc){ // (the rever
 	if(old.length) b.s=copiesOf(b,old,null,b.loc,sc)~b.s;
 }
 
+static if(language==silq)
+private Expression checkedValues(Expression e,Id[] alive){ // (the right-hand side `e` of a definition, which reads the classical variables that the reversal recomputes, as for `m:=n;`: it checks the values that it receives for them, e.g., for `n` in `t:=(x,n);`)
+	static Expression inner(Expression e){ return cast(TypeAnnotationExp)e?inner((cast(TypeAnnotationExp)e).e):e; }
+	bool checked(Expression e){
+		e=inner(e);
+		if(auto tpl=cast(TupleExp)e) return tpl.e.any!checked;
+		auto id=cast(Identifier)e;
+		return id&&id.type&&id.type.isClassical()&&!id.implicitDup&&alive.canFind(nameOf(id));
+	}
+	Expression[] tuples(Expression e){ // (the value itself or the arguments of a call for parameters that also have quantum components, whose values the reversed call returns, e.g., `(x,n)` in `t:=f((x,n));`)
+		e=inner(e);
+		auto ce=cast(CallExp)e;
+		if(!ce) return cast(TupleExp)e?[e]:null;
+		auto ft=ce.isSquare?null:cast(FunTy)ce.e.type;
+		auto tpl=ft&&ft.isTuple?cast(TupleExp)inner(ce.arg):null;
+		if(!ft||(ft.isTuple?!tpl||tpl.length!=ft.nargs:ft.nargs!=1)) return null;
+		return iota(ft.nargs).filter!(i=>!ft.isConstForReverse[i]).map!(i=>inner(tpl?tpl.e[i]:ce.arg)).filter!(a=>!!cast(TupleExp)a).array;
+	}
+	if(!tuples(e).any!checked) return e;
+	Expression.CopyArgs cargs={preserveSemantic: true};
+	auto r=e.copy(cargs);
+	void read(Expression e){
+		e=inner(e);
+		if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) read(c);
+		else if(checked(e)) e.implicitDup=true;
+	}
+	foreach(t;tuples(r)) read(t);
+	return r;
+}
 Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicitDup,bool hoistClassical=false,bool defer=false,Id[] given=null,Id[] alive=null,Id[2][] old=null,NeedOld* needOld=null,bool merged=false,Id[] unused=null){ // (`unused`: variables that the statement defines and that the code after it does not use, see `unused` in `reverseStatements`; `old`: the copies of the versions of variables before the statement, on copies of which its reversal recomputes them; `needOld`: the variables whose versions before the statement its reversal would need, see `NeedOld`)
 	enum flags=LowerDefineFlags.createFresh|LowerDefineFlags.reverseMode;
 	if(!e) return e;
@@ -6196,7 +7159,8 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 			nrhs.loc=de.e1.loc;
 			nrhs.type=de.e2.type;
 		}
-		return lowerDefine!flags(de.e2,nrhs,de.loc,sc,unchecked,noImplicitDup,defer,old,needOld);
+		static if(language==silq) return lowerDefine!flags(noImplicitDup?de.e2:checkedValues(de.e2,alive),nrhs,de.loc,sc,unchecked,noImplicitDup,defer,old,needOld);
+		else return lowerDefine!flags(de.e2,nrhs,de.loc,sc,unchecked,noImplicitDup,defer,old,needOld);
 	}
 	if(auto ae=cast(AssignExp)e){
 		static if(language==silq) sc.error(unsupportedReversal(ae),ae.loc);
