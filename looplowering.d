@@ -99,7 +99,7 @@ void visitStm(Expression e,scope void delegate(Expression) dg){
 	}
 	foreach(c;e.components) visitStm(c,dg);
 }
-private void visitStmSkip(Expression e,scope bool delegate(Expression) dg){
+void visitStmSkip(Expression e,scope bool delegate(Expression) dg){
 	if(!e) return;
 	if(!dg(e)) return;
 	if(auto fd=cast(FunctionDef)e){

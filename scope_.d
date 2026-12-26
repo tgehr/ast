@@ -2379,9 +2379,28 @@ abstract class Scope{
 
 	bool isNestedIn(Scope rhs){ return rhs is this; }
 
-	void error(lazy string err, Location loc){handler.error(err,loc);}
-	void note(lazy string err, Location loc){handler.note(err,loc);}
-	void message(lazy string msg, Location loc){handler.message(msg,loc);}
+	static if(language==silq){
+		Q!(string,string)[] copyNames; // (the copies that the `with` statements in this scope use of variables from outside, with the names of the variables, see `ast.semantic_.copyChangedVariables`)
+		private string sourceNames(string msg){ // (the messages use the names of the source)
+			import std.string: indexOf;
+			import std.uni: isAlphaNum;
+			import std.range: front,back,empty;
+			for(auto s=this;s;s=s.parentScope()) foreach_reverse(c;s.copyNames){
+				string r;
+				for(ptrdiff_t i;(i=msg.indexOf(c[0]))!=-1;){
+					auto before=msg[0..i],after=msg[i+c[0].length..$];
+					auto part=!before.empty&&(isAlphaNum(before.back)||before.back=='_')||!after.empty&&(isAlphaNum(after.front)||after.front=='_'||after[0..1]=="'"); // (of another name)
+					r~=before~(part?c[0]:c[1]);
+					msg=after;
+				}
+				msg=r~msg;
+			}
+			return msg;
+		}
+	}else private static string sourceNames(string msg){ return msg; }
+	void error(lazy string err, Location loc){handler.error(sourceNames(err),loc);}
+	void note(lazy string err, Location loc){handler.note(sourceNames(err),loc);}
+	void message(lazy string msg, Location loc){handler.message(sourceNames(msg),loc);}
 
 	final bool close(T)(T loc)if(is(T==Scope)||is(T==ReturnExp)){
 		import ast.semantic_: unrealizable,typeConstBlocked;
@@ -2521,8 +2540,10 @@ abstract class Scope{
 			s=p;
 		}
 	}
+	static if(language==silq) int replacingComponents=0; // (the analysis is within the body of a replacement of components, e.g., the inverse of `y[0]:=if c then X(y[0]) else y[0];`, which has no scope of its own: the code after a conditional in it does not continue its branches after the replacement)
 	final bool returnInBodyBlocks(){ // (a `return` in the block of the function, or in branches and loop bodies within it, not, e.g., in a `with` transformation)
 		for(Scope s=this;;){
+			static if(language==silq) if(s.replacingComponents) return false;
 			auto bs=cast(BlockScope)s;
 			if(!bs) return false;
 			auto p=bs.parentScope();

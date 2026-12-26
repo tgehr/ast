@@ -2160,7 +2160,7 @@ class CallExp: Expression{
 		static if(language==silq) this.isClassical_=isClassical_;
 	}
 	override CallExp copyImpl(CopyArgs args){
-		static if(language==silq) bool reinfer=inferredArguments&&args.reinferArguments&&!args.preserveSemantic&&cast(CallExp)e&&(cast(CallExp)e).isSquare&&args.reinferArguments((cast(CallExp)e).arg);
+		static if(language==silq) bool reinfer=inferredArguments&&!args.preserveSemantic&&cast(CallExp)e&&(cast(CallExp)e).isSquare&&(args.reinferArguments&&args.reinferArguments((cast(CallExp)e).arg)||isDup()); // (always for `dup`, whose type only depends on its argument, e.g., for a copy of `r:=dup(m)` where `m` has another type)
 		else enum reinfer=false;
 		if((argumentsFirst||mergeWitnessArguments||reinfer)&&!args.preserveSemantic) if(auto sq=cast(CallExp)e) if(sq.isSquare){ // (the analysis of the copy infers the arguments again, after it opens the arguments, or with the witnesses of its own merges)
 			auto r=new CallExp(sq.e.copy(args),arg.copy(args),isSquare,isClassical_);
@@ -3644,7 +3644,7 @@ class ForExp: Expression{
 	override bool isTotal(){ return aggr.isTotal()&&bdy.isTotal(); }
 
 	bool noSplit=false;
-	static if(language==silq) Id container; // (the temporary from which each iteration of a loop over the components of a value takes the next one, see `ast.reverse.IndexedLoops`)
+	static if(language==silq) Id container; // (the temporary from which each iteration of a loop over the components of a value takes the next one, see `ast.reverse.PreparedStatements`)
 	// semantic information
 	BlockScope fescope_;
 	VarDecl loopVar;

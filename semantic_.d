@@ -2660,106 +2660,83 @@ bool redefineReplacedAggregates(Expression[] reads,Expression parent,Scope sc){ 
 }
 
 static if(language==silq)
-private void copyChangedVariables(WithExp with_,Scope sc){ // (the inverse of a transformation undoes its changes of classical variables one after the other or computes the variables again, see `ast.reverse.reverseTransformation`; where it cannot undo a change of a variable from outside, whose old value it does not have, the transformation and the body use a copy instead, e.g., `with { n':=dup(n); while n'<3 { n'+=1; } } do { f(n'); }` for `with { while n<3 { n+=1; } } do { f(n); }`)
-	import ast.looplowering:visitStm;
-	static void targets(Expression e,scope void delegate(Id) dg){ // (the variables that an assignment or a definition with this left-hand side changes or defines)
-		if(auto id=cast(Identifier)e) dg(id.id);
-		else if(auto tae=cast(TypeAnnotationExp)e) targets(tae.e,dg);
-		else if(auto idx=cast(IndexExp)e) targets(idx.e,dg);
-		else if(auto sl=cast(SliceExp)e) targets(sl.e,dg);
-		else if(auto ce=cast(CatExp)e){ targets(ce.e1,dg); targets(ce.e2,dg); }
-		else if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) targets(c,dg);
-		else if(auto vec=cast(VectorExp)e) foreach(c;vec.e) targets(c,dg);
+private void changeTargets(Expression e,scope void delegate(Id) dg){ // (the variables that an assignment or a definition with this left-hand side changes or defines)
+	if(auto id=cast(Identifier)e) dg(id.id);
+	else if(auto tae=cast(TypeAnnotationExp)e) changeTargets(tae.e,dg);
+	else if(auto idx=cast(IndexExp)e) changeTargets(idx.e,dg);
+	else if(auto sl=cast(SliceExp)e) changeTargets(sl.e,dg);
+	else if(auto ce=cast(CatExp)e){ changeTargets(ce.e1,dg); changeTargets(ce.e2,dg); }
+	else if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) changeTargets(c,dg);
+	else if(auto vec=cast(VectorExp)e) foreach(c;vec.e) changeTargets(c,dg);
+}
+static if(language==silq)
+private SetX!Id changedVariables(Expression e,Scope sc,bool restored=false){ // (not those from outside without a classical part; `restored`: also by the transformations of nested `with` statements, whose inverses undo it)
+	import ast.looplowering:visitStmSkip;
+	bool quantum(Id n){
+		auto decl=cast(VarDecl)sc.lookup(mk!Identifier(e.loc,n),false,true,Lookup.probing,null);
+		auto type=decl?typeForDecl(decl):null;
+		return type&&!hasClassicalComponent(type);
 	}
-	static bool rearranges(Expression e){ // (a definition with this right-hand side only moves values, e.g., `x:=[b,a];` after `(a,b):=x;`)
-		if(auto tpl=cast(TupleExp)e) return tpl.e.all!rearranges;
-		if(auto vec=cast(VectorExp)e) return vec.e.all!rearranges;
-		return cast(Identifier)e||cast(IndexExp)e;
+	SetX!Id r;
+	visitStmSkip(e,(Expression x){
+		Expression lhs=null;
+		if(auto de=cast(DefineExp)x) lhs=de.e1;
+		else if(auto ae=cast(AssignExp)x) lhs=ae.e1;
+		else if(isOpAssignExp(x)) lhs=(cast(ABinaryExp)x).e1;
+		if(lhs) changeTargets(lhs,(Id n){ if(!quantum(n)) r.insert(n); });
+		auto we=cast(WithExp)x;
+		if(!we||restored) return true;
+		foreach(n;changedBy(we,sc)) r.insert(n);
+		return false;
+	});
+	return r;
+}
+static if(language==silq)
+private SetX!Id changedBy(WithExp we,Scope sc){ // (the inverse writes changes in the body back, e.g., to `x` for `with { t:=x[1]; } do { t:=X(t); }`, or to `a` for `with { a+=b; } do { b+=1; }`)
+	import ast.looplowering:visitStmSkip;
+	auto r=changedVariables(we.bdy,sc);
+	for(bool again=true;again;){
+		again=false;
+		foreach(s;we.trans.s){
+			bool mentions=false;
+			walkIdentifiers(s,(Identifier id){ if(id.id in r) mentions=true; });
+			if(!mentions) continue;
+			auto writes=changedVariables(s,sc,true);
+			visitStmSkip(s,(Expression x){ if(auto de=cast(DefineExp)x) changeTargets(de.e2,(Id n){ writes.insert(n); }); return true; });
+			foreach(n;writes) if(n !in r){ r.insert(n); again=true; }
+		}
 	}
-	static bool moves(Expression e){ // (a definition with this right-hand side consumes the variables, e.g., `(a,b):=x;` before `x:=[b,a];`)
-		if(auto tpl=cast(TupleExp)e) return tpl.e.all!moves;
-		if(auto vec=cast(VectorExp)e) return vec.e.all!moves;
-		return !!cast(Identifier)e;
-	}
-	static SetX!Id changed(Expression e){
-		SetX!Id r;
-		visitStm(e,(Expression x){
-			Expression lhs=null;
-			if(auto de=cast(DefineExp)x) lhs=de.e1;
-			else if(auto ae=cast(AssignExp)x) lhs=ae.e1;
-			else if(isOpAssignExp(x)) lhs=(cast(ABinaryExp)x).e1;
-			if(lhs) targets(lhs,(Id n){ r.insert(n); });
+	return r;
+}
+static if(language==silq)
+private void copyChangedVariables(WithExp with_,Scope sc){ // (the transformation and the body use copies of the classical variables from outside that the transformation changes, e.g., `with { n':=dup(n); while n'<3 { n'+=1; } } do { f(n'); }` for `with { while n<3 { n+=1; } } do { f(n); }`: the inverse need not undo the changes, and the variables keep their versions, e.g., for the merge after `if q { with { n+=1; } do { … } }`; not if the statement changes their values)
+	import ast.looplowering:visitStmSkip;
+	bool erroneous(){ // (an undefined variable, e.g., `tqx` for `x:=tqx(x);`: the erroneous version that the definition gives the variable from outside replaces the other one for the rest of the statement, see `declareVariable`)
+		SetX!Id bound=changedVariables(with_.trans,sc,true);
+		foreach(x;with_.trans.subexpressions){
+			if(auto fd=cast(FunctionDef)x){ if(fd.name) bound.insert(fd.name.id); }
+			else if(auto fe=cast(ForExp)x) bound.insert(fe.var.id);
+		}
+		bool r=false;
+		visitStmSkip(with_.trans,(Expression x){
+			if(cast(LambdaExp)x||cast(LetExp)x) return false;
+			auto id=cast(Identifier)x;
+			if(id&&!id.meaning&&id.id !in bound&&isBuiltIn(id)==BuiltIn.none&&!sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null)) r=true;
+			return true;
 		});
 		return r;
 	}
-	static Expression moved(Expression e){ // (`x` for `move(x)`)
-		auto ce=cast(CallExp)e;
-		auto callee=ce&&!ce.isSquare?cast(Identifier)ce.e:null;
-		return callee&&callee.name=="move"?ce.arg:e;
-	}
-	bool undefinedCallee(CallExp ce){ // (which is an error, e.g., `tqx` for `x:=tqx(x);`)
-		auto callee=cast(Identifier)ce.e;
-		if(!callee||sc.lookup(mk!Identifier(callee.loc,callee.id),false,true,Lookup.probing,null)) return false;
-		foreach(x;with_.trans.subexpressions) if(auto fd=cast(FunctionDef)x) if(fd.name&&fd.name.id==callee.id) return false;
-		return !changed(with_.trans).any!(n=>n==callee.id);
-	}
-	SetX!Id copied,forgotten;
-	bool loops=false; // (the inverse of a `while` loop always computes the variables again)
-	void nested(Expression[] headers,Expression[] blocks){
-		SetX!Id read;
-		foreach(h;headers) visitStm(h,(Expression x){ if(auto id=cast(Identifier)x) read.insert(id.id); });
-		foreach(b;blocks) if(b){
-			foreach(n;changed(b)) if(n in read) copied.insert(n); // (e.g., `if n==0 { n+=1; }`)
-			visitStm(b,(Expression x){ if(auto de=cast(DefineExp)x) if(!rearranges(de.e2)) targets(de.e1,(Id n){ copied.insert(n); }); }); // (e.g., `if c { a:=n; n:=a+1; }`)
-			SetX!Id inBlock=changed(b);
-			bool copies(Id n){ // (a definition whose right-hand side is the variable `n` does not consume it, e.g., `a:=n; (n,m):=(m,n);`)
-				size_t reads=0,definitions=0;
-				visitStm(b,(Expression x){
-					if(auto id=cast(Identifier)x) reads+=id.id==n;
-					else if(auto de=cast(DefineExp)x) targets(de.e1,(Id m){ definitions+=m==n; });
-				});
-				return reads>definitions+1;
-			}
-			visitStm(b,(Expression x){ // (another variable gets a value that the inverse cannot compute from the version after the change, e.g., `if c { a:=x[0]; (x,z):=(z,x); y[a]:=H(y[a]); }`)
-				Expression lhs=null,rhs=null;
-				bool moved=false;
-				if(auto de=cast(DefineExp)x){ lhs=de.e1; rhs=de.e2; moved=moves(rhs); }
-				else if(isOpAssignExp(x)){ lhs=(cast(ABinaryExp)x).e1; rhs=(cast(ABinaryExp)x).e2; }
-				if(!lhs) return;
-				SetX!Id own;
-				targets(lhs,(Id n){ own.insert(n); });
-				visitStm(rhs,(Expression y){ if(auto id=cast(Identifier)y) if(id.id in inBlock&&id.id !in own&&(!moved||copies(id.id))) copied.insert(id.id); });
-			});
-		}
-	}
-	visitStm(with_.trans,(Expression x){
-		if(auto ae=cast(AssignExp)x) targets(ae.e1,(Id n){ copied.insert(n); });
-		else if(cast(WhileExp)x||cast(DoWhileExp)x) loops=true;
-		else if(auto ite=cast(IteExp)x) nested([ite.cond],[ite.then,ite.othw]);
-		else if(auto re=cast(RepeatExp)x) nested([re.num],[re.bdy]);
-		else if(auto fe=cast(ForExp)x){
-			Expression[] bounds;
-			fe.aggr.componentsImpl((Expression h){ bounds~=h; return 0; });
-			nested(bounds,[fe.bdy]);
-		}else if(auto iwe=cast(WithExp)x) nested([],[iwe.bdy]);
-		else if(auto fe=cast(ForgetExp)x) if(!fe.val) targets(fe.var,(Id n){ forgotten.insert(n); });
-		if(auto de=cast(DefineExp)x) if(auto ce=cast(CallExp)de.e2) if(!ce.isSquare&&!undefinedCallee(ce)) foreach(a;cast(TupleExp)ce.arg?(cast(TupleExp)ce.arg).e:[ce.arg]) targets(moved(a),(Id n){ forgotten.insert(n); }); // (the call can consume it, e.g., `n` for `(y,n):=f(y,n);`)
-	});
-	auto inTrans=changed(with_.trans),inBody=changed(with_.bdy);
-	foreach(n;forgotten) if(n in inTrans) copied.insert(n);
 	auto loc=with_.trans.loc;
 	Id[] outer; // (the classical variables from outside that the transformation changes)
-	bool needed=false;
-	foreach(n;inTrans){
+	foreach(n;changedVariables(with_.trans,sc,true)){
 		auto decl=sc.lookup(mk!Identifier(loc,n),false,true,Lookup.probing,null);
 		if(!cast(VarDecl)decl||cast(DeadDecl)decl||decl.isConst||decl.isSemError()||!decl.scope_||decl.scope_.getFunction() !is sc.getFunction()) continue;
 		auto type=typeForDecl(decl);
-		if(!type||!type.isClassical()) continue;
-		if(n in inBody) return; // (it has another value after the statement)
-		outer~=n;
-		if(loops||n in copied) needed=true;
+		if(type&&type.isClassical()) outer~=n;
 	}
-	if(!needed) return; // (otherwise, the inverse computes all of them again)
+	if(!outer.length||erroneous()) return;
+	auto written=changedBy(with_,sc);
+	if(outer.any!(n=>n in written)) return;
 	SetX!Id mentioned;
 	foreach(b;[with_.trans,with_.bdy]) walkIdentifiers(b,(Identifier id){ mentioned.insert(id.id); });
 	MapSX!(Id,Id) renames;
@@ -2768,6 +2745,7 @@ private void copyChangedVariables(WithExp with_,Scope sc){ // (the inverse of a 
 		auto name=n;
 		do name=name.apos; while(name in mentioned||!sc.canInsert(name));
 		renames[n]=name;
+		sc.copyNames~=q(name.str,n.str);
 		copies~=mk!DefineExp(loc,mk!Identifier(loc,name),mk!CallExp(loc,getDup(loc,sc),mk!Identifier(loc,n),false,false));
 	}
 	foreach(b;[with_.trans,with_.bdy]) walkIdentifiers(b,(Identifier id){ if(auto p=renames.getPtr(id.id)) id.id=*p; },true);
@@ -2917,7 +2895,9 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 	}
 	static if(language==silq)
 	if(haveWithTransReplacements) sc.withTransBody=sc;
+	static if(language==silq) if(with_.isIndices) sc.replacingComponents++;
 	with_.bdy=compoundExpSemantic(with_.bdy, sc, flags, blscope: !with_.isIndices);
+	static if(language==silq) if(with_.isIndices) sc.replacingComponents--;
 	static if(language==silq)
 	if(haveWithTransReplacements) sc.withTransBody=null;
 	if(with_.bdy.blscope_) sc.merge(false,with_.bdy.blscope_);
