@@ -3627,6 +3627,7 @@ class ForExp: Expression{
 	override ForExp copyImpl(CopyArgs args){
 		auto r=new ForExp(var?var.copy(args):null,pattern?pattern.copy(args):null,aggr.copy(args),bdy.copy(args));
 		r.noSplit=noSplit;
+		static if(language==silq) r.container=container;
 		if(args.preserveSemantic){
 			enforce(!fescope_&&!loopVar,"TODO");
 		}
@@ -3643,6 +3644,7 @@ class ForExp: Expression{
 	override bool isTotal(){ return aggr.isTotal()&&bdy.isTotal(); }
 
 	bool noSplit=false;
+	static if(language==silq) Id container; // (the temporary from which each iteration of a loop over the components of a value takes the next one, see `ast.reverse.IndexedLoops`)
 	// semantic information
 	BlockScope fescope_;
 	VarDecl loopVar;

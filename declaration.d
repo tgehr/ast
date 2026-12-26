@@ -631,6 +631,7 @@ class FunctionDef: FixedPointDeclaration{
 	static if(language==silq) SetX!Id reversedOwnIds; // (of a function that the reversal at run time defines: the names that the code of the reversed function binds to its own parameters and variables only, which the analysis of the copies does not look up outside, see `ast.reverse.reverseFunction` and `CapturingScope.lookupImpl`)
 	static if(language==silq) SetX!Declaration loweredSources; // (of the function of a lowered loop: the canonical sources of the variables of the loop that it takes as parameters, see `ast.looplowering.restoreShadowedMeanings`)
 	bool keepLoops=false;
+	static if(language==silq) bool reversalSource=false; // (a copy of a function that is analyzed again to be reversed: its loops and those of the functions in it are lowered if they contain a `return`, and kept otherwise, with and without `--remove-loops`, see `ast.semantic_.inReversalSource`)
 	int erpStage=0; // early-return elimination: 1: analyzing with loops kept, 2: rewritten
 	int errorsBeforeBody=-1; // (the number of errors reported before the analysis of the body, see `ast.looplowering.ContinuationRestart`)
 	CompoundExp erpOrigBody_=null; // (the body before the early-return elimination rewrote it, see `ast.looplowering.restartForContinuation`)

@@ -1224,15 +1224,20 @@ abstract class Scope{
 			}
 		return any;
 	}
+	private bool isRedefined(Declaration decl){
+		auto current=peekSymtab(decl.getId,true);
+		if(!current&&decl.scope_&&decl.scope_.getFunction() !is getFunction()) return false; // (a capture, which the function cannot change, e.g., `xs` for `if xs[i]{ … }` in a local function)
+		return current !is decl;
+	}
 	final bool componentConstBlockRedefined(ConstBlockContext context){
 		foreach(ccb;componentConstBlocks[context.numComponentConstBlocks..$])
-			if(peekSymtab(ccb.decl.getId,true) !is ccb.decl)
+			if(isRedefined(ccb.decl))
 				return true;
 		return false;
 	}
 	final bool componentConstBlockConsumedDuringBorrow(ConstBlockContext context){
 		foreach(ccb;componentConstBlocks[context.numComponentConstBlocks..$])
-			if(peekSymtab(ccb.decl.getId,true) !is ccb.decl&&ccb.read.consumedDuringBorrow)
+			if(isRedefined(ccb.decl)&&ccb.read.consumedDuringBorrow)
 				return true;
 		return false;
 	}
