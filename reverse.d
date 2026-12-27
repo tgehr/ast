@@ -7565,7 +7565,7 @@ Expression valueAfter(Id name,Expression type,Expression[] statements,Location l
 	ForgetResolution resolution;
 	resolution.copy=copy;
 	resolution.defines=true;
-	return resolution.value(id,new ForgetFrame(components(statements)),null);
+	return resolution.value(id,new ForgetFrame(resolution.parts(statements)),null);
 }
 WithExp borrowsComponents(WithExp we){ // (the statement in an analyzed replacement of components that takes them only for its transformation, whose inverse gives them back, see `ForgetResolution.keepsComponents`, or `null`)
 	ForgetResolution resolution;
@@ -7726,6 +7726,16 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 	}
 	private Id delegate(Expression,Id,Expression) copy; // (see `valueAfter`)
 	private bool defines=false; // (the values are for definitions, which keep the variables that they read, e.g., `dup(x)`, not `x`, see `valueAfter`)
+	private IdMapSX!(Expression,Expression) definitionOf; // (the statements of the function for the definitions of components, see `parts`)
+	Expression[] parts(Expression[] ss){ // (as `components`: a copy of a variable before a definition of a component is one before the whole statement, see `takeCopies`, e.g., of `k` for `x:=y[k]` of `(x,z):=(y[k],k+1);`)
+		Expression[] r;
+		foreach(s;ss){
+			auto cs=components([s]);
+			foreach(c;cs) if(c !is s) definitionOf[c]=s;
+			r~=cs;
+		}
+		return r;
+	}
 	private void takeCopies(Expression s,ref Slice sl){ // (the recomputation reads the versions before the statement of the classical variables that it needs from copies, if there are any)
 		if(!copy||!sl.needed.length) return;
 		auto local=declaredWithin(s);
@@ -7733,7 +7743,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 			Expression type=null;
 			foreach(x;s.subexpressions) if(auto id=cast(Identifier)x) if(nameOf(id)==n&&id.type&&id.meaning&&!isVersionOf(id.meaning,local)) type=id.type;
 			if(!type||!type.isClassical()) continue;
-			auto c=copy(s,n,type);
+			auto c=copy(definitionOf.get(s,s),n,type);
 			if(c==Id()) continue;
 			sl.replay~=mk!DefineExp(s.loc,mk!Identifier(s.loc,current[n]),mk!Identifier(s.loc,c));
 			current.remove(n);
@@ -7751,8 +7761,8 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 		auto after=names(we.itrans).writes;
 		if(after.any!(m=>sl.needed.canFind(m))) return false;
 		add(sl.changed,after);
-		if(!sliceStatements(components(flatten(we.bdy.s)),sl,true)) return false;
-		return !chain(definedWithin(we.trans),names(we.trans).writes).any!(m=>sl.needed.canFind(m))||sliceStatements(components(flatten(we.trans.s)),sl);
+		if(!sliceStatements(parts(flatten(we.bdy.s)),sl,true)) return false;
+		return !chain(definedWithin(we.trans),names(we.trans).writes).any!(m=>sl.needed.canFind(m))||sliceStatements(parts(flatten(we.trans.s)),sl);
 	}
 	bool sliceBodyOnly(WithExp we,ref Slice sl){ // (as `sliceBody`, if the statements that change the needed variables do not depend on the transformation, which may read variables that change after it, e.g., `t:=X(t);` for `with { u:=dup(y); } do { t:=X(t); } if t { y:=X(y); }`)
 		auto names_=current.dup;
@@ -7760,7 +7770,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 		auto after=names(we.itrans).writes;
 		if(!after.any!(m=>r.needed.canFind(m))){
 			add(r.changed,after);
-			if(sliceStatements(components(flatten(we.bdy.s)),r,true)&&!chain(definedWithin(we.trans),names(we.trans).writes).any!(m=>r.needed.canFind(m))){
+			if(sliceStatements(parts(flatten(we.bdy.s)),r,true)&&!chain(definedWithin(we.trans),names(we.trans).writes).any!(m=>r.needed.canFind(m))){
 				sl=r;
 				return true;
 			}
@@ -7771,7 +7781,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 	bool sliceStatement(Expression s,ref Slice sl){
 		auto n=names(s);
 		static if(language==silq) if(auto dw=cast(DoWhileExp)s) if(n.writes.any!(w=>sl.needed.canFind(w))) // (by its last iteration, if that does not depend on values that the loop carries from the one before)
-			return sliceStatements(components(flatten(dw.bdy.s)),sl,true)&&!n.writes.any!(w=>sl.needed.canFind(w));
+			return sliceStatements(parts(flatten(dw.bdy.s)),sl,true)&&!n.writes.any!(w=>sl.needed.canFind(w));
 		if(n.writes.any!(w=>sl.needed.canFind(w))){
 			bool failed=false;
 			auto we=cast(WithExp)s;
@@ -7838,7 +7848,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 				current=end.dup;
 				if(b&&divergesWithoutReturn(b)) continue;
 				slices[i]=Slice(sl.needed.dup,chain(sl.changed,b?forgottenNames(b)~definedWithin(b).filter!(n=>!names(s).writes.canFind(n)&&!names(s).reads.canFind(n)).array:null).array,null); // (also the variables of the branch, e.g., the classical value that `t:=1;` defines for a quantum merge)
-				if(b&&!sliceStatements(components(flatten(b.s)),slices[i])){ failed=true; return null; }
+				if(b&&!sliceStatements(parts(flatten(b.s)),slices[i])){ failed=true; return null; }
 				inner[i]=current.dup;
 				add(before,slices[i].needed);
 			}
@@ -7884,7 +7894,7 @@ private struct ForgetResolution{ // (the reversal of a function recomputes the q
 			foreach(m;carried) if(m !in current) current[m]=freshName();
 			auto outer=current.dup;
 			auto bs=Slice(carried.dup,changed.dup,null);
-			if(!sliceStatements(components(flatten(bdy.s)),bs)){ failed=true; return null; }
+			if(!sliceStatements(parts(flatten(bdy.s)),bs)){ failed=true; return null; }
 			if(bs.needed.all!(m=>carried.canFind(m))){
 				auto inner=current.dup;
 				end=outer; // (also of the variables that only the iterations need)

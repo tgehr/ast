@@ -391,6 +391,8 @@ class Checker {
 	void visCondForget(ast_exp.IteExp e) { // (evaluated after the branches, reusing the values of nondeterministic subexpressions of the condition)
 		ast_exp.Expression[] reused;
 		ast_sem.collectNondeterministicSubexpressions(e.cond, reused);
+		reused ~= e.condKeptReads;
+		foreach(x; e.condForget.subexpressions) if(auto id = cast(ast_exp.Identifier) x) if(id.meaning && e.condKept.any!(d => d[1] is id.meaning)) reused ~= id;
 		foreach(nd; reused) entryValues[cast(void*)nd] = unit;
 		scope(exit) foreach(nd; reused) entryValues.remove(cast(void*)nd);
 		visExpr(e.condForget);

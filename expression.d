@@ -683,6 +683,8 @@ class LiteralExp: Expression{
 	}
 	override LiteralExp copyImpl(CopyArgs args){
 		auto r=new LiteralExp(lit);
+		r.parsedStr=parsedStr;
+		r.parsedVal=parsedVal;
 		if(args.preserveSemantic) r.type=type;
 		return r;
 	}
@@ -722,6 +724,15 @@ class LiteralExp: Expression{
 				foreach(c;str[2..$]) r=8*r+int(c-'0');
 				return r;
 			}
+		}
+		if(str.length<=18){ // (without arbitrary precision; not with digit separators)
+			ulong r=0;
+			bool digits=true;
+			foreach(c;str){
+				digits&='0'<=c&&c<='9';
+				r=10*r+(c-'0');
+			}
+			if(digits) return ℤ(r);
 		}
 		return ℤ(str);
 	}
@@ -1486,7 +1497,7 @@ class Identifier: Expression{
 	static if(language==silq) bool keepsMeaning=false; // (the copies of the identifier keep its meaning, e.g., of one whose meaning `ast.looplowering.restoreShadowedMeanings` restored, also in the copies for the analyses of the function of the loop again)
 	static if(language==silq) bool typeCopy=false; // (of a copy of an analyzed type that the analysis adds to the code, e.g., the length of `x:𝔹^n` for `x.length`: not a mention of the variable by the code, see `Scope.checkCaptureRedefinition`; its copies do not keep it, as they are analyzed again)
 	override string toString(){
-		if(auto initializer=temporaryInitializer()) return _brk(initializer);
+		if(!numPrintedBlocks) if(auto initializer=temporaryInitializer()) return _brk(initializer);
 		static if(language==silq) return _brk((moved?"move(":"")~(classical?"!":"")~name~(moved?")":""));
 		else return _brk(name);
 	}
@@ -3235,7 +3246,11 @@ class IteExp: Expression{
 	}
 	override IteExp copyImpl(CopyArgs args){
 		auto r=new IteExp(cond.copy(args),then.copy(args),othw?othw.copy(args):null);
-		if(args.preserveSemantic) r.condForget=condForget?condForget.copy(args):null;
+		if(args.preserveSemantic){
+			r.condForget=condForget?condForget.copy(args):null;
+			r.condKept=condKept;
+			r.condKeptReads=condKeptReads;
+		}
 		r.mergeWitnessNames=mergeWitnessNames;
 		r.mergeWitnessVars=mergeWitnessVars;
 		r.neverTaken=neverTaken;
@@ -3334,6 +3349,8 @@ class IteExp: Expression{
 		super.setConstLookup(constLookup);
 	}
 	Expression condForget=null; // manual re-derivation of the condition
+	Declaration[2][] condKept; // (the variables that the condition reads whose values from before the branches `condForget` needs, as the branches change them, see `Scope.derivesConditionAgain`, with their versions that it mentions)
+	Expression[] condKeptReads; // (the reads of components of such variables that it shares with the condition, whose values from before the branches it needs)
 	byte neverTaken=-1; // (the branch that a literal condition never takes, as written: 1 for `then`, 2 for `othw`, 0 for neither or where that branch is empty; decided by the first analysis or before a transformation changes the branches, and kept by copies, also where a substitution makes the condition constant, see `ast.semantic_.decideNeverTaken`)
 	bool opensArrays; // (the arrays that its branches define again are opened, see `ast.semantic_.openUpdatedVariable`)
 	Id[] mergeWitnessNames; // (of the witnesses of its merge, which the analysis of a copy reuses, see `ast.scope_.Scope.mergeWitnesses`)
@@ -3766,6 +3783,7 @@ class DoWhileExp: Expression{
 	BlockScope exitScope; // (the state after the final iteration, whose definitions remain visible after the loop)
 }
 
+private size_t numPrintedBlocks=0; // (around the expression that is printed: the temporaries print by their names in blocks and `let` expressions, as in their definitions, e.g., `__tmp1 := x[0]`, while messages show what they stand for, see `Identifier.temporaryInitializer`)
 class CompoundExp: Expression{
 	Expression[] s;
 	this(Expression[] ss){s=ss;}
@@ -3780,6 +3798,8 @@ class CompoundExp: Expression{
 	}
 
 	override string toString(){
+		numPrintedBlocks++;
+		scope(exit) numPrintedBlocks--;
 		Expression[] flat;
 		void rec(Expression[] s){
 			foreach(e;s){
@@ -4138,6 +4158,8 @@ class LetExp: Expression{
 	}
 	override string toString(){
 		//if(auto fwd=isForward()) return fwd.toString()~"/+*+/";
+		numPrintedBlocks++;
+		scope(exit) numPrintedBlocks--;
 		if(s.s.length==1) return _brk(text("let ",s.s[0]," in ",e));
 		return _brk(text("let",s," in ",e));
 	}
@@ -4797,6 +4819,7 @@ class ReturnExp: Expression{
 	}
 
 	string expected;
+	Scope scope_; // (that it returns from, see `ast.lastuse.LastUse.loopConsumesDependency`)
 
 	override Expression evalImpl(){
 		auto ne=e.eval();

@@ -517,11 +517,9 @@ final class LastUse{
 				while(lu.forwardTo) lu=lu.forwardTo;
 				if(lu is this||lu.dep.isTop||d in reached) continue;
 				bool viaReached=false,direct=false;
-				foreach(x;lu.dep.dependencies){
-					if(versionOfReached(x)) viaReached=true;
-					if(version_(x,decl)) direct=true;
-				}
+				foreach(x;lu.dep.dependencies) if(versionOfReached(x)){ viaReached=true; break; }
 				if(!viaReached) continue;
+				foreach(x;lu.dep.dependencies) if(version_(x,decl)){ direct=true; break; }
 				if(!direct) indirect~=lu;
 				reach(d);
 				changed=true;
@@ -642,7 +640,7 @@ final class LastUse{
 	private bool readSplitAtDefinition(Declaration d,ref Dependency forgetDep){
 		return readsSplitAtDefinition(scope_,decl,d,forgetDep);
 	}
-	static bool readsSplitAtDefinition(Scope scope_,Declaration decl,Declaration d,ref Dependency forgetDep,bool continued=false,scope bool delegate(Declaration) inContinuation=null){ // (whether the definition of `d` in `scope_` reads a version of `decl` in it, and depends on it only that way; `continued`: see `outerVersion`; `inContinuation`: also the versions of the code after the conditional that continues `scope_`)
+	static bool readsSplitAtDefinition(Scope scope_,Declaration decl,Declaration d,ref Dependency forgetDep,bool continued=false,scope bool delegate(Declaration) inContinuation=null,bool atMerge=false){ // (`atMerge`: at the merge of the branch `scope_`, which has the last versions of all variables; whether the definition of `d` in `scope_` reads a version of `decl` in it, and depends on it only that way; `continued`: see `outerVersion`; `inContinuation`: also the versions of the code after the conditional that continues `scope_`)
 		bool version_(Declaration x,Declaration y){
 			static bool derived(Declaration x,Declaration y,bool continued){
 				for(;x;x=sourceVersion(x,continued||leavesDoWhile(x))) if(x is y) return true;
@@ -668,6 +666,7 @@ final class LastUse{
 		}
 		bool ok(Declaration x){ // (read by the definitions)
 			x=current(x);
+			if(atMerge) x=BranchSources.readVersion(x);
 			if(isClassicalDecl(x)) return true;
 			if(version_(x,decl)){
 				reads=true;
@@ -677,6 +676,13 @@ final class LastUse{
 			if(isOuter(x)){ // (only if it was consumed with a known dependency, which has to be read instead, e.g., `f` for `t:=dup(x)&f; forget(f); forget(t);` in a branch)
 				if(x in visited) return true;
 				visited.insert(x);
+				if(atMerge) if(auto y=scope_.rnsymtab.get(x.getId,null)) if(!cast(DeadDecl)y&&BranchSources.unsplit(y) is BranchSources.unsplit(x)&&scope_.dependencyTracked(y)){ // (the branch has not changed it)
+					auto dep=scope_.getDependency(y);
+					if(!dep.isTop){
+						foreach(z;dep.dependencies) if(version_(z,decl)||!ok(z)) return false;
+						return true;
+					}
+				}
 				auto lu=x.scope_?x.scope_.lastUses.get(x,true):null;
 				while(lu&&lu.forwardTo&&!lu.kind.among(Kind.consumption,Kind.synthesizedForget)) lu=lu.forwardTo; // (e.g., the last use before a conditional, consumed in a branch)
 				if(!lu||!lu.isConsumption()||lu.dep.isTop) return false;
@@ -760,15 +766,18 @@ final class LastUse{
 			root.branchEnds.length=endsBase;
 			root.branchEnds.assumeSafeAppend();
 		}
+		static bool splitRelated(Declaration x,Declaration d,Id id){ return x is d||x.getId==id&&(x.isSplitFrom(d)||d.isSplitFrom(x)); } // (`id`: the name of `d`, which its splits share)
 		static void replaceVersions(ref Dependency dep,Declaration d,Dependency by,Identifier consumedAt=null){
 			if(dep.isTop) return;
 			Declaration[] xs;
-			foreach(x;dep.dependencies) if(x is d||x.isSplitFrom(d)||d.isSplitFrom(x)) xs~=x;
+			auto id=d.getId;
+			foreach(x;dep.dependencies) if(splitRelated(x,d,id)) xs~=x;
 			foreach(x;xs) dep.replace(x,by,consumedAt);
 		}
 		static bool hasVersion(ref Dependency dep,Declaration d){
 			if(dep.isTop) return false;
-			foreach(x;dep.dependencies) if(x is d||x.isSplitFrom(d)||d.isSplitFrom(x)) return true;
+			auto id=d.getId;
+			foreach(x;dep.dependencies) if(splitRelated(x,d,id)) return true;
 			return false;
 		}
 		MapX!(Id,OutOfScope[]) outOfScope; // (on each path where a variable goes out of scope)
@@ -890,9 +899,16 @@ final class LastUse{
 		}
 		void walk(LastUse start,Dependency cdep,bool nested,Dependency atSplit,NestedScope level,Dependency ccont){ // (`atSplit`: the dependency at the split into `level`, for the forgets there; `ccont`: as `cdep`, but through the merges after branches that diverge, which make the dependency unknown, see `continuedByMerge`: for the implicit `dup`s that a consumption on the path would cancel)
 		auto byVersion=nested||cast(NestedScope)start.scope_; // (the dependencies in a nested scope mention its versions and the ones before the split, e.g., `v1` in the dependency of `v2` at `t:=measure(v2)` for the forget of the version of `v1` at `u:=!v1` in `if k { u:=!v1; a:=X(a); t:=measure(v2); }` with `v2:=!v1`)
-		auto beforeSplits=cdep.dup; // (before the splits into the next nested scopes)
+		Dependency beforeSplits; // (`cdep` before the splits into the next nested scopes, if it changed since)
+		bool unchangedSinceSplits=true;
+		void changesDep(){ // (`cdep`)
+			if(!unchangedSinceSplits) return;
+			beforeSplits=cdep.dup;
+			unchangedSinceSplits=false;
+		}
 		LastUse[] consumedInNested; // (splits that the nested scopes after them consume: on one of their paths, so after their walks)
 		void consumeDep(LastUse c){
+			changesDep();
 			if(byVersion){
 				replaceVersions(cdep,c.decl,c.dep,c.use);
 				replaceVersions(ccont,c.decl,c.dep,c.use);
@@ -904,6 +920,7 @@ final class LastUse{
 		void consumeAfterNested(NestedScope[] branches=null){
 			foreach(c;consumedInNested){
 				if(auto m=branches.length?continuedByMerge(c,branches):null){
+					changesDep();
 					if(byVersion) replaceVersions(cdep,c.decl,c.dep,c.use);
 					else cdep.replace(c.decl,c.dep,c.use);
 					auto by=Dependency(false);
@@ -914,13 +931,13 @@ final class LastUse{
 				}
 				consumeDep(c);
 			}
-			if(consumedInNested.length) beforeSplits=cdep.dup; // (also at the splits into the scopes nested after them, e.g., of a later conditional)
+			if(consumedInNested.length) unchangedSinceSplits=true; // (also at the splits into the scopes nested after them, e.g., of a later conditional)
 			consumedInNested=[];
 		}
 		for(auto lu=start;lu;lu=lu.next){
 			if(consumedInNested.length&&!lu.forwardTo&&lu.kind!=Kind.marker) consumeAfterNested();
 			scope(success){
-				if(!lu.forwardTo&&lu.kind!=Kind.marker) beforeSplits=cdep.dup; // (not one of the splits, which precede the nested scopes)
+				if(!lu.forwardTo&&lu.kind!=Kind.marker) unchangedSinceSplits=true; // (not one of the splits, which precede the nested scopes)
 				if(consumedInNested.length&&!lu.nestedAfter.all!isBranch) consumeAfterNested(); // (e.g., a loop body, whose next iterations come after the consumption)
 				auto endsAt=root.branchEnds.length;
 				if(descend) foreach(nsc;lu.nestedAfter){
@@ -930,7 +947,7 @@ final class LastUse{
 					auto head=nsc.lastUses.lastLastUse;
 					if(!head) continue;
 					while(head.prev) head=head.prev;
-					walk(head,cdep.dup,true,beforeSplits.dup,nsc,ccont.dup);
+					walk(head,cdep.dup,true,unchangedSinceSplits?cdep.dup:beforeSplits.dup,nsc,ccont.dup);
 				}
 				if(lu.nestedAfter.length){
 					consumeAfterNested(lu.nestedAfter.all!isBranch?lu.nestedAfter:null);
@@ -963,9 +980,13 @@ final class LastUse{
 			if(lu.forwardTo&&lu.forwardTo.isConsumption()&&lu.forwardTo !is this&&lu.forwardTo.walkMark!=mark) continue;
 			if(lu.kind==Kind.synthesizedForget&&lu.forgottenOutside()) continue; // (checked where it is forgotten)
 			if(lu.isConsumption()&&lu.splitFrom&&lu.splitFrom.isConsumption()&&lu.splitFrom !is this&&lu.splitFrom.walkMark!=mark&&lu.kind!=Kind.synthesizedForget&&(fromBranch||lu.scope_ !is scope_)) continue; // (a forget in the branch itself is checked here; not a consumption in the scope where the walk starts, which comes after its start, e.g., `a:=X(a)` for the forget of `v1` at `u:=!v1` in `if k { u:=!v1; a:=X(a); t:=measure(v2); }` with `v2:=!v1`: the walk does not visit the version in the enclosing scope)
+			bool mentionsDecl=byVersion?hasVersion(lu.dep,decl):decl in lu.dep.dependencies;
+			bool endsOrCopies=lu.kind.among(Kind.consumption,Kind.synthesizedForget)||lu.use&&lu.use.implicitDup;
+			if(!mentionsDecl&&!endsOrCopies&&!lu.atSplit&&lu.kind!=Kind.lazySplit) continue; // (the walk does not change it, nor what follows)
 			if(splitFrom&&(fromBranch||!isConsumption())&&lu.decl&&definedInScope(lu.decl)&&(isClassicalDecl(lu.decl)||readSplitAtDefinition(lu.decl,lu.dep))) continue;
 			bool hoisted=lu.atSplit&&!isWritten(lu.parent)&&!(cdep.isTop&&(nested?hasVersion(lu.dep,decl):decl in lu.dep.dependencies)&&(!cdep.lostAt||!cdep.lostAt.scope_||cdep.lostAt.scope_.isNestedIn(lu.scope_))); // (uncomputed at the split, unless what it depends on is consumed in the branch before it, as for the forgets that `forget` checks directly, see `LastUses.dependencyAtSplit`; not where it is consumed in another branch, after the split; not a `forget` that the program states, which is checked where it is, although the code generator uncomputes it at the split, e.g., `forget(w)` after `x:=X(x)` for `w:=dup(x)` before the conditional)
 			if(!nested&&hoisted){ // (its dependency is the one at the split, which comes before the consumption)
+				changesDep();
 				cdep.replace(lu.decl,lu.dep,lu.use);
 				ccont.replace(lu.decl,lu.dep,lu.use);
 				continue;
@@ -973,19 +994,19 @@ final class LastUse{
 			auto byAtSplit=nested&&lu.scope_ is level&&isBranch(level)?atSplit:cdep; // (for the forgets at the split: `decl` is consumed before the split)
 			if((nested||this.atSplit&&byVersion)&&lu.kind==Kind.lazySplit&&hasVersion(lu.depAtSplit,decl)){ // (also the versions that a branch forgets at the split, when the walk of a forget there starts in the branch, e.g., `v1` in the `else` branch of `ms+=measure(v2); if k { t:=measure(v0); } else { a:=X(a); s:=measure(v2); }` with `v1:=!v0; v2:=!v1;`, for the forget of `v0` at the split)
 				replaceVersions(lu.depAtSplit,decl,byAtSplit);
-				lu.scope_.lastUses.noteMentions(lu,lu.depAtSplit);
+				lu.scope_.lastUses.noteMentions(lu,byAtSplit); // (the other variables that it mentions are already noted)
 			}
 			//imported!"util.io".writeln("VISITING: ",lu," ",decl," ",cdep," ",use?text(use.loc):"<?>");
-			if((byVersion?hasVersion(lu.dep,decl):decl in lu.dep.dependencies)&&!(isWritten(lu.parent)&&lu.time<consumption.consumedAt)){ // (not a `forget` that the program states before the consumption, which is checked where it is)
+			if(mentionsDecl&&!(isWritten(lu.parent)&&lu.time<consumption.consumedAt)){ // (not a `forget` that the program states before the consumption, which is checked where it is)
 				auto prior=lu.prevImplicitDup&&lu.use?lu.dep.dup:Dependency.init;
 				if(byVersion) replaceVersions(lu.dep,decl,hoisted?byAtSplit:ccont); // (after the merges of conditionals whose branches consume what it depends on only on paths that diverge, through the merged versions, see `continuedByMerge`, e.g., the forget of `v1` for `v1:=dup(v0); t1:=measure(v0); if l { if m { a:=X(a); assert(false); } } forget(v1);` with `v0:=dup(a)`, when the consumption of `a` after it cancels the implicit `dup` of `v0`)
 				else lu.dep.replace(decl,ccont);
-				lu.scope_.lastUses.noteMentions(lu,lu.dep);
+				lu.scope_.lastUses.noteMentions(lu,byVersion&&hoisted?byAtSplit:ccont); // (the other variables that it mentions are already noted)
 				if(lu.dep.isTop&&lu.prevImplicitDup&&lu.use) cancelAtMerge(lu,prior);
 				if(lu.dep.isTop&&lu.kind==Kind.temporary) lu.reportUncomputable();
 			}
 			//imported!"util.io".writeln("REPLACED: ",lu," ",decl," ",cdep);
-			if(lu.kind.among(Kind.consumption,Kind.synthesizedForget)||lu.use&&lu.use.implicitDup){
+			if(endsOrCopies){
 				if(lu.kind==Kind.synthesizedForget) lu.scope_.noteDependencyResolved(lu.dep);
 				if(lu.use) foreach(c;lu.cancelable){ // (a last use that would have been cancelled here if the dependency through `decl` had been known)
 					auto prev=c[0],id=prev.decl.getId;
@@ -1105,6 +1126,7 @@ final class LastUse{
 			}else if(nconstBlock !is use){
 				scope_.error(format("cannot consume `const` %s `%s`",decl.kind,use.displayName), use.loc);
 				scope_.note(format("%s was made `const` here", decl.kind), nconstBlock.loc);
+				scope_.explainUnknownDependency(decl,dep);
 			}else{
 				import ast.semantic_:nonLiftedError;
 				nonLiftedError(use,scope_); // TODO: would be better to locate this around the enclosing `const` expression
@@ -1214,14 +1236,14 @@ final class LastUse{
 				if(lu.splitFrom.getForgettability(forceConsumed,earlyReturn)==Forgettability.none) return false;
 		return true;
 	}
-	bool loopConsumesDependency(){ // (a version of a variable from outside a loop around it that depends on what the loop consumes: at an early return, it is forgotten outside the loop where it can be, as the later iterations of the loop do not keep its dependency)
+	bool loopConsumesDependency(ReturnExp earlyReturn){ // (a version of a variable from outside a loop around it that depends on what the loop consumes, not only on the path of the early return: there, it is forgotten outside the loop where it can be, as the later iterations of the loop do not keep its dependency)
 		if(dep.isTop) return false;
 		auto origin=decl;
 		while(origin.splitFrom) origin=origin.splitFrom;
 		for(Scope s=scope_;s&&s !is origin.scope_;s=s.parentScope()){
 			if(cast(FunctionScope)s) break;
 			if(auto bs=cast(BlockScope)s) if(bs.isLoopBody&&!bs.completesNoIteration) // (not a body that the loop runs at most once: no later iteration)
-				foreach(d;dep.dependencies) if(bs.consumedOuter.any!(c=>c.getId==d.getId)) return true;
+				foreach(d;dep.dependencies) if(bs.consumedOuter.any!(c=>c.getId==d.getId)&&!bs.consumesOnlyAt(d.getId,earlyReturn.scope_)) return true;
 		}
 		return false;
 	}
@@ -1286,7 +1308,7 @@ final class LastUse{
 			case lazySplit:
 				assert(!!splitFrom);
 				auto r=Forgettability.none;
-				if(forceConsumed||isLastSplitSibling()||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency())||atLoopEntry())
+				if(forceConsumed||isLastSplitSibling()||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency(earlyReturn))||atLoopEntry())
 					r=max(r,splitFrom.getForgettability(forceConsumed,earlyReturn,!!earlyReturn));
 				if(r==Forgettability.none&&(!dep.isTop||forgettableAtSplit(earlyReturn,enclosing))&&scope_.canSplit(decl)&&canForgetBeforeLoops(forceConsumed,earlyReturn))
 					r=Forgettability.forgettable; // (on entry, also at the split if the branch consumes what it depends on)
@@ -1405,7 +1427,7 @@ final class LastUse{
 				assert(0); // always forwarded
 			case lazySplit:
 				assert(!!splitFrom);
-				if(forceConsumed||isLastSplitSibling()||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency())||atLoopEntry()){
+				if(forceConsumed||isLastSplitSibling()||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency(earlyReturn))||atLoopEntry()){
 					if(splitFrom.canForget(forceConsumed,earlyReturn,!!earlyReturn)){
 						if(earlyReturn&&dep.isTop) // (forgotten before the split because of the early return)
 							splitFrom.decl.forgottenBeforeEarlyReturn=earlyReturn;
@@ -1560,9 +1582,26 @@ final class LastUse{
 			if(nsc.diverges) return !nsc.rnsymtab.get(decl.getId,null);
 		return false;
 	}
+	Q!(Identifier,Identifier) implicitDupUses(){ // (the use in a consuming position whose implicit `dup` the cancellation of this last use turns into a consumption, also in a branch of a merge, and the last use of the variable after it, if any, where it goes out of scope, e.g., `v` in `t:=v` and in `u:=!v` for `if c { t:=v; u:=!v; }`)
+		if(forwardTo) return forwardTo.implicitDupUses();
+		if(use&&use.implicitDup) return q(use,Identifier.init);
+		auto dup=prevImplicitDup?prevImplicitDup.use:null;
+		if(use) return q(dup?dup:constConsume?constConsume.implicitDupUses()[0]:null,use);
+		Q!(Identifier,Identifier) r;
+		foreach(nsc;nestedScopes) if(auto lu=nsc.lastUses.get(versionIn(decl,nsc),true)){
+			auto uses=lu.implicitDupUses();
+			if(uses[0]&&(!r[0]||!r[1]&&uses[1])) r=uses;
+		}
+		return r[0]?r:q(dup,Identifier.init);
+	}
 	Identifier explanationUse;
 	private void useFromMergedScopes(){
 		if(use||explanationUse) return;
+		auto uses=implicitDupUses();
+		if(uses[0]){
+			explanationUse=uses[1]?uses[1]:uses[0];
+			return;
+		}
 		foreach(nsc;nestedScopes){
 			if(auto lu=nsc.lastUses.get(versionIn(decl,nsc),true)){
 				if(lu.use){
@@ -1571,7 +1610,6 @@ final class LastUse{
 				}
 			}
 		}
-		if(prevImplicitDup) explanationUse=prevImplicitDup.use; // (the branches do not use it)
 	}
 	private LastUse mergedLazily(){ // (the lazy merge in the enclosing scope of the version of `decl` in the branch of this last use, if this is its last use there)
 		auto nsc=cast(NestedScope)scope_;
@@ -1632,7 +1670,11 @@ final class LastUse{
 						}
 					}
 				}
-				if(consumedAt&&!scope_.rnsymtab.get(decl.getId,null)) scope_.recordConsumption(decl,consumedAt); // (the cancellations in the branches replace the marker of the consumption here, e.g., of `v0` at the merge of `if k { if l { u:=!v0; forget(u); } }` after `t:=measure(v0)`)
+				if(consumedAt){ // (the cancellations in the branches replace the marker of the consumption here, e.g., of `v0` at the merge of `if k { if l { u:=!v0; forget(u); } }` after `t:=measure(v0)`)
+					auto marker=scope_.rnsymtab.get(decl.getId,null);
+					auto cd=cast(ConsumedDecl)marker;
+					if(!marker||cd&&cd.use !is consumedAt&&(typeid(cd) is typeid(ConsumedDecl)||typeid(cd) is typeid(OutOfScopeDecl))) scope_.recordConsumption(decl,consumedAt);
+				}
 				return ok;
 			case synthesizedForget:
 				assert(0);
@@ -2211,8 +2253,8 @@ struct LastUses{
 		if(splitFrom){
 			auto p=splitFrom;
 			while(p.forwardTo) p=p.forwardTo;
-			if(p.prevImplicitDup) lu.prevImplicitDup=p.prevImplicitDup;
-			else if(p.kind.among(LastUse.Kind.implicitDup,LastUse.Kind.constPinned)&&p.use&&p.use.implicitDup) lu.prevImplicitDup=p;
+			if(p.kind.among(LastUse.Kind.implicitDup,LastUse.Kind.constPinned)&&p.use&&p.use.implicitDup) lu.prevImplicitDup=p;
+			else if(p.prevImplicitDup) lu.prevImplicitDup=p.prevImplicitDup;
 		}
 		//imported!"util.io".writeln("SPLITTED: ",lu.getSplitFrom()," ",lu);
 	}
@@ -2222,22 +2264,19 @@ struct LastUses{
 		auto lu=new LastUse(LastUse.Kind.lazyMerge,sc,decl,null,null,nestedScopes);
 		foreach(nsc;nestedScopes) nsc.mergeLastUses~=lu;
 		add(lu);
-		if(!lu.prevImplicitDup){
-			foreach(nsc;nestedScopes){
-				if(!LastUse.mergesSameValue(decl,nsc)) continue;
-				auto nlu=nsc.lastUses.here(LastUse.versionIn(decl,nsc));
-				while(nlu&&nlu.forwardTo) nlu=nlu.forwardTo;
-				if(!nlu) continue;
-				if(nlu.prevImplicitDup){
-					lu.prevImplicitDup=nlu.prevImplicitDup;
-					break;
-				}
-				if(nlu.kind.among(LastUse.Kind.implicitDup,LastUse.Kind.constPinned)&&nlu.use&&nlu.use.implicitDup){
-					lu.prevImplicitDup=nlu;
-					break;
-				}
+		LastUse inBranch=null; // (the last one, if an implicit `dup` also precedes the conditional)
+		foreach(nsc;nestedScopes){
+			if(!LastUse.mergesSameValue(decl,nsc)) continue;
+			auto nlu=nsc.lastUses.here(LastUse.versionIn(decl,nsc));
+			while(nlu&&nlu.forwardTo) nlu=nlu.forwardTo;
+			if(!nlu) continue;
+			auto dup=nlu.kind.among(LastUse.Kind.implicitDup,LastUse.Kind.constPinned)&&nlu.use&&nlu.use.implicitDup?nlu:nlu.prevImplicitDup;
+			if(dup&&dup !is lu.prevImplicitDup){
+				inBranch=dup;
+				break;
 			}
 		}
+		if(inBranch) lu.prevImplicitDup=inBranch;
 	}
 	void synthesizedForget(Declaration decl,Identifier use,Scope sc,Expression parent,Dependency* atSplit=null)in{
 		if(use){
@@ -3105,9 +3144,92 @@ void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator sp
 	}
 	if(interleave||reorder) foreach(b;branches) b.interleave=true;
 }
-SetX!Id eagerMergeOrder(Scope sc,NestedScope[] branches,Q!(Id,Declaration[])[] candidates){ // (the candidates for eager merges whose merges can come after the last changes of their versions in the branches and before their first reads, which read the merged versions instead, see `genEagerMerges` in hqir.d, in an order with the splits of `checkBranchOrder` for the events known so far)
+struct BranchSources{ // (what the versions of the variables in a branch are computed from, see `DefinitionSources`)
+	Scope branch;
+	private static struct Source{ Declaration decl; bool consumed; }
+	private MapSX!(Declaration,Source[]) direct; // (`decl` is `null` if they are not known)
+	static Declaration unsplit(Declaration x){ // (the versions that are split from it have the same value)
+		while(x.splitFrom) x=x.splitFrom;
+		return x;
+	}
+	static Declaration readVersion(Declaration x){ // (a read of the last version of a branch becomes a read of the merged version where that is merged first, see `BlockScope.eagerMerges`)
+		while(x.mergedInto){
+			auto bs=cast(BlockScope)x.scope_;
+			if(!bs||!bs.readsMerged||!bs.eagerMerges.canFind!(m=>m is x.mergedInto)) break;
+			x=x.mergedInto;
+		}
+		return x;
+	}
+	private Source[] directSources(Declaration x){ // (of `x`, as `unsplit` gives it)
+		if(auto p=direct.getPtr(x)) return *p;
+		Source[] r;
+		if(x.scope_&&x.scope_.isNestedIn(branch)){ // (otherwise, from before the branch)
+			auto s=x.definitionSources;
+			if(s.known){
+				foreach(y;s.reads) r~=Source(unsplit(readVersion(y)),false);
+				foreach(c;s.consumes) r~=Source(unsplit(c[0]),true);
+			}else{
+				auto vd=cast(VarDecl)x;
+				if(vd&&vd.definition){
+					foreach(e;vd.definition.e2.subexpressions) if(auto id=cast(Identifier)e) if(id.meaning){
+						auto consumed=!id.constLookup&&!id.implicitDup||id.byRef;
+						r~=Source(unsplit(consumed?id.meaning:readVersion(id.meaning)),consumed);
+					}
+				}else r=[Source(null,true)];
+			}
+		}
+		direct[x]=r;
+		return r;
+	}
+	static struct Result{
+		SetX!Declaration versions; // (as `unsplit` gives them)
+		Declaration[] consumed; // (those of them that the computation consumes)
+		bool known=true; // (these are all)
+		bool contains(Declaration x){ return !known||unsplit(x) in versions; }
+	}
+	Result of(Declaration version_,scope bool delegate(Declaration) available=null){ // (`version_` and the versions that it is computed from; not through those for which `available` holds)
+		Result r;
+		auto root=unsplit(version_);
+		r.versions.insert(root);
+		for(auto todo=[root];todo.length;){
+			auto x=todo[$-1];
+			todo=todo[0..$-1];
+			foreach(y;directSources(x)){
+				if(!y.decl){
+					r.known=false;
+					continue;
+				}
+				if(y.consumed) r.consumed~=y.decl;
+				if(y.decl in r.versions) continue;
+				r.versions.insert(y.decl);
+				if(!available||!available(y.decl)) todo~=y.decl;
+			}
+		}
+		return r;
+	}
+	MapX!(Declaration,size_t) lastNeeded(){ // (the times of the last reads of the versions in the branch, and of the last uncomputations of values that depend on them)
+		MapX!(Declaration,size_t) r;
+		void note(Declaration x,size_t time){
+			x=unsplit(x);
+			if(r.get(x,0)<time) r[x]=time;
+		}
+		void visit(Scope s){
+			void consider(LastUse lu){
+				if(!lu||lu.discarded) return;
+				if(lu.kind==LastUse.Kind.capture||lu.use&&lu.kind.among(LastUse.Kind.constUse,LastUse.Kind.implicitDup,LastUse.Kind.constPinned)) note(lu.decl,lu.time);
+			}
+			foreach(_,lus;s.lastUses.retired) foreach(lu;lus) consider(lu);
+			foreach(_,lu;s.lastUses.lastUses) consider(lu);
+			foreach(group;s.mergedNestedScopes) foreach(n;group) visit(n);
+		}
+		visit(branch);
+		if(auto bs=cast(BlockScope)branch) foreach(u;bs.uncomputations) if(!u[0].fromDiscardedAnalysis()&&!u[0].dep.isTop) foreach(x;u[0].dep.dependencies) note(x,u[0].time);
+		return r;
+	}
+}
+SetX!Id eagerMergeOrder(Scope sc,NestedScope[] branches,Q!(Id,Declaration[])[] candidates,bool[] readsMerged){ // (`readsMerged`: for each branch, whether its reads of the versions become reads of the merged versions; the candidates for eager merges whose merges can come after the last changes of their versions in the branches and before their first reads, which read the merged versions instead, see `genEagerMerges` in hqir.d, in an order with the splits of `checkBranchOrder` for the events known so far)
 	enum none=size_t.max;
-	static struct Event{ size_t branch,time,node; }
+	static struct Event{ size_t branch,time,node; bool uncomputation=false; }
 	Event[] events;
 	size_t[][] edges;
 	size_t newNode(){ edges~=null; return edges.length-1; }
@@ -3136,7 +3258,7 @@ SetX!Id eagerMergeOrder(Scope sc,NestedScope[] branches,Q!(Id,Declaration[])[] c
 				auto p=outer?varNode.get(outer,none):none;
 				if(p==none) continue;
 				auto k=newNode();
-				events~=Event(i,lu.time,k);
+				events~=Event(i,lu.time,k,true);
 				edge(k,p);
 			}
 		}
@@ -3150,17 +3272,23 @@ SetX!Id eagerMergeOrder(Scope sc,NestedScope[] branches,Q!(Id,Declaration[])[] c
 			}
 		}
 	}
-	static size_t definitionTime(Declaration d){
-		if(!d.scope_) return 0;
+	static size_t definitionTime(Declaration d,Scope b){ // (in the branch `b`; 0 for a version from before its split, whose first use there is a read)
+		if(!d.scope_||d.splitFrom&&!(d.splitFrom.scope_&&d.splitFrom.scope_.isNestedIn(b))) return 0;
 		auto lus=d.scope_.lastUses.retired.get(d,null);
 		if(auto lu=lus.length?lus[0]:d.scope_.lastUses.here(d)) return lu.time;
 		return 0;
+	}
+	static size_t readTime(LastUse lu){ // (the last use of a condition comes after the branches of its conditional, but it is read before them)
+		auto t=lu.time;
+		if(lu.kind==LastUse.Kind.constUse) if(auto ite=cast(IteExp)lu.parent)
+			foreach(e;[ite.then,ite.othw]) if(e&&e.blscope_) if(auto at=e.blscope_.lastUses.nestedAt) t=min(t,at.time);
+		return t;
 	}
 	static size_t firstRead(Declaration d,Scope b,size_t after){ // (in `b` and its nested scopes)
 		size_t r=none;
 		void visit(Scope s){
 			void consider(LastUse lu){
-				if(lu&&!lu.discarded&&lu.time>after&&lu.kind.among(LastUse.Kind.constUse,LastUse.Kind.implicitDup,LastUse.Kind.constPinned,LastUse.Kind.capture)) r=min(r,lu.time);
+				if(lu&&!lu.discarded&&lu.time>after&&lu.kind.among(LastUse.Kind.constUse,LastUse.Kind.implicitDup,LastUse.Kind.constPinned,LastUse.Kind.capture)) r=min(r,max(readTime(lu),after+1));
 			}
 			foreach(lu;s.lastUses.retired.get(d,null)) consider(lu);
 			consider(s.lastUses.here(d));
@@ -3170,24 +3298,46 @@ SetX!Id eagerMergeOrder(Scope sc,NestedScope[] branches,Q!(Id,Declaration[])[] c
 		return r;
 	}
 	size_t[] merges;
+	size_t[][] firstReads; // (of the versions in the branches)
 	foreach(c;candidates){
 		auto m=newNode();
 		merges~=m;
+		firstReads~=null;
 		foreach(i,d;c[1]){
-			auto def=definitionTime(d),read=firstRead(d,branches[i],def);
+			auto def=definitionTime(d,branches[i]),read=firstRead(d,branches[i],def);
 			auto k=newNode();
 			events~=Event(i,def,k);
 			edge(k,m);
-			if(read==none) continue;
+			firstReads[$-1]~=read;
+			if(read==none||!readsMerged[i]) continue;
 			auto l=newNode();
 			events~=Event(i,read,l);
 			edge(m,l);
 		}
 	}
-	foreach(i;0..branches.length){ // (program order)
+	foreach(i;0..branches.length){
 		auto inBranch=events.filter!(e=>e.branch==i).array;
 		inBranch.sort!((a,b)=>a.time<b.time||a.time==b.time&&a.node<b.node);
-		foreach(j;1..inBranch.length) edge(inBranch[j-1].node,inBranch[j].node);
+		auto bs=cast(BlockScope)branches[i];
+		if(!bs||!bs.quantumControlled){ // (program order)
+			foreach(j;1..inBranch.length) edge(inBranch[j-1].node,inBranch[j].node);
+			continue;
+		}
+		size_t[] before; // (without side effects, the statements are ordered by the values that they read, see `interleaveBranches` in hqir.d: the uncomputations can depend on all consumptions and reads before them, and the merges on what the merged versions are computed from)
+		foreach(e;inBranch){
+			if(e.uncomputation){
+				foreach(k;before) edge(k,e.node);
+				before=[];
+			}
+			before~=e.node;
+		}
+		auto sources=BranchSources(branches[i]);
+		auto needed=candidates.length>1?sources.lastNeeded():typeof(sources.lastNeeded()).init;
+		foreach(k,d;candidates){
+			auto from=sources.of(d[1][i]);
+			foreach(x,p;varNode) if(from.contains(x)) edge(p,merges[k]);
+			if(readsMerged[i]) foreach(j,c;candidates) if(j!=k&&(from.contains(c[1][i])||from.consumed.any!(x=>needed.get(x,0)>firstReads[j][i]))) edge(merges[j],merges[k]); // (also if it consumes a version that is needed after the first read of the merged one, e.g., `y` for `if x { if y { z:=X(z); } } y:=X(y);`)
+		}
 	}
 	auto active=new bool[](candidates.length);
 	active[]=true;

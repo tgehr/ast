@@ -2451,6 +2451,7 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	}
 	auto dep=ite.cond.getDependency(sc);
 	static if(language==silq){
+		auto condDependencies=quantumControl?conditionDependencies(ite.cond,sc):MapX!(Declaration,Dependency).init;
 		Dependency guardDeps;
 		bool trackGuard=quantumControl&&sc.dummyWitnessActive&&!cast(Identifier)unwrap(ite.cond);
 		if(trackGuard) guardDeps=sc.expandDependency(dep);
@@ -2504,7 +2505,10 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 		if(continued&&imported!"ast.lastuse".LastUse.interleavable(continued.blscope_)) if(auto nsc=cast(NestedScope)sc) nsc.addContinuedBranch(continued.blscope_);
 	}
 	static if(language==silq) Identifier[] condForgetUses;
-	static if(language==silq) if(quantumControl&&!diverges&&!ite.isSemError()&&insideLoopBody(sc)&&sc.componentConstBlockRedefined(condConstContext)&&sc.componentConstBlockConsumedDuringBorrow(condConstContext)){ // (the branches may change what the condition reads, so it is not evaluated again after them, but the analysis of the function of the loop of `--remove-loops`, which can know more about the indices, may evaluate it again: its classical variables stay available until then)
+	static if(language==silq) SetX!Declaration condKept;
+	static if(language==silq) auto derivesAgain=quantumControl&&!diverges&&!ite.isSemError()&&sc.componentConstBlockRedefined(condConstContext)&&sc.derivesConditionAgain(condConstContext,ite.cond,condKept,condDependencies);
+	static if(language==silq) ite.condForget=null,ite.condKept=[],ite.condKeptReads=[]; // (of an earlier analysis)
+	static if(language==silq) if(!derivesAgain&&condKept.length&&insideLoopBody(sc)){ // (the branches may change what the condition reads, so it is not evaluated again after them, but the analysis of the function of the loop of `--remove-loops`, which can know more about the indices, may evaluate it again: its classical variables stay available until then)
 		SetX!Declaration seen;
 		foreach(id;ite.cond.freeIdentifiers){
 			auto meaning=id.meaning&&!id.meaning.isToplevelDeclaration()?sc.peekSymtab(id.meaning.getId,true):null;
@@ -2522,14 +2526,20 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 		}
 	}
 	static if(language==silq) // TODO: can we avoid doing this?
-	if(quantumControl&&!diverges&&!ite.isSemError()&&sc.componentConstBlockRedefined(condConstContext)&&!sc.componentConstBlockConsumedDuringBorrow(condConstContext)){
+	if(derivesAgain){
 		Expression[] nondeterministic;
 		collectNondeterministicSubexpressions(ite.cond,nondeterministic);
 		IdMapSX!(Expression,bool) sharedNodes;
 		foreach(e;nondeterministic) sharedNodes[e]=true;
+		SetX!Declaration keptAs; // (those of `condKept` whose reads in `condForget` mention the new version, whose value the code generator replaces: the ones that a function in the condition captures)
+		keepConditionReads(ite,sc,condKept,sharedNodes,keptAs);
 		void reanalyzeCondForget(){
 			Expression.CopyArgs cargs;
-			cargs.mapExp=(Expression e,ref Expression.CopyArgs args)=>e in sharedNodes?e:null;
+			cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
+				if(e in sharedNodes) return e;
+				if(auto id=cast(Identifier)e) if(id.meaning&&id.meaning in condKept&&id.meaning !in keptAs) return keptRead(id);
+				return null;
+			};
 			auto condForget=ite.cond.copy(cargs);
 			condForget=expressionSemantic(condForget,expSemContext(sc,ConstResult.yes,InType.no));
 			sc.clearConsumed();
@@ -2537,7 +2547,8 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 			propErr(condForget,ite);
 			ite.condForget=condForget;
 		}
-		if(hasLocalScope(ite.cond)){ // (local declarations and scopes, e.g., of a `let` expression or a lambda, cannot be shared with the entry condition)
+		if(ite.isSemError()){} // (see `keepConditionReads`)
+		else if(hasLocalScope(ite.cond)){ // (local declarations and scopes, e.g., of a `let` expression or a lambda, cannot be shared with the entry condition)
 			reanalyzeCondForget();
 		}else{
 			bool reanalyze=false;
@@ -2548,6 +2559,7 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 				if(e in sharedNodes) return e;
 				if(auto id=cast(Identifier)e){
 					if(!id.meaning||id.meaning.isToplevelDeclaration()) return null;
+					if(id.meaning in condKept) return keptRead(id);
 					if(auto meaning=sc.peekSymtab(id.meaning.getId,true)){
 						if(cast(DeadDecl)meaning){ // (e.g., consumed within the branches)
 							reanalyze=true;
@@ -2595,6 +2607,82 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	return ite;
 }
 
+static if(language==silq)
+bool evaluatesPartially(Expression e){ return cast(BinaryExp!(Tok!"&&"))e||cast(BinaryExp!(Tok!"||"))e||cast(IteExp)e||cast(LetExp)e||cast(LambdaExp)e||cast(VectorForExp)e; } // (it does not evaluate its components in any case, or in another scope)
+static if(language==silq)
+Identifier readComponent(Expression e,bool classical=false){ // (the variable of which `e` reads a quantum component, or a classical one, e.g., `x` for `x[0][1]`)
+	if(!e.constLookup||!e.type||(classical?!e.type.isClassical():!e.type.isQuantum())||!cast(IndexExp)e&&!cast(SliceExp)e) return null;
+	for(;;){
+		if(auto idx=cast(IndexExp)e) e=idx.e;
+		else if(auto sl=cast(SliceExp)e) e=sl.e;
+		else return cast(Identifier)e;
+	}
+}
+static if(language==silq)
+bool readsComponentsPartially(Expression cond,ref SetX!Declaration decls){ // (whether the condition reads components of the variables `decls` that it does not read in any case, e.g., `x[0]` in `a&&x[0]`)
+	bool visit(Expression e,bool partially){
+		if(auto id=readComponent(e)) if(id.meaning&&id.meaning in decls) return partially;
+		foreach(c;e.components) if(visit(c,partially||evaluatesPartially(e))) return true;
+		return false;
+	}
+	return visit(cond,false);
+}
+static if(language==silq)
+MapX!(Declaration,Dependency) conditionDependencies(Expression cond,Scope sc){ // (of the variables that the condition reads, if it does not evaluate all of its subexpressions in any case, see `Scope.derivesConditionAgain`)
+	MapX!(Declaration,Dependency) r;
+	bool partially=false;
+	foreach(x;cond.subexpressions) if(evaluatesPartially(x)){ partially=true; break; }
+	if(partially) foreach(x;cond.subexpressions) if(auto id=cast(Identifier)x)
+		if(id.meaning&&!id.meaning.isToplevelDeclaration()&&id.meaning !in r&&sc.dependencyTracked(id.meaning)) r[id.meaning]=sc.getDependency(id.meaning).dup;
+	return r;
+}
+static if(language==silq)
+void keepConditionReads(IteExp ite,Scope sc,ref SetX!Declaration kept,ref IdMapSX!(Expression,bool) shared_,ref SetX!Declaration keptAs){ // (sets `ite.condKept` and `ite.condKeptReads` for the variables `kept`; only the values of the components that the condition reads in any case are kept until after the branches, not those of their variables; also those of the classical components of all variables that the branches change)
+	SetX!Declaration whole,captured; // (read otherwise, or by a function in the condition)
+	Expression[] reads;
+	void visit(Expression e,bool unconditional){
+		if(!e||e in shared_) return;
+		if(auto id=readComponent(e,true)) if(id.meaning&&!id.meaning.isToplevelDeclaration()&&sc.isRedefined(id.meaning)){ // (without a copy)
+			reads~=e;
+			return;
+		}
+		if(unconditional) if(auto id=readComponent(e)) if(id.meaning&&id.meaning in kept){
+			reads~=e;
+			return;
+		}
+		if(auto id=cast(Identifier)e) if(id.meaning&&id.meaning in kept) whole.insert(id.meaning);
+		if(cast(LambdaExp)e||cast(VectorForExp)e){
+			foreach(x;e.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&id.meaning in kept){
+				whole.insert(id.meaning);
+				captured.insert(id.meaning);
+			}
+			return;
+		}
+		foreach(c;e.components) visit(c,unconditional&&!evaluatesPartially(e));
+	}
+	visit(ite.cond,true);
+	foreach(e;reads) shared_[e]=true;
+	ite.condKeptReads=reads;
+	foreach(d;kept) if(d in whole){
+		auto as=d;
+		if(d in captured){
+			keptAs.insert(d);
+			auto cur=sc.peekSymtab(d.getId,true);
+			if(!cur||cast(DeadDecl)cur) continue; // (the analysis of the copy of the condition reports that it is not available)
+			if(typeForDecl(cur)!=typeForDecl(d)){
+				if(!d.isSemError()&&!cur.isSemError()) sc.error(format("the condition is evaluated again after the branches to uncompute it, but they change the type of `%s`, which a function in it captures, from `%s` to `%s`",d.getName,typeForDecl(d),typeForDecl(cur)),ite.cond.loc);
+				ite.setSemForceError();
+			}
+			as=cur;
+		}
+		ite.condKept~=[d,as];
+	}
+}
+static if(language==silq)
+Identifier keptRead(Identifier id){ // (an analyzed copy)
+	Expression.CopyArgs cargs={preserveSemantic:true};
+	return id.copy(cargs);
+}
 static if(language==silq)
 AbortingBranchEnd abortingBranchEnd(CompoundExp branch){ // (of a branch that diverges, unless it returns on every path, see `continueAbortingBranches`)
 	auto bs=branch.blscope_;
@@ -16320,6 +16408,7 @@ void determineType(ref Expression e,ExpSemContext context,void delegate(Expressi
 }
 
 ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
+	ret.scope_=sc;
 	if(ret.isSemCompleted()) return ret;
 	if(ret.sstate==SemState.started) return ret;
 	flags|=StmFlags.classicalReturn;

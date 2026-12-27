@@ -1241,7 +1241,7 @@ abstract class Scope{
 			}
 		return any;
 	}
-	private bool isRedefined(Declaration decl){
+	final bool isRedefined(Declaration decl){
 		auto current=peekSymtab(decl.getId,true);
 		if(!current&&decl.scope_&&decl.scope_.getFunction() !is getFunction()) return false; // (a capture, which the function cannot change, e.g., `xs` for `if xs[i]{ … }` in a local function)
 		return current !is decl;
@@ -1251,6 +1251,37 @@ abstract class Scope{
 			if(isRedefined(ccb.decl))
 				return true;
 		return false;
+	}
+	static if(language==silq)
+	final bool derivesConditionAgain(ConstBlockContext context,Expression cond,ref SetX!Declaration kept,ref MapX!(Declaration,Dependency) dependenciesBefore){ // (whether the branches of the quantum condition `cond`, whose analysis started at `context`, change components of a variable of which it only reads others, so that it is evaluated again after them with the new version to uncompute it, e.g., `w` for `if w[0]&&z { w[1]:=H(w[1]); } else { z=true:𝔹; }`; `kept`: the other variables that it reads and whose values the branches change, e.g., `z`; `dependenciesBefore`: see `conditionDependencies`)
+		import ast.semantic_:readComponent;
+		SetX!Declaration changed;
+		IdMapSX!(Expression,bool) classical; // (the variables of which it reads a classical component, whose value is kept in any case, see `ast.semantic_.keepConditionReads`)
+		foreach(x;cond.subexpressions) if(auto id=readComponent(x,true)) classical[id]=true;
+		foreach(x;cond.subexpressions){
+			auto id=cast(Identifier)x;
+			auto decl=id&&id !in classical?id.meaning:null;
+			if(!decl||decl.isToplevelDeclaration()||decl.scope_&&decl.scope_ !is this&&decl.scope_.isNestedIn(this)||!isRedefined(decl)) continue; // (not a variable of a `let` in the condition)
+			auto current=peekSymtab(decl.getId,true);
+			bool component=false,consumed=id.consumedDuringBorrow;
+			foreach(ccb;componentConstBlocks[context.numComponentConstBlocks..$]) if(ccb.read is id||ccb.read.id==id.id&&ccb.read.loc.rep is id.loc.rep){ // (a copy for a read in a nested scope, e.g., of `x[0]` in `a&&x[0]`, see `mergeDeclProps`)
+				component=true;
+				consumed|=ccb.read.consumedDuringBorrow;
+			}
+			if(!current||cast(DeadDecl)current||current.canonicalSource !is decl.canonicalSource&&(!component||consumed)) kept.insert(decl);
+			else if(component) changed.insert(decl);
+		}
+		import ast.semantic_:typeForDecl,readsComponentsPartially;
+		bool derives=false,recomputes=true;
+		foreach(decl;changed) if(decl !in kept){
+			derives=true;
+			auto type=typeForDecl(decl);
+			auto dep=dependenciesBefore.get(decl,Dependency(!(type&&type.isClassical())));
+			if(dep.isTop) recomputes=false;
+			else foreach(x;dep.dependencies) if(isRedefined(x)) recomputes=false;
+		}
+		if(!derives||!kept.length||!recomputes) return derives;
+		return !readsComponentsPartially(cond,kept); // (otherwise, whole aggregates would have to be kept: the backend computes the condition from the versions before the branches again, which it can compute from their dependencies)
 	}
 	final bool componentConstBlockConsumedDuringBorrow(ConstBlockContext context){
 		foreach(ccb;componentConstBlocks[context.numComponentConstBlocks..$])
@@ -1262,8 +1293,9 @@ abstract class Scope{
 		Expression expr;
 		Dependency dep;
 		Identifier read; // for recordConstBlockedConsumption
+		Expression component; // (that the use replaces, if any, whose aggregate it only borrows, e.g., `x[0]` for `x[0]=true;`)
 		TrackedTemporary dup(){
-			return TrackedTemporary(expr,dep.dup);
+			return TrackedTemporary(expr,dep.dup,read,component);
 		}
 	}
 	final bool trackTemporary(Expression expr){
@@ -1335,7 +1367,7 @@ abstract class Scope{
 		}
 		typeConstBlockLog.length=j;
 	}
-	final void recordConstBlockedConsumption(Identifier read,Identifier use)in{
+	final void recordConstBlockedConsumption(Identifier read,Identifier use,Expression component=null)in{
 		assert(!!read.meaning);
 		assert(read.scope_);
 	}do{
@@ -1343,7 +1375,7 @@ abstract class Scope{
 		import ast.semantic_:getDependency;
 		auto dep=getDependency(read,read.scope_); // can already be top, will cause an error later
 		substituteConsumed(dep,read.scope_.consumedDepLog); // (that of a version which the scope has already split into the branches, e.g., `t` for the lazy consumption in `if t { a:=X(a); } else { if c { x:=X(t); } }` after `t:=dup(a);`, which the merge of the inner branches performs when `a` is gone)
-		read.scope_.trackedTemporaries~=TrackedTemporary(use,dep,read);
+		read.scope_.trackedTemporaries~=TrackedTemporary(use,dep,read,component);
 	}
 	final void recordImplicitDup(Identifier id)in{
 		assert(!!id);
@@ -1483,12 +1515,14 @@ abstract class Scope{
 			}
 			if(auto id=cast(Identifier)tt.expr){
 				if(tt.read){ // non-recomputable const-blocked consumption
-					if(id.meaning&&(!id.constLookup&&!id.implicitDup)){
+					if(id.meaning&&(tt.component||!id.constLookup&&!id.implicitDup)){
 						success=false;
 						assert(tt.read.meaning);
 						if(!id.isSemError()){ // (otherwise it is reported, also for the read of another enclosing condition)
 							blockConst(tt.read.meaning,tt.read); // TODO: why needed?
 							auto reported=tt.read.meaning.isSemError();
+							import ast.semantic_:checkNonConstDecl;
+							if(tt.component&&!reported&&!checkNonConstDecl("assign to",tt.read.meaning,id.loc,tt.read.scope_,false,false,true)) tt.read.meaning.setSemForceError();
 							if(tt.read.scope_.checkConsumable(id,tt.read.meaning))
 								assert(tt.read.meaning.isSemError);
 							else if(!reported) explainUnknownDependency(tt.read.meaning,tt.dep);
@@ -1806,6 +1840,20 @@ abstract class Scope{
 		if(declProps.numMoves) declProps.numMoves--;
 	}
 	Q!(Declaration,Identifier)[] pendingConsumptions;
+	final bool consumesOnlyAt(Id id,Scope path){ // (of a variable from outside this scope that this scope or a nested one consumed: so far, only on the path of `path`, a nested scope whose analysis is in progress, e.g., one that returns, or on other paths that do not reach the end of this scope, so that the others keep its value)
+		if(!path||!path.isNestedIn(this)) return false;
+		bool keeps(Declaration d){ // (the value from outside)
+			auto source=d.canonicalSource;
+			return source.scope_&&!source.scope_.isNestedIn(this);
+		}
+		if(auto cur=rnsymtab.get(id,null)) return !cast(DeadDecl)cur&&keeps(cur);
+		bool found=false;
+		foreach(p;pendingConsumptions) if(p[0].getId==id){
+			if(!keeps(p[0])||!p[1].scope_||!p[1].scope_.isNestedIn(path)) return false;
+			found=true;
+		}
+		return found;
+	}
 	final ConsumedDecl recordConsumption(Declaration decl,Identifier use){
 		if(allowMerge){
 			if(use) pendingConsumptions~=q(decl,use);
@@ -1897,7 +1945,7 @@ abstract class Scope{
 						}
 					}
 				}
-				if(!constBlockEnded) foreach(r;constReadsThroughSplits(decl)) recordConstBlockedConsumption(r,use); // (after the end of the `const` block, `LastUse.checkConsumable` checks the dependency as it was there, e.g., `x` for `y:=dup(x); z:=cnot(y,y); return (x,z);`, whose consumption processes the last use of `y` first)
+				if(!constBlockEnded) foreach(r;constReadsThroughSplits(decl)) recordConstBlockedConsumption(r,use,consumedComponent); // (after the end of the `const` block, `LastUse.checkConsumable` checks the dependency as it was there, e.g., `x` for `y:=dup(x); z:=cnot(y,y); return (x,z);`, whose consumption processes the last use of `y` first)
 			}
 		}
 	}
@@ -2818,7 +2866,7 @@ abstract class Scope{
 		}
 	}
 
-	auto controlDependency=Dependency(false,SetX!Declaration.init);
+	auto controlDependency=Dependency(false,SetX!Declaration.init); // (of the condition whose branch this scope is, not of those around it: like the versions that a branch defines, those that it merges only depend on them after the enclosing merge)
 	void addControlDependency(Dependency dep){
 		static if(language==silq){ // (the versions of the variables that are visible in this scope, e.g., the split of `b` into a branch of `if b`, whose analysis splits it before the control is added, and which the condition of a nested `if b` mentions: a dependency has one version of each variable, see `Dependency.getIds`)
 			Declaration[2][] splits;
@@ -3101,8 +3149,10 @@ abstract class Scope{
 		}
 		if(consumingUse) if(auto vd=cast(VarDecl)ndecl) if(!vd.outOfScopeCause){
 			record(vd);
-			if(!isConstLocal(vd)&&lu.kind==LastUse.Kind.constUse&&lu.prevImplicitDup)
-				vd.outOfScopeDup=lu.prevImplicitDup.use;
+			if(!isConstLocal(vd)){
+				auto uses=lu.implicitDupUses();
+				if(uses[1]) vd.outOfScopeDup=uses[0];
+			}
 		}
 		if(consumingUse&&lu.kind==LastUse.Kind.lazyMerge&&lu.prevImplicitDup) if(auto vd=cast(VarDecl)lu.prevImplicitDup.decl) if(!vd.outOfScopeCause) record(vd); // (cancelled if all branches forget their versions at the split)
 		if(unusedSplit){
@@ -3215,7 +3265,15 @@ abstract class Scope{
 		return r;
 	}
 	final Fact[] visibleEqualities(){ // (the visible facts that equate values, which the comparisons use, see `ast.semantic_.factSubstitution`; the others only serve the alias analysis, see `ast.semantic_.factsDistinct`, also the equalities `Fact.aliasOnly`)
-		return visibleFacts().filter!(f=>f.equal&&!f.aliasOnly).array;
+		static bool equality(ref Fact f){ return f.equal&&!f.aliasOnly; }
+		for(Scope s=this;;s=s.parentScope()){ // (usually, there is none: then nothing is allocated)
+			if(!s) return null;
+			if(cast(RawProductScope)s) continue;
+			auto bs=cast(BlockScope)s;
+			if(!bs) return null;
+			if(bs.facts.any!equality) break;
+		}
+		return visibleFacts().filter!equality.array;
 	}
 	static bool passesThrough(Scope sc){ // (`sc` is a branch of a conditional under quantum control whose branches do not return: the code generator does not split the variables that all of its branches keep on their paths that do not abort, as the paths that abort do not need their values, see `ScopeWriter.genSplit` in hqir.d, so that consumptions on those paths do not change the dependencies, as without quantum control)
 		static if(language==silq){
@@ -3440,7 +3498,6 @@ abstract class Scope{
 		assert(r.parent is this);
 	}do{
 		static if(language==silq) if(auto ns=cast(NestedScope)this) if(auto log=ns.continuedLog) if(r !in log.scopeCreatedAt) log.scopeCreatedAt[r]=log.branches.length;
-		r.controlDependency.joinWith(controlDependency); // TODO: replace
 		r.quantumControlled|=quantumControlled;
 		r.dependencies=dependencies.dup;
 		r.symtab=symtab.dup;
@@ -3608,6 +3665,14 @@ abstract class Scope{
 			if(deps.mentioning(sym).length) foreach(m;mergingScopes) if(auto mb=cast(BlockScope)m) mb.keptContinued=true;
 			return true;
 		}
+		bool passesUnchanged(NestedScope sc,Declaration sym){ // (the merged version has the value of the version of `sc`, the only branch that reaches the merge, for a classical condition, or for a quantum one if it keeps the version from before the conditional, which the code generator does not split, see `passesThrough`: it does not depend on the condition, e.g., `j` for `if x { y:=X(y); } else { j-=2; assert(false); }`)
+			if(scopes.length>1) return false;
+			if(!quantumControl) return true;
+			static if(language==silq){
+				auto bs=cast(BlockScope)sc;
+				return bs&&passesThrough(bs)&&sym.getId in bs.keptValues;
+			}else return false;
+		}
 		auto unreachableMerge=inUnreachableCode(); // (the branches do not need to forget their variables)
 		auto keys=new MergeKeys(this,scopes);
 		auto numErrors=handler.errorsHere;
@@ -3727,7 +3792,7 @@ abstract class Scope{
 			if(type) return unfoldTypeVariables(type,(Declaration d)=>d.scope_&&unfolded.any!(sc=>d.scope_.isNestedIn(sc)));
 			return type;
 		}
-		foreach(sc;scopes) if(auto bs=cast(BlockScope)sc){ bs.eagerMerges=null; bs.keptValues=SetX!Id.init; bs.keptAfterAbort=false; bs.mergeWitnesses=null; } // (of an earlier analysis)
+		foreach(sc;scopes) if(auto bs=cast(BlockScope)sc){ bs.eagerMerges=null; bs.readsMerged=false; bs.keptValues=SetX!Id.init; bs.keptAfterAbort=false; bs.mergeWitnesses=null; } // (of an earlier analysis)
 		foreach(sc;mergingScopes) if(auto bs=cast(BlockScope)sc) bs.keptContinued=false;
 		static if(language==silq) if(!isLoop&&scopes.all!(s=>LastUse.isBranch(s))){ // (see `BlockScope.keptValues`)
 			SetX!Id keptValues;
@@ -3752,6 +3817,18 @@ abstract class Scope{
 			auto keptAfterAbort=!scopes.any!((s){ auto bs=cast(BlockScope)s; return bs&&bs.returnsOnSomePath; });
 			foreach(sc;scopes) if(auto bs=cast(BlockScope)sc){ bs.keptValues=keptValues; bs.keptAfterAbort=keptAfterAbort; }
 		}
+		static bool staysKnown(Scope s,Declaration d){ // (the dependency of the version `d` is known and only mentions `const` parameters, which are always available: values computed from it keep that dependency)
+			auto dep=s.getDependency(d);
+			if(dep.isTop) return false;
+			foreach(x;dep.dependencies){
+				while(x.splitFrom) x=x.splitFrom;
+				auto p=cast(Parameter)x;
+				if(!p||!p.isConst) return false;
+			}
+			return true;
+		}
+		static bool hasDependents(Scope s,Declaration d){ return s.dependencies.mentioning(d).any!(k=>k !is d); }
+		static bool readsMerged(Scope s){ auto bs=cast(BlockScope)s; return bs&&bs.readsMerged; }
 		SetX!Id eagerIds; // (variables whose versions in the branches have no known dependency in some branch, but values that are merged as well depend on them: those depend on the merged versions instead, which the code generator merges first, see `genEagerMerges` in hqir.d)
 		static if(language==silq) if(!isLoop&&scopes.length>1&&scopes.all!(s=>LastUse.interleavable(s)&&!(cast(BlockScope)s).returnsOnSomePath)){
 			import ast.semantic_:typeForDecl;
@@ -3769,15 +3846,35 @@ abstract class Scope{
 					foreach(k;s.dependencies.mentioning(d)){
 						if(k is d) continue;
 						auto v=s.dependencies.get(k);
-						if(!LastUse.readsSplitAtDefinition(s,d,k,v)) readsOnly=false;
-						else if(s.getDependency(d).isTop&&scopes.all!(t=>t.rnsymtab.get(k.getId,null)&&!cast(DeadDecl)t.rnsymtab.get(k.getId,null))) dependents=true; // (merged as well)
+						if(!LastUse.readsSplitAtDefinition(s,d,k,v,false,null,true)) readsOnly=false;
+						else if(s.getDependency(d).isTop&&scopes.all!((t){ auto tk=t.rnsymtab.get(k.getId,null); return tk&&!cast(DeadDecl)tk&&!(t.dependencyTracked(tk)&&t.getDependency(tk).isTop); })) dependents=true; // (merged as well, with a known dependency)
 					}
 					if(!readsOnly){ versions=null; break; }
 					versions~=d;
 				}
 				if(versions.length&&dependents&&!versions.all!(v=>v is versions[0])) candidates~=q(id,versions);
 			});
-			if(candidates.length) eagerIds=eagerMergeOrder(this,scopes,candidates);
+			if(candidates.length) eagerIds=eagerMergeOrder(this,scopes,candidates,iota(scopes.length).map!(i=>candidates.any!(c=>!staysKnown(scopes[i],c[1][i])&&hasDependents(scopes[i],c[1][i]))).array);
+			foreach(i,s;scopes){
+				if(!candidates.any!(c=>c[0] in eagerIds&&!staysKnown(s,c[1][i])&&hasDependents(s,c[1][i]))) continue;
+				(cast(BlockScope)s).readsMerged=true;
+				Declaration[] versions;
+				keys.forEach(s.rnsymtab,(Declaration k){ if(!cast(DeadDecl)k&&s.dependencyTracked(k)&&!s.getDependency(k).isTop) versions~=k; });
+				auto sources=BranchSources(s);
+				foreach(k;versions){ // (those whose known dependency does not mention a version of `eagerIds` that they are computed from depend on its merged version, e.g., `z` for `w:=0:𝔹; if q { if r&&w { z:=X(z); } } else { w:=H(w); if w { z:=X(z); r:=H(r); } }`)
+					SetX!Declaration available;
+					foreach(x;s.getDependency(k).dependencies) available.insert(BranchSources.unsplit(x));
+					auto from=sources.of(k,(Declaration x)=>!!(x in available));
+					auto dep=Dependency(false);
+					foreach(c;candidates){
+						if(c[0] !in eagerIds||c[1][i] is k) continue;
+						if(BranchSources.unsplit(c[1][i]) !in available&&from.contains(c[1][i])) dep.dependencies.insert(c[1][i]);
+					}
+					if(!dep.dependencies.length) continue;
+					s.addDependencies([q(k,dep)],true);
+					if(!i) addDependencies([q(k,dep.dup)],true);
+				}
+			}
 		}
 		bool packs(Expression type){ // (`type` mentions a local of a branch whose values a union keeps, e.g., the witness of a union, see `isPackable`)
 			if(type) foreach(id;type.freeIdentifiers) if(id.meaning&&(id.meaning in goneConstLocals&&isPackable(id.meaning)||id.meaning in goneLocals)) return true;
@@ -3878,14 +3975,11 @@ abstract class Scope{
 				//dependencies.replace(sym,var); // reverse-inherit dependencies
 				pushUp(nestedControlDependency,sym); // TODO: needed?
 				auto dep=getDependency(sym);
-				static if(language==silq){
-					auto bs0=cast(BlockScope)scopes[0];
-					auto kept=quantumControl&&scopes.length==1&&bs0&&passesThrough(bs0)&&sym.getId in bs0.keptValues; // (the only branch that reaches the merge keeps the version from before the conditional, which the code generator does not split, see `passesThrough`: it does not depend on the condition, e.g., `j` for `if x { y:=X(y); } else { j-=2; assert(false); }`)
-				}else enum kept=false;
-				if(!kept) dep.joinWith(nestedControlDependency);
+				auto continues=keptContinuation(scopes[0],sym,dependencies);
+				if(!continues&&!passesUnchanged(scopes[0],sym)) dep.joinWith(nestedControlDependency); // (e.g., not for `y` in `if y>1 { x+=y; if x>1 { if false { y=dup(n); } } }`, on which the condition `x>1` depends)
 				addDependency(var,dep);
-				if(scopes.length==1&&!loweredReturns&&!uncontinued||sym.getId in eagerIds) continueDependencies(sym,var); // (the only branch that reaches the merge, e.g., `o` in `o:=dup(x); if n>0 { assert(false); } forget(o);`, or values computed from it depend on the merged version, see `eagerIds`)
-				else if(keptContinuation(scopes[0],sym,dependencies)) continueDependencies(sym,var);
+				if(scopes.length==1&&!loweredReturns&&!uncontinued||sym.getId in eagerIds&&readsMerged(scopes[0])) continueDependencies(sym,var); // (the only branch that reaches the merge, e.g., `o` in `o:=dup(x); if n>0 { assert(false); } forget(o);`, or values computed from it depend on the merged version, see `eagerIds`)
+				else if(continues) continueDependencies(sym,var);
 				else pushDependencies(sym,false,lossCause(sym));
 				if(sym.isSemError())
 					var.setSemForceError();
@@ -4010,12 +4104,13 @@ abstract class Scope{
 						//sc.dependencies.replace(osym,sym); // reverse-inherit dependencies
 						auto dep=sc.getDependency(osym);
 						// dep.joinWith(sc.controlDependency); // TODO
-						dep.joinWith(nestedControlDependency);
+						auto continues=unknownAfterMerge&&keptContinuation(sc,osym,sc.dependencies);
+						if(!continues&&!passesUnchanged(sc,osym)) dep.joinWith(nestedControlDependency);
 						sc.addDependency(sym,dep);
-						if(sym.getId in eagerIds){
-							if(auto bs=cast(BlockScope)sc) bs.eagerMerges~=sym;
+						if(sym.getId in eagerIds) if(auto bs=cast(BlockScope)sc) bs.eagerMerges~=sym;
+						if(sym.getId in eagerIds&&readsMerged(sc)){
 							sc.continueDependencies(osym,sym);
-						}else if(!unknownAfterMerge||keptContinuation(sc,osym,sc.dependencies)) sc.continueDependencies(osym,sym); // (the code after the conditional continues the branch: the merged version has the value of the version of the branch, e.g., `a` for `v:=dup(a); if k { return a; } else { t:=measure(v); } forget(v);`)
+						}else if(!unknownAfterMerge||continues) sc.continueDependencies(osym,sym); // (the code after the conditional continues the branch: the merged version has the value of the version of the branch, e.g., `a` for `v:=dup(a); if k { return a; } else { t:=measure(v); } forget(v);`)
 						else sc.pushDependencies(osym,false,lossCause(osym),unknownAfterMerge);
 					}
 					if(!cast(DeadDecl)sym){
@@ -5881,6 +5976,7 @@ class BlockScope: NestedScope{
 	bool isBranch=false; // (of a conditional, see `LastUses.dependencyAtSplit`)
 	Expression conditional; // (of a branch, for diagnostics, see `cancelDup`)
 	Q!(LastUse,size_t)[] uncomputations; // (in the branch and its nested scopes, with the numbers of the events of the code after the conditional at them, see `checkBranchOrder` and `LastUse.noteBranchEvent`)
+	bool readsMerged=false; // (the reads of the last versions of the variables of `eagerMerges` that values merged after them are computed from become reads of the merged versions, on which those values depend; otherwise, the values keep the known dependencies of those versions, e.g., `x` for `w:=0:𝔹; if q { if w { x:=X(x); } } else { w:=H(w); if w { y:=X(y); } }`)
 	Declaration[] eagerMerges; // (merged versions of variables whose versions in the branch have no known dependency, which values merged after them depend on instead, see `Scope.merge`)
 	static if(language==silq) Q!(Declaration,Expression,Expression)[] entryConversions; // (of a loop body: the variables from outside whose types the loop weakens at its start, with their types before the loop and in it, which the interpreter converts before the first iteration, see `ast.semantic_.recordLoopEntryConversions`)
 	Q!(VarDecl,Expression)[] mergeWitnesses; // (the `const` locals that the merge declares in the enclosing scope for the locals of the branches that the types of the merged variables mention, with their values in this branch, see `Scope.merge`)
