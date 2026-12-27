@@ -204,9 +204,12 @@ class TupleConversion: Conversion{ // constant-length vectors or tuples
 		assert(tpfrom&&tpto);
 		assert(tpfrom.length==elements.length);
 		assert(tpto.length==elements.length);
-		assert(iota(elements.length)
-		       .all!(i=>isNoOpConversion(tpfrom[i],elements[i].from)&&
-		                isNoOpConversion(elements[i].to,tpto[i])));
+		size_t i=0; // (the components of a run have the same conversion)
+		foreach(pair;componentPairs(tpfrom,tpto)){
+			assert(isNoOpConversion(pair.a,elements[i].from)&&isNoOpConversion(elements[i].to,pair.b));
+			assert(elements[i+1..i+pair.count].all!(e=>e is elements[i]||isNoOpConversion(pair.a,e.from)&&isNoOpConversion(e.to,pair.b)));
+			i+=pair.count;
+		}
 	}do{
 		this.elements=elements;
 		super(from,to);
@@ -257,6 +260,15 @@ class ArrayConversion: Conversion{
 	}
 }
 
+private bool convertComponents(bool witness)(ComponentPairs pairs,TypeAnnotationType annotationType,out Conversion[] elements){ // (whether the types of all pairs of corresponding components have a conversion, with the conversion of each component; those of the same types share it)
+	foreach(pair;pairs){
+		auto next=typeExplicitConversion!witness(pair.a,pair.b,annotationType);
+		if(!next) return false;
+		static if(witness) elements~=next.repeat(pair.count).array;
+	}
+	return true;
+}
+
 Ret!witness tupleToTuple(bool witness)(Expression from,Expression to,TypeAnnotationType annotationType){
 	auto vec1=cast(VectorTy)from, vec2=cast(VectorTy)to;
 	auto arr1=cast(ArrayTy)from, arr2=cast(ArrayTy)to;
@@ -275,12 +287,10 @@ Ret!witness tupleToTuple(bool witness)(Expression from,Expression to,TypeAnnotat
 		}
 	}
 	auto tpl1=from.isTupleTy(), tpl2=to.isTupleTy();
-	if(tpl1&&tpl2&&tpl1.length==tpl2.length){
-		auto next=iota(tpl1.length).map!(i=>typeExplicitConversion!witness(tpl1[i],tpl2[i],annotationType));
-		static if(witness){
-			auto elements=next.array;
-			if(elements.all!(x=>!!x)) return new TupleConversion(from,to,elements);
-		}else if(next.all) return true;
+	Conversion[] elements;
+	if(tpl1&&tpl2&&tpl1.length==tpl2.length&&convertComponents!witness(componentPairs(tpl1,tpl2),annotationType,elements)){
+		static if(witness) return new TupleConversion(from,to,elements);
+		else return true;
 	}
 	if(arr1&&arr2){
 		if(auto next=typeExplicitConversion!witness(arr1.next,arr2.next,annotationType)){
@@ -288,35 +298,25 @@ Ret!witness tupleToTuple(bool witness)(Expression from,Expression to,TypeAnnotat
 			else return true;
 		}
 	}
-	if(tpl1&&arr2){
-		auto next=iota(tpl1.length).map!(i=>typeExplicitConversion!witness(tpl1[i],arr2.next,annotationType));
+	bool convertsTo(Expression next){ return convertComponents!witness(componentPairs(tpl1.runs,uniformRuns(next,tpl1.length)),annotationType,elements); }
+	bool convertsFrom(Expression next){ return convertComponents!witness(componentPairs(uniformRuns(next,tpl2.length),tpl2.runs),annotationType,elements); }
+	if(tpl1&&arr2&&convertsTo(arr2.next)){
 		static if(witness){
-			auto elements=next.array;
-			if(elements.all!(x=>!!x)){
-				auto nvec2=vectorTy(arr2.next, tpl1.length);
-				return trans(new TupleConversion(from,nvec2,elements),new VectorToArrayConversion(nvec2,arr2));
-			}
-		}else if(next.all) return true;
+			auto nvec2=vectorTy(arr2.next, tpl1.length);
+			return trans(new TupleConversion(from,nvec2,elements),new VectorToArrayConversion(nvec2,arr2));
+		}else return true;
 	}
-	if(tpl1&&vec2&&isEqual(LiteralExp.makeInteger(tpl1.length),vec2.num,null)){ // TODO: redundant?
-		auto next=iota(tpl1.length).map!(i=>typeExplicitConversion!witness(tpl1[i],vec2.next,annotationType));
+	if(tpl1&&vec2&&isEqual(LiteralExp.makeInteger(tpl1.length),vec2.num,null)&&convertsTo(vec2.next)){ // TODO: redundant?
 		static if(witness){
-			auto elements=next.array;
-			if(elements.all!(x=>!!x)){
-				auto nvec2=vectorTy(vec2.next,tpl1.length); // (e.g., for `!𝔹^n` after `n:=3`)
-				return trans(new TupleConversion(from,nvec2,elements),new NoOpConversion(nvec2,to));
-			}
-		}else if(next.all) return true;
+			auto nvec2=vectorTy(vec2.next,tpl1.length); // (e.g., for `!𝔹^n` after `n:=3`)
+			return trans(new TupleConversion(from,nvec2,elements),new NoOpConversion(nvec2,to));
+		}else return true;
 	}
-	if(vec1&&tpl2&&isEqual(vec1.num,LiteralExp.makeInteger(tpl2.length),null)){ // TODO: redundant?
-		auto next=iota(tpl2.length).map!(i=>typeExplicitConversion!witness(vec1.next,tpl2[i],annotationType));
+	if(vec1&&tpl2&&isEqual(vec1.num,LiteralExp.makeInteger(tpl2.length),null)&&convertsFrom(vec1.next)){ // TODO: redundant?
 		static if(witness){
-			auto elements=next.array;
-			if(elements.all!(x=>!!x)){
-				auto nvec1=vectorTy(vec1.next,tpl2.length); // (e.g., for `!𝔹^n` after `n:=3`)
-				return trans(new NoOpConversion(from,nvec1),new TupleConversion(nvec1,to,elements));
-			}
-		}else if(next.all) return true;
+			auto nvec1=vectorTy(vec1.next,tpl2.length); // (e.g., for `!𝔹^n` after `n:=3`)
+			return trans(new NoOpConversion(from,nvec1),new TupleConversion(nvec1,to,elements));
+		}else return true;
 	}
 	if(annotationType==TypeAnnotationType.coercion){
 		enum checkLength=true;
@@ -346,35 +346,23 @@ Ret!witness tupleToTuple(bool witness)(Expression from,Expression to,TypeAnnotat
 				}else return true;
 			}
 		}
-		if(vec1&&tpl2){
-			auto next=iota(tpl2.length).map!(i=>typeExplicitConversion!witness(vec1.next,tpl2[i],annotationType));
+		if(vec1&&tpl2&&convertsFrom(vec1.next)){
 			static if(witness){
-				auto elements=next.array;
-				if(elements.all!(x=>!!x)){
-					auto nvec1=vectorTy(vec1.next, tpl2.length);
-					return trans(new VectorConversion(vec1,nvec1,refl(vec1.next),checkLength),new TupleConversion(nvec1,to,elements));
-				}
-			}else if(next.all) return true;
+				auto nvec1=vectorTy(vec1.next, tpl2.length);
+				return trans(new VectorConversion(vec1,nvec1,refl(vec1.next),checkLength),new TupleConversion(nvec1,to,elements));
+			}else return true;
 		}
-		if(tpl1&&vec2){
-			auto next=iota(tpl1.length).map!(i=>typeExplicitConversion!witness(tpl1[i],vec2.next,annotationType));
+		if(tpl1&&vec2&&convertsTo(vec2.next)){
 			static if(witness){
-				auto elements=next.array;
-				if(elements.all!(x=>!!x)){
-					auto nvec2=vectorTy(vec2.next, tpl1.length);
-					return trans(new TupleConversion(from,nvec2,elements),new VectorConversion(nvec2,vec2,refl(vec2.next),checkLength));
-				}
-			}else if(next.all) return true;
+				auto nvec2=vectorTy(vec2.next, tpl1.length);
+				return trans(new TupleConversion(from,nvec2,elements),new VectorConversion(nvec2,vec2,refl(vec2.next),checkLength));
+			}else return true;
 		}
-		if(arr1&&tpl2){
-			auto next=iota(tpl2.length).map!(i=>typeExplicitConversion!witness(arr1.next,tpl2[i],annotationType));
+		if(arr1&&tpl2&&convertsFrom(arr1.next)){
 			static if(witness){
-				auto elements=next.array;
-				if(elements.all!(x=>!!x)){
-					auto nvec1=vectorTy(arr1.next, tpl2.length);
-					return trans(new ArrayToVectorConversion(arr1,nvec1,checkLength),new TupleConversion(nvec1,to,elements));
-				}
-			}else if(next.all) return true;
+				auto nvec1=vectorTy(arr1.next, tpl2.length);
+				return trans(new ArrayToVectorConversion(arr1,nvec1,checkLength),new TupleConversion(nvec1,to,elements));
+			}else return true;
 		}
 	}
 	return typeof(return).init;

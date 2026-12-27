@@ -1,6 +1,7 @@
 module ast.modules;
 
 import util.tuple: Q=Tuple, q=tuple;
+import util: MapX, MapSX;
 
 import astopt;
 import ast.parser;
@@ -14,11 +15,11 @@ private TopScope preludeScope=null;
 private Source preludeSrc=null;
 private TopScope operatorScope=null;
 private Source operatorSrc=null;
-private static Q!(Expression[],TopScope)[string] modules;
+private static MapX!(string,Q!(Expression[],TopScope)) modules;
 private static Source[] moduleSources; // sources read by parseFile, for clearModuleCache
 
 void clearModuleCache(){
-	modules=null;
+	modules.clear();
 	foreach(src;moduleSources) src.dispose();
 	moduleSources=null;
 }
@@ -82,17 +83,16 @@ Scope getPreludeScope(ErrorHandler err, Location loc){
 	if(preludeScope) return preludeScope;
 	static if(language==silq) preludeScope = new LibraryScope(".prelude",err);
 	else preludeScope = new TopScope(".prelude",err);
-	Expression[string] builtinTypes=[
-		"𝔹": Bool(false),
-		"⊥": bottom(),
-		"𝟙": unit(),
-		"*": typeTy(),
-		"ℕ": ℕt(false),
-		"ℤ": ℤt(false),
-		"ℚ": ℚt(false),
-		"ℝ": ℝ(false),
-		"ℂ": ℂ(false),
-	];
+	MapX!(string,Expression) builtinTypes;
+	builtinTypes["𝔹"]=Bool(false);
+	builtinTypes["⊥"]=bottom();
+	builtinTypes["𝟙"]=unit();
+	builtinTypes["*"]=typeTy();
+	builtinTypes["ℕ"]=ℕt(false);
+	builtinTypes["ℤ"]=ℤt(false);
+	builtinTypes["ℚ"]=ℚt(false);
+	builtinTypes["ℝ"]=ℝ(false);
+	builtinTypes["ℂ"]=ℂ(false);
 	static if(language==silq){
 		builtinTypes["ctype"]=ctypeTy();
 		builtinTypes["etype"]=etypeTy();
@@ -251,7 +251,7 @@ private final class LibraryScope: TopScope{ // (parses and analyzes a declaratio
 	}
 	Source src;
 	Item[] items;
-	size_t[string] index; // (of the declaration of each name)
+	MapSX!(string,size_t) index; // (of the declaration of each name)
 	size_t[] unnamed; // (the declarations whose names are not known without parsing them: they are analyzed with the first one that is asked for)
 	int freshNamesEnd=0; // (the fresh names that the declarations took end here, see `freshNamesOfLibraries`)
 	this(string moduleName,ErrorHandler err){ super(moduleName,err); }
@@ -342,7 +342,7 @@ private final class LibraryScope: TopScope{ // (parses and analyzes a declaratio
 		return false;
 	}
 	void require(string name){
-		auto p=name in index;
+		auto p=index.getPtr(name);
 		if(!p||!items[*p].pending) return;
 		auto chosen=new bool[](items.length);
 		size_t[] todo;
@@ -357,7 +357,7 @@ private final class LibraryScope: TopScope{ // (parses and analyzes a declaratio
 			auto i=todo[$-1];
 			todo=todo[0..$-1];
 			for(auto lexer=Lexer(src,items[i].begin,items[i].end,items[i].line);!lexer.empty;lexer.popFront())
-				if(lexer.front.type==Tok!"i") if(auto j=lexer.front.name in index) choose(*j);
+				if(lexer.front.type==Tok!"i") if(auto j=index.getPtr(lexer.front.name)) choose(*j);
 		}
 		Expression[] exprs;
 		foreach(i,c;chosen){

@@ -724,7 +724,7 @@ Expression analyzeToplevel(ToplevelDefinition td,DefineExp expr,Scope sc){
 	assert(!!top);
 	top.analyzingDefinitions~=td;
 	td.sstate=SemState.started;
-	td.projections=null; // (of an earlier analysis)
+	td.projections.clear(); // (of an earlier analysis)
 	scope(exit){
 		assert(top.analyzingDefinition is td);
 		top.analyzingDefinitions=top.analyzingDefinitions[0..$-1];
@@ -1331,10 +1331,7 @@ bool mayOverlap(Expression t1,Expression t2){ // (the types have common values, 
 			auto next=unknownLengths(at.next);
 			return next is at.next?t:arrayTy(next);
 		}
-		if(auto tt=cast(TupleTy)t){
-			auto types=tt.types.map!unknownLengths.array;
-			return iota(types.length).all!(i=>types[i] is tt.types[i])?t:tupleTy(types);
-		}
+		if(auto tt=cast(TupleTy)t) return mapChanged!unknownLengths(tt);
 		return t;
 	}
 	auto u1=unknownLengths(t1),u2=unknownLengths(t2);
@@ -1509,6 +1506,11 @@ void bindExitWitnesses(DefineExp be,Expression type){ // (the call of the functi
 			return;
 		}
 		if(typeid(t)!is typeid(s)) return;
+		if(auto tt=cast(TupleTy)t){
+			auto ts=cast(TupleTy)s;
+			if(tt.length==ts.length) foreach(pair;componentPairs(tt,ts)) match(pair.a,pair.b);
+			return;
+		}
 		auto tc=children(t),bc=children(s);
 		if(tc.length==bc.length) foreach(i;0..tc.length) match(tc[i],bc[i]);
 	}
@@ -2594,7 +2596,7 @@ AbortingBranchEnd abortingBranchEnd(CompoundExp branch){ // (of a branch that di
 static if(language==silq)
 void continueAbortingBranches(IteExp ite,Scope sc,AbortingBranchEnd[] ends){ // (both branches diverge, so the code after the conditional is not reachable: it continues the branches that abort, as the code after a statement that aborts continues it, e.g., `b` in `if c { b:=fail(b); } else { b:=(X(b),)[1]; } return measure(b);`; the variables from outside that the branches consumed get the versions that a merge of those branches would give, where all of them define one and their types join, but they are not merged from them, as the code after the conditional is not generated; so do the variables that all of them define, e.g., `r` in `if c { r:=1; assert(false); } else { r:=2; assert(false); } return r;`)
 	SetX!Id seen;
-	Declaration[Declaration] continuedAs; // (the versions of the branches)
+	IdMapX!(Declaration,Declaration) continuedAs; // (the versions of the branches)
 	Dependency dependencyOf(Id id){ // (of the versions of the branches, with the versions that are continued, where it mentions only versions that are visible after the conditional)
 		auto dep=Dependency(false);
 		foreach(end;ends){
@@ -3318,6 +3320,8 @@ MapX!(Declaration,Declaration) collectDummyResults(Scope sc, ref FixedPointIterS
 		if(context.results.length!=before) changed=true;
 		SetX!Id resultIds;
 		foreach(v;context.results.byValue) resultIds.insert(v.getId);
+		foreach(ref entry;context.nestedLoopEntries) if(entry[0] in resultIds) resolveTransitively(entry[1]);
+		if(context.results.length!=before) changed=true;
 		foreach(ref carried;context.nestedLoopCarried){
 			if(!carried.any!(id=>!!(id in resultIds))) continue;
 			foreach(candidate;candidates){
@@ -3687,9 +3691,14 @@ void runFinalLoopIteration(T)(
 		// generated for an enclosing loop whose dummy analysis is currently in
 		// progress; report which variables it carries (see `noteNestedLoopCarried`).
 		SetX!Id carried;
-		foreach(candidate;dummyAnalysisCandidates(sc,state.prevStateSnapshot,state.loopScope))
-			carried.insert(candidate.getId);
-		sc.noteNestedLoopCarried(carried);
+		Q!(Id,Dependency)[] entries;
+		foreach(candidate;dummyAnalysisCandidates(sc,state.prevStateSnapshot,state.loopScope)){
+			auto id=candidate.getId;
+			carried.insert(id);
+			auto dep=state.prevStateSnapshot.loopEntryDependency(id);
+			if(!dep.isTop) entries~=q(id,sc.expandDependency(dep));
+		}
+		sc.noteNestedLoopCarried(carried,entries);
 	}
 	if(!anyDeferredSpecificityCheck&&!candidates.length) return;
 	state.beginIteration();
@@ -3765,7 +3774,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 			auto len=vt.num.asIntegerConstant();
 			if(!len||len.get()!=0) ety=vt.next;
 		}
-		if(auto tt=cast(TupleTy)cty) foreach(i,ty;tt.types) ety=i?joinTypes(ety,ty):ty;
+		if(auto tt=cast(TupleTy)cty) if(tt.length) ety=combineComponents(tt,tt[0]);
 		if(ety){ // (the rest of the container is empty after the loop, but where no iteration ends normally, the analysis still sees the static length of a vector or a tuple, e.g., for `[0,1]` in `for i in [0,1] { return 1; }`: the length is checked at run time)
 			rest=new TypeAnnotationExp(cntFin,arrayTy(ety),TypeAnnotationType.annotation);
 			rest.loc=cnt.loc;
@@ -5016,7 +5025,7 @@ private final class FactClasses{ // (the classes of the variables, constants and
 	private Expression[] factAtoms; // (`atoms` and `parent` after the facts, before `normalize`, for `extend`)
 	private size_t[] factParent;
 	private static struct Pair{ void* a,b; }
-	private static final class SameMemo{ bool[Pair] table; } // (of `sameByArithmetic`, which only depends on the expressions that it compares, the same ones for the atoms whose normalized forms do not change, see `normalize`: shared with the extensions)
+	private static final class SameMemo{ MapSX!(Pair,bool) table; } // (of `sameByArithmetic`, which only depends on the expressions that it compares, the same ones for the atoms whose normalized forms do not change, see `normalize`: shared with the extensions)
 	private SameMemo sameMemo;
 	this(Fact[] facts){
 		this.facts=facts;
@@ -5077,7 +5086,7 @@ private final class FactClasses{ // (the classes of the variables, constants and
 	}
 	private bool sameNormalized(Expression a,Expression b){
 		auto key=Pair(cast(void*)a,cast(void*)b);
-		if(auto r=key in sameMemo.table) return *r;
+		if(auto r=sameMemo.table.getPtr(key)) return *r;
 		return sameMemo.table[key]=sameByArithmetic(a,b);
 	}
 	private ptrdiff_t nontrivial(size_t c){ // (`c`, or `-1` if no other atom is in the class)
@@ -5228,7 +5237,12 @@ private final class FactClasses{ // (the classes of the variables, constants and
 private struct Arithmetic{ // (classical integers as polynomials with rational coefficients in their other subexpressions, the atoms, for comparisons that apply the laws of the arithmetic of integers, e.g., to `n+m` and `m+n`, also with the facts that equate values, e.g., to `n+1` and `m+2` where `n=m+1`, see `arithmeticDifference`)
 	enum maxTerms=64,maxExponent=8;
 	alias Monomial=immutable(size_t)[]; // (the indices of the atoms of a product, in ascending order, with repetitions; the constant has none)
-	alias Polynomial=ℚ[Monomial];
+	alias Polynomial=MapX!(Monomial,ℚ);
+	static Polynomial term(Monomial m,ℚ c){
+		Polynomial p;
+		p[m]=c;
+		return p;
+	}
 	EqualityContext* ctx;
 	Expression[] atoms;
 	int[] sides; // (of the atoms: `0` and `1` for the two sides of the comparison, `2` for the facts)
@@ -5264,7 +5278,7 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 	}
 	static void add(ref Polynomial p,Polynomial q,ℚ factor){
 		foreach(m,c;q){
-			auto s=(m in p?p[m]:ℚ(0))+c*factor;
+			auto s=p.get(m,ℚ(0))+c*factor;
 			if(s==0) p.remove(m);
 			else p[m]=s;
 		}
@@ -5276,7 +5290,7 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 			auto m=(m1~m2).dup;
 			sort(m);
 			auto key=m.idup;
-			auto s=(key in r?r[key]:ℚ(0))+c1*c2;
+			auto s=r.get(key,ℚ(0))+c1*c2;
 			if(s==0) r.remove(key);
 			else r[key]=s;
 		}
@@ -5331,7 +5345,7 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 			foreach(k,d;factor){
 				auto n=(k~part).dup;
 				sort(n);
-				add(rest,[n.idup:d],-c);
+				add(rest,term(n.idup,d),-c);
 			}
 		}
 		return false;
@@ -5351,7 +5365,7 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 		}
 		if(p.byValue.any!(c=>c.den!=1)) return null;
 		Expression[2] sums; // (of the terms, and of those that are subtracted)
-		auto ms=p.keys;
+		auto ms=p.keys.array;
 		sort!((a,b)=>!a.length||!b.length?a.length>b.length:cmp(a,b)<0)(ms); // (in the order of the atoms, and the constant last)
 		foreach(m;ms){
 			auto c=p[m].num,k=c<0?-c:c;
@@ -5369,7 +5383,7 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 		return found;
 	}
 	static void reduce(ref Polynomial p,Polynomial[] rows,Monomial[] pivots){ // (by the rows in their order, each of which has no pivot of the rows before it, see `arithmeticDifference`)
-		foreach(i,row;rows) if(auto c=pivots[i] in p) add(p,row,-(*c/row[pivots[i]]));
+		foreach(i,row;rows) if(pivots[i] in p) add(p,row,-(p[pivots[i]]/row[pivots[i]]));
 	}
 	bool lowerBound(Polynomial p,out ℚ low){ // (of the values of `p`, if its terms other than the constant are not negative: products with positive coefficients of atoms that are not negative, e.g., of type `!ℕ`, or that are squares, e.g., `i·i`, see `arithmeticallyOrdered`)
 		low=ℚ(0);
@@ -5394,35 +5408,28 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 		if(need-ℚ(1)!=0) goal[Monomial.init]=need-ℚ(1);
 		add(goal,d,ℚ(-1));
 		Polynomial[] cs=[goal];
-		bool[Monomial] relevant;
-		foreach(m,_;goal) if(m.length) relevant[m]=true;
+		SetX!Monomial relevant;
+		foreach(m,_;goal) if(m.length) relevant.insert(m);
 		auto used=new bool[](bounds.length);
 		for(bool changed=true;changed;){
 			changed=false;
 			foreach(i,q;bounds){
 				if(used[i]||!q.byKey.any!(m=>m.length&&!!(m in relevant))) continue;
-				foreach(m,_;q) if(m.length) relevant[m]=true;
+				foreach(m,_;q) if(m.length) relevant.insert(m);
 				cs~=q;
 				used[i]=changed=true;
 			}
 		}
 		if(cs.length==1) return false; // (no bound shares a monomial with `d`, see `lowerBound`)
-		auto ms=relevant.keys;
-		sort!((a,b)=>cmp(a,b)<0)(ms); // (in a deterministic order)
+		Monomial[] ms;
+		foreach(m;relevant) ms~=m;
+		sort!((a,b)=>cmp(a,b)<0)(ms);
 		foreach(m;ms) if(nonNegativeMonomial(m)){
 			Polynomial q;
 			q[m]=ℚ(1);
 			cs~=q;
 		}
 		if(cs.length>maxBounds) return false;
-		static bool samePolynomial(Polynomial p,Polynomial q){
-			if(p.length!=q.length) return false;
-			foreach(m,c;p){
-				auto e=m in q;
-				if(!e||!(*e==c)) return false;
-			}
-			return true;
-		}
 		auto eliminated=new bool[](ms.length);
 		for(;;){
 			foreach(q;cs) if(q.length==1&&Monomial.init in q&&q[Monomial.init]<0) return true; // (`c≥0` for `c<0`)
@@ -5431,7 +5438,7 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 			foreach(k,m;ms){
 				if(eliminated[k]) continue;
 				size_t np=0,nn=0;
-				foreach(q;cs) if(auto c=m in q){ if(*c>0) np++; else nn++; }
+				foreach(q;cs) if(m in q){ if(q[m]>0) np++; else nn++; }
 				if(!np&&!nn){ eliminated[k]=true; continue; }
 				auto count=cs.length-np-nn+np*nn;
 				if(best<0||count<bestCount){ best=k; bestCount=count; }
@@ -5441,8 +5448,8 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 			auto m=ms[best];
 			Polynomial[] next,pos,neg;
 			foreach(q;cs){
-				if(auto c=m in q){
-					if(*c>0) pos~=q;
+				if(m in q){
+					if(q[m]>0) pos~=q;
 					else neg~=q;
 				}else next~=q;
 			}
@@ -5458,7 +5465,7 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 				auto c=r[rm];
 				Polynomial t; // (normalized, to find duplicates)
 				add(t,r,ℚ(1)/(c<0?-c:c));
-				if(!next.any!(q=>samePolynomial(q,t))) next~=t;
+				if(!next.any!(q=>q==t)) next~=t;
 			}
 			cs=next;
 		}
@@ -5530,7 +5537,7 @@ private bool orderedApart(Expression a,Expression b,ref EqualityContext ctx,Expr
 			auto r=d.dup;
 			Arithmetic.add(r,p,-sign);
 			if(r.length>1||r.length==1&&Arithmetic.Monomial.init !in r) continue; // (`a-b` is not `sign·p` plus a constant)
-			auto c=Arithmetic.Monomial.init in r?r[Arithmetic.Monomial.init]:ℚ(0);
+			auto c=r.get(Arithmetic.Monomial.init,ℚ(0));
 			if(!f.order){ if(c==0) return true; continue; } // (`a-b=sign·p≠0`)
 			if(sign>0?low+c>0:c-low<0) return true; // (`a-b≥low+c>0`, or `a-b≤c-low<0`)
 		}
@@ -5574,7 +5581,7 @@ private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref Equ
 		auto r=d.dup;
 		Arithmetic.add(r,p,ℚ(-1));
 		if(ar.lowerBound(r,low)&&low+ℚ(f.order==Fact.Order.less?1:0)>=need) return true; // (`b-a=p+r≥low(p)+low(r)`)
-		if(f.order==Fact.Order.less) Arithmetic.add(p,[Arithmetic.Monomial.init:ℚ(1)],ℚ(-1));
+		if(f.order==Fact.Order.less) Arithmetic.add(p,Arithmetic.term(Arithmetic.Monomial.init,ℚ(1)),ℚ(-1));
 		bounds~=p;
 	}
 	return ar.implied(d,need,bounds); // (several facts, e.g., `i<3` from `i<k` and `k≤2`)
@@ -5593,8 +5600,8 @@ Expression linearSolution(Expression e,Id variable,Expression rhs){ // (the valu
 		Arithmetic.Monomial others;
 		foreach(i;m) if(!ar.atoms[i].hasFreeVar(variable)) others~=i;
 			else if(!cast(Identifier)ar.atoms[i]) return null;
-		if(others.length==m.length) Arithmetic.add(rest,[m:c],ℚ(-1));
-		else if(others.length+1==m.length) Arithmetic.add(factor,[others:c],ℚ(1));
+		if(others.length==m.length) Arithmetic.add(rest,Arithmetic.term(m,c),ℚ(-1));
+		else if(others.length+1==m.length) Arithmetic.add(factor,Arithmetic.term(others,c),ℚ(1));
 		else return null;
 	}
 	return factor.length&&Arithmetic.quotient(rest,factor,q)?ar.expression(q,rhs.loc):null;
@@ -6789,6 +6796,21 @@ Expression defineLhsSemanticImpl(TypeAnnotationExp tae,DefineLhsContext context)
 			}
 			return tae.e;
 		}
+		if(auto inner=cast(TypeAnnotationExp)tae.e) if(tae.type&&inner.type&&!tae.isSemError()&&!inner.isSemError()){ // (the value is converted from the type of the outer annotation to the type of the inner one, by the inner annotation or the inverse of the outer one, e.g., not a quantum value for `(l:!𝔹^1):𝔹^1` in a pattern, but `𝔹^n` for `a:uint[n] as 𝔹^n`)
+			if(typeExplicitConversion(tae.type,inner.type,inner.annotationType)||typeExplicitConversion(tae.type,inner.type,tae.annotationType)){
+				tae.setSemCompleted();
+				return tae;
+			}
+			final switch(inner.annotationType){
+				case TypeAnnotationType.annotation: sc.error(format("type is `%s`, not `%s`",tae.type,inner.type),inner.loc); break;
+				case TypeAnnotationType.conversion: sc.error(format("cannot convert from type `%s` to `%s`",tae.type,inner.type),inner.loc); break;
+				case TypeAnnotationType.coercion: sc.error(format("cannot coerce type `%s` to `%s`",tae.type,inner.type),inner.loc); break;
+				case TypeAnnotationType.punning: sc.error(format("punning type `%s` to `%s` not supported",tae.type,inner.type),inner.loc); break;
+			}
+			inner.setSemForceError();
+			tae.setSemError();
+			return tae;
+		}
 		return expressionSemantic(tae,context.expSem);
 	}else return tae;
 	// TODO: need to do anything else?
@@ -6881,16 +6903,11 @@ Expression defineLhsSemanticImpl(CatExp ce,DefineLhsContext context){
 				}
 				if(ok){
 					assert(mid<=tt.length);
-					ntype1=tupleTy(iota(0,mid).map!(i=>tt[i]).array);
-					ntype2=tupleTy(iota(mid,tt.length).map!(i=>tt[i]).array);
+					ntype1=tt[0..mid];
+					ntype2=tt[mid..tt.length];
 				}else if(l1||l2){
-					Expression elemTy=bottom;
 					EqualityContext here; // (the components are at the same point, see `combineTypes`)
-					foreach(i;0..tt.length){
-						elemTy=joinTypes(elemTy, tt[i], &here);
-						if(!elemTy) break;
-					}
-					if(elemTy){
+					if(auto elemTy=combineComponents(tt,bottom,false,&here)){
 						if(l1) ntype1=vectorTy(elemTy,l1);
 						if(l2) ntype2=vectorTy(elemTy,l2);
 					}
@@ -7832,7 +7849,7 @@ Expression lowerIndexReplacement(CompoundExp[] prologues,CompoundExp[] epilogues
 			reads~=ir; writes~=iw;
 		}
 		if(reads.length!=writes.length) continue;
-		Declaration[string] curIdx;
+		MapX!(string,Declaration) curIdx;
 		foreach(iw;writes)
 			foreach(id;indexIdentifiers(iw))
 				if(id.meaning) curIdx[id.name]=id.meaning;
@@ -7851,8 +7868,8 @@ Expression lowerIndexReplacement(CompoundExp[] prologues,CompoundExp[] epilogues
 				else sc.error(format("index of borrowed component `%s` may change within `with` body",ir.loc.rep),ir.loc);
 				foreach(id;indexIdentifiers(ir)){
 					if(!id.meaning) continue;
-					if(auto p=id.name in curIdx)
-						if(*p !is id.meaning)
+					if(auto p=curIdx.get(id.name,null))
+						if(p !is id.meaning)
 							sc.note(format("`%s` is modified here",id.name),p.loc);
 				}
 				r.setSemForceError();
@@ -8871,7 +8888,7 @@ bool guaranteedOverlappingComponents(Expression e1,Expression e2,Location loc,Sc
 
 
 struct ArrayConsumer{
-	Q!(Expression,Declaration,Dependency,SemState,Scope,DefinitionSources)[Id] consumed;
+	MapX!(Id,Q!(Expression,Declaration,Dependency,SemState,Scope,DefinitionSources)) consumed;
 	bool failed=false;
 	Q!(Id,Identifier)[] ids;
 	AAssignExp.Replacement[]* replacements;
@@ -8897,6 +8914,7 @@ struct ArrayConsumer{
 				id.meaning=tpl[1];
 				id.sstate=tpl[3];
 				id.scope_=tpl[4];
+				if(id.meaning) context.sc.consumeFurtherComponent(id.meaning,id,component);
 				return;
 			}
 			if(id.meaning) id.id=id.meaning.name.id;
@@ -9420,13 +9438,15 @@ Expression getQuantumElements(Expression type){ // (as `getQuantum`, but the len
 		auto next=getQuantumElements(vt.next);
 		return next?vectorTy(next,vt.num):null;
 	}
-	if(auto tt=cast(TupleTy)type){
-		auto types=tt.types.map!getQuantumElements.array;
-		return types.all!(t=>!!t)?tupleTy(types):null;
-	}
+	if(auto tt=cast(TupleTy)type) return mapComponents!getQuantumElements(tt);
 	return null;
 }
 
+private bool updatedByComponent(Expression type){ // (whether updates of values of type `type` at constant indices change the types of only these components: for longer vectors, the code generators, which represent the components of a tuple one by one, would need too much time and memory)
+	enum maxExpandedVector=1<<20; // TODO: runs of components in the code generators
+	if(auto vt=cast(VectorTy)type) if(auto n=vt.num.asIntegerConstant(true)) return n.get()<=maxExpandedVector;
+	return true;
+}
 Expression updatedType(Expression baseTy,Expression[] indices,Expression rhsty,SliceExp slice=null)in{
 	assert(!!baseTy);
 	assert(!!rhsty);
@@ -9441,28 +9461,19 @@ Expression updatedType(Expression baseTy,Expression[] indices,Expression rhsty,S
 		}
 		Expression impl(){
 			bool quantumIndex=!indices[0].type.isClassical;
-			enum maxExpandedVector=1<<20; // TODO: track symbolically instead
-			auto vtBase=cast(VectorTy)baseTy;
-			bool expand=true;
-			if(vtBase) if(auto n=vtBase.num.asIntegerConstant(true)) expand=n.get()<=maxExpandedVector;
-			if(auto tt=expand?baseTy.isTupleTy:null){
+			if(auto tt=updatedByComponent(baseTy)?baseTy.isTupleTy:null){
 				if(auto lit=indices[0].asIntegerConstant(true)){
 					auto c=lit.get();
 					if(c<0||c>=tt.length) return baseTy;
-					auto ntype=rec(tt[cast(size_t)c],indices[1..$]);
+					auto i=cast(size_t)c;
+					auto ntype=rec(tt[i],indices[1..$]);
 					if(!ntype) return null; // (the value does not fit the component, e.g., a pair for a bit of an integer, or an array of unknown length for a slice)
-					return tupleTy(iota(tt.length).map!(i=>i==c?ntype:tt[i]).array);
+					return ntype==tt[i]?baseTy:replaceComponents(tt,i,i+1,[ComponentRun(ntype,1)]);
 				}
-				if(cast(TupleTy)baseTy){
-					Expression[] ntypes;
-					foreach(i;0..tt.length){
-						auto ntype=joinTypes(tt[i],rec(tt[i],indices[1..$]),&here);
-						if(ntype&&quantumIndex) ntype=ntype.getQuantum();
-						if(!ntype) return null;
-						ntypes~=ntype;
-					}
-					return tupleTy(ntypes);
-				}
+				if(cast(TupleTy)baseTy) return mapComponents!((type){
+					auto ntype=joinTypes(type,rec(type,indices[1..$]),&here);
+					return ntype&&quantumIndex?ntype.getQuantum():ntype;
+				})(tt);
 			}
 			if(auto vt=cast(VectorTy)baseTy){
 				if(auto lit=indices[0].asIntegerConstant(true))
@@ -9504,8 +9515,7 @@ private Expression updatedSliceType(Expression baseTy,SliceExp sl,Expression rhs
 	Expression len,elem; // (of the written value)
 	if(auto rtt=cast(TupleTy)rhsty){
 		len=LiteralExp.makeInteger(rtt.length);
-		elem=bottom;
-		foreach(t;rtt.types) elem=elem?joinTypes(elem,t,here):null;
+		elem=combineComponents(rtt,bottom,false,here);
 	}else if(auto rvt=cast(VectorTy)rhsty){
 		len=rvt.num;
 		elem=rvt.next;
@@ -9516,30 +9526,22 @@ private Expression updatedSliceType(Expression baseTy,SliceExp sl,Expression rhs
 	else if(auto svt=cast(VectorTy)sl.type) slen=svt.num;
 	if(!slen||!isEqual(len,slen,here)) return null;
 	auto lc=sl.l.eval().asIntegerConstant(true),rc=sl.r.eval().asIntegerConstant(true);
-	enum maxExpandedVector=1<<20; // (as for an index, see `updatedType`)
-	auto vtBase=cast(VectorTy)baseTy;
-	bool expand=true;
-	if(vtBase) if(auto n=vtBase.num.asIntegerConstant(true)) expand=n.get()<=maxExpandedVector;
-	auto tt=expand?baseTy.isTupleTy:null;
+	auto tt=updatedByComponent(baseTy)?baseTy.isTupleTy:null;
 	if(tt){
 		if(lc&&rc){ // (componentwise, as for an index that is a constant)
 			auto l=lc.get(),r=rc.get();
 			if(l<0||r<l||r>tt.length) return baseTy; // (the write fails)
 			auto rtt=rhsty.isTupleTy;
 			if(!rtt||rtt.length!=r-l) return null;
-			auto lo=cast(size_t)l,hi=cast(size_t)r;
-			return tupleTy(iota(tt.length).map!(i=>lo<=i&&i<hi?rtt[i-lo]:tt[i]).array);
+			auto type=replaceComponents(tt,cast(size_t)l,cast(size_t)r,rtt.runs);
+			return type==baseTy?baseTy:type;
 		}
 	}
 	if(!elem) return null; // (e.g., `!ℕ × !ℕ^2`)
 	if(tt){
 		if(cast(TupleTy)baseTy){ // (bounds that are not constants: a vector of the join, from which the slice is moved, as the read promotes the tuple to a vector, see `promoteQuantumReadAggregates`; also where the write-back of another component made the vector a tuple again, e.g., `t[2..4]` for `(t[0..k],t[2..4])=(v,w)`, see `hqir.implSliceSwap`)
-			Expression next=elem;
-			foreach(i;0..tt.length){
-				next=joinTypes(next,tt[i],here);
-				if(!next) return null;
-			}
-			return vectorTy(next,tt.length);
+			auto next=combineComponents(tt,elem,false,here);
+			return next?vectorTy(next,tt.length):null;
 		}
 	}
 	if(auto vt=cast(VectorTy)baseTy){
@@ -9561,9 +9563,8 @@ Expression sliceType(Expression aty,SliceExp sl){ // (of the slice `sl` of a val
 	auto at=cast(ArrayTy)aty,vt=cast(VectorTy)aty,tt=cast(TupleTy)aty;
 	auto next=at?at.next:vt?vt.next:null;
 	if(!next&&tt&&(!mlc||!mrc)){
-		next=bottom;
 		EqualityContext here; // (the components are at the same point, see `combineTypes`)
-		foreach(t;tt.types) next=next?joinTypes(next,t,&here):null;
+		next=combineComponents(tt,bottom,false,&here);
 	}
 	if(next){
 		if(!lval.isDeterministic()||!rval.isDeterministic()) return arrayTy(next);
@@ -9686,18 +9687,17 @@ Expression checkIndex(Expression aty,Expression index,IndexExp idx,Scope sc)in{
 		return check(Bool(idxInt.isClassical), index, index.type, index.loc);
 	}else if(auto tt=cast(TupleTy)aty){
 		Expression checkTpl(Expression index){
-			Expression next=bottom;
 			EqualityContext here; // (the components are at the same point, e.g., `!𝔹^k` for `(vector(k,false),vector(n,true))[i]` after `k:=n`, not `!𝔹[]`, see `combineTypes`)
-			foreach(i;0..tt.types.length) next=next?joinTypes(next,tt.types[i],&here):null;
+			auto next=combineComponents(tt,bottom,false,&here);
 			if(auto lit=index.asIntegerConstant(index.isSemCompleted)){
 				auto c=lit.get();
-				if(c<0||c>=tt.types.length){
+				if(c<0||c>=tt.length){
 					if(!next){
-						if(sc) sc.error(format("index for type `%s` is out of bounds `[0..%s)`",tt,tt.types.length),index.loc);
+						if(sc) sc.error(format("index for type `%s` is out of bounds `[0..%s)`",tt,tt.length),index.loc);
 						return null;
 					}else return bottom;
 				}else{
-					return tt.types[cast(size_t)c.toLong()];
+					return tt[cast(size_t)c.toLong()];
 				}
 			}
 			/+if(auto tpl=cast(TupleExp)index){
@@ -10341,7 +10341,7 @@ private Expression componentType(Expression e,Scope sc){ // (the type of a compo
 	if(auto vt=cast(VectorTy)type) return vt.next;
 	if(auto tt=cast(TupleTy)type){
 		auto i=idx.a.asIntegerConstant(idx.a.isSemCompleted());
-		if(i&&0<=i.get&&i.get<tt.length) return tt.types[i.get.toLong];
+		if(i&&0<=i.get&&i.get<tt.length) return tt[cast(size_t)i.get.toLong];
 	}
 	return null;
 }
@@ -12446,10 +12446,13 @@ private Expression quantumLike(Expression type,Expression other){ // (`type` wit
 	if(other.isClassical()) return null;
 	auto tt=type.isTupleTy(),ot=other.isTupleTy();
 	if(tt&&ot&&tt.length==ot.length){
-		auto types=iota(tt.length).map!(i=>quantumLike(tt[i],ot[i])).array;
-		if(!types.any) return null;
-		foreach(i,ref t;types) if(!t) t=tt[i];
-		return tupleTy(types);
+		bool any=false;
+		auto r=mapComponents!((a,b){
+			auto promoted=quantumLike(a,b);
+			any|=!!promoted;
+			return promoted?promoted:a;
+		})(tt,ot);
+		return any?r:null;
 	}
 	return type.isClassical()?type.getQuantum():null;
 }
@@ -12649,15 +12652,15 @@ void undefinedIdentifierError(Identifier id,DeadDecl[] failures,Scope sc,bool sh
 			handled=f.reportUndefinedIdentifier(id,sc)||handled;
 	static if(language==silq) if(!handled&&showError) handled=reportMissingInReversal(id,sc);
 	if(!handled&&showError){
-		sc.error(format("undefined identifier `%s`",id.name),id.loc);
-		if(!failures.length) explainUndefinedIdentifier(id,sc,called,inType);
+		if(failures.length) sc.error(format("`%s` is no longer available",id.name),id.loc);
+		else{
+			sc.error(format("undefined identifier `%s`",id.name),id.loc);
+			explainUndefinedIdentifier(id,sc,called,inType);
+		}
 	}
 	id.setSemError();
 	if(!failures.length||handled) return;
-	auto failure=failures[0]; // TODO: consider the other ones too?
-	if(failures.length==1){
-		failure.explain("previous declaration",sc);
-	}
+	failures[0].explain("previous declaration",sc); // (the innermost one: the use that captured a variable consumed the versions of the variable in the enclosing scopes as well, maybe in an earlier analysis)
 }
 
 Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
@@ -13388,7 +13391,7 @@ Expression toplevelProjection(Expression e,ExpSemContext context){ // (a part of
 	auto part=initializerPart(td.original.e2,path);
 	if(!part) return null;
 	auto key=text(path);
-	if(auto analyzed=key in td.projections){
+	if(auto analyzed=td.projections.getPtr(key)){
 		Expression.CopyArgs cargs={preserveSemantic: true};
 		auto r=analyzed.copy(cargs);
 		if(r !is *analyzed) r.loc=e.loc;
@@ -13873,9 +13876,8 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 	auto next=at?at.next:vt?vt.next:null;
 	if(!next&&(!mlc||!mrc)){
 		if(tt){
-			next=bottom;
 			EqualityContext here; // (the components are at the same point, see `combineTypes`)
-			foreach(i;0..tt.types.length) next=next?joinTypes(next,tt.types[i],&here):null;
+			next=combineComponents(tt,bottom,false,&here);
 		}
 	}
 	if(next){
@@ -14649,8 +14651,8 @@ Expression cmpType(bool eqOnly=false)(Expression t1,Expression t2){
 			// meaning (just like for arrays)
 			// TODO: this may be confusing?
 			// if(tpl1.length!=tpl2.length) return null;
-			foreach(i;0..min(tpl1.length,tpl2.length)){
-				auto ct=cmpType!eqOnly(tpl1[i],tpl2[i]);
+			foreach(pair;componentPairs(tpl1,tpl2)){
+				auto ct=cmpType!eqOnly(pair.a,pair.b);
 				if(!ct) return null;
 				r=logicType(r,ct);
 				if(!r) return null;
@@ -14659,8 +14661,8 @@ Expression cmpType(bool eqOnly=false)(Expression t1,Expression t2){
 		}
 		if(tpl1&&n2){
 			Expression r=Bool(true);
-			foreach(i;0..tpl1.length){
-				auto ct=cmpType!eqOnly(tpl1[i],n2);
+			foreach(run;tpl1.runs){
+				auto ct=cmpType!eqOnly(run.type,n2);
 				if(!ct) return null;
 				r=logicType(r,ct);
 				if(!r) return null;
@@ -14669,8 +14671,8 @@ Expression cmpType(bool eqOnly=false)(Expression t1,Expression t2){
 		}
 		if(n1&&tpl2){
 			Expression r=Bool(true);
-			foreach(i;0..tpl2.length){
-				auto ct=cmpType!eqOnly(n1,tpl2[i]);
+			foreach(run;tpl2.runs){
+				auto ct=cmpType!eqOnly(n1,run.type);
 				if(!ct) return null;
 				r=logicType(r,ct);
 				if(!r) return null;
@@ -14925,10 +14927,7 @@ Expression concatType(Expression t1,Expression t2){
 			return vectorTy(vt1.next,add.eval()); // TODO: evaluation context
 		}
 		auto tt1=t1.isTupleTy(),tt2=t2.isTupleTy();
-		if(tt1&&tt2){
-			return tupleTy(chain(iota(tt1.length).map!(i=>tt1[i]),
-					     iota(tt2.length).map!(i=>tt2[i])).array);
-		}
+		if(tt1&&tt2&&tt1.length<=size_t.max-tt2.length) return tupleOfRuns(tt1.runs~tt2.runs);
 		EqualityContext here; // (the operands are at the same point, e.g., `(!𝔹^k)^(m+m)` for `vector(m,vector(k,false))~vector(m,vector(n,true))` after `k:=n`, not `!𝔹[]^(m+m)`, see `combineTypes`)
 		if(vt1&&vt2){
 			if(auto netype=joinTypes(vt1.next,vt2.next,&here)){
@@ -15008,12 +15007,8 @@ Expression resolveWildcards(Expression wildcards,Expression analyzed){
 					return analyzed; // TODO: revisit
 				}
 			}
-			elemTy=bottom;
 			EqualityContext here; // (the components are at the same point, see `combineTypes`)
-			foreach(i;0..tpl.length){
-				elemTy=joinTypes(elemTy, tpl[i], &here);
-				if(!elemTy) break;
-			}
+			elemTy=combineComponents(tpl,bottom,false,&here);
 		}else if(auto intTy=isFixedIntTy(analyzed)){
 			elemTy=Bool(intTy.isClassical);
 		}
@@ -15048,12 +15043,8 @@ Expression resolveWildcards(Expression wildcards,Expression analyzed){
 			else if(auto vty=cast(VectorTy)analyzed) // (not as a tuple, whose components a vector of constant length lists, e.g., `𝔹^1000000000004`, as for `PowExp` above)
 				elemTy=vty.next;
 			else if(auto tpl=analyzed.isTupleTy){
-				elemTy=bottom;
 				EqualityContext here; // (the components are at the same point, see `combineTypes`)
-				foreach(i;0..tpl.length){
-					elemTy=joinTypes(elemTy, tpl[i], &here);
-					if(!elemTy) break;
-				}
+				elemTy=combineComponents(tpl,bottom,false,&here);
 			}
 			if(elemTy){
 				if(auto r=resolveWildcards(ne,elemTy))
@@ -15216,14 +15207,14 @@ Expression expressionSemanticImpl(BinaryExp!(Tok!"×") pr, ExpSemContext context
 }
 
 Expression expressionSemanticImpl(TupleTy ex, ExpSemContext context){
-	foreach(ref ty; ex.types) {
-		ty = expressionSemantic(ty, context.nestType());
-		if(auto nty = typeSemantic(ty, context.sc, true))
-			ty = nty;
-		propErr(ty, ex);
+	foreach(ref run; ex.runs) {
+		run.type = expressionSemantic(run.type, context.nestType());
+		if(auto nty = typeSemantic(run.type, context.sc, true))
+			run.type = nty;
+		propErr(run.type, ex);
 	}
 	if(!ex.isSemError()) {
-		ex.type = typeOfTupleTy(ex.types);
+		ex.type = typeOfTupleTy(ex.runs.map!(run => run.type).array);
 	}
 	static if(language==silq) if(!context.inType&&!ex.isSemError()) context.sc.pinMentions(ex); // (the value of the type reads the variables that its components mention, also those that the parameter types and result types of function types among them mention, which their analysis as types does not pin, e.g., `n` and `m` in `(𝔹^(n+m)→!𝔹)×𝔹`, see `ProductTy`)
 	return ex;
@@ -15315,10 +15306,10 @@ Expression expressionSemanticImpl(VariadicTy va,ExpSemContext context){
 	auto next = expressionSemantic(va.next, context.nestType());
 	va.next = next;
 	if(auto tpl=cast(TupleTy)next.type){
-		if(!tpl.types.all!(t=>isType(t)||isQNumeric(t))){
+		if(!tpl.runs.all!(run=>isType(run.type)||isQNumeric(run.type))){
 			sc.error("argument to variadic type must be a tuple of types",va.loc);
 			sc.note(format("type of argument is `%s`",next.type),va.next.loc);
-			sc.note(format("a `%s` is not a type",tpl.types.filter!(t=>!(isType(t)||isQNumeric(t)))),va.loc);
+			sc.note(format("a `%s` is not a type",tpl.runs.map!(run=>run.type).filter!(t=>!(isType(t)||isQNumeric(t)))),va.loc);
 			va.setSemError();
 			return va;
 		}
@@ -15873,6 +15864,7 @@ void resetFunction(FunctionDef fd,FunctionDef cause)in{
 		auto loc=fd.captures[capture][0].loc;
 		static if(language==silq) if(consumed) foreach(use;fd.captures[capture]) if(use.byRef||use.moved){ loc=use.loc; break; } // (where the function changes it, e.g., `s` in `s+=n;` after `if n==0 { return s; }`, which explains why it is not available after the function)
 		auto id=mk!Identifier(loc,capture.getName);
+		id.scope_=newfscope_;
 		id.meaning=consumed?newfscope_.split(capture,id):capture;
 		static if(language==silq) if(consumed) startsWithChanged(fd,capture,id.meaning);
 		id.type=id.typeFromMeaning;
@@ -16742,8 +16734,8 @@ SampleFromInfo analyzeSampleFrom(CallExp ce,ErrorHandler err,Distribution dist=n
 	DNVar[] paramVars;
 	DExpr newDist;
 	static struct Parsed{ DNVar[] retVars,paramVars; DExpr newDist; }
-	static Parsed[string] cache; // (the same literals are analyzed repeatedly)
-	if(auto parsed=literal.get() in cache){
+	static MapSX!(string,Parsed) cache; // (the same literals are analyzed repeatedly)
+	if(auto parsed=cache.getPtr(literal.get())){
 		foreach(orig;parsed.retVars)
 			retVars~=VarMapping(orig,dist?dist.getTmpVar("__tmp"~orig.name):null);
 		paramVars=parsed.paramVars;

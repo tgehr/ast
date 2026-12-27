@@ -285,15 +285,15 @@ private bool sameDeps(ref Dependency a,ref Dependency b){
 
 // Whether a lifted copy of the loop-carried variable `decl` with dependencies `dep` could not be forgotten after the loop,
 // as its (transitive) dependencies are changed by the loop
-private bool dependsTransitivelyOnLoopState(ref FixedPointIterState state,Scope sc,bool[Declaration] loopState,Declaration decl,Dependency dep){
-	bool[Declaration] visited;
+private bool dependsTransitivelyOnLoopState(ref FixedPointIterState state,Scope sc,ref SetX!Declaration loopState,Declaration decl,Dependency dep){
+	SetX!Declaration visited;
 	Declaration[] todo;
 	foreach(d;dep.dependencies) todo~=d;
 	while(todo.length){
 		auto d=todo[$-1];
 		todo=todo[0..$-1];
 		if(d in visited) continue;
-		visited[d]=true;
+		visited.insert(d);
 		if(d !is decl&&d in loopState) return true;
 		auto dd=state.prevStateSnapshot.dependencyOf(d);
 		if(dd.isTop){
@@ -397,10 +397,10 @@ private void restoreShadowedMeanings(T)(Expression e,T loop,ref FixedPointIterSt
 		auto cur=atLoop(d.name.id,false);
 		return !cur||cur.canonicalSource !is d.canonicalSource;
 	}
-	bool[const(void)*][2] known;
+	IdMapSX!(Declaration,bool)[2] known;
 	bool keeps(Declaration d,bool inLoopFunction){
-		if(auto k=cast(const(void)*)d in known[inLoopFunction]) return *k;
-		return known[inLoopFunction][cast(const(void)*)d]=keepsImpl(d,inLoopFunction);
+		if(auto k=known[inLoopFunction].getPtr(d)) return *k;
+		return known[inLoopFunction][d]=keepsImpl(d,inLoopFunction);
 	}
 	void visit(Expression x,bool inLoopFunction){
 		if(!x) return;
@@ -488,17 +488,17 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	enum NONE=-3,LSH=-2,SHARED=-1;
 	auto carried=state.prevStateSnapshot.loopParams(loop.bdy.blscope_,null,false,null);
 	if(!carried[0].length) return null;
-	bool[Declaration] loopState;
-	foreach(q;carried[0]~carried[1]) loopState[q[1]]=true;
+	SetX!Declaration loopState;
+	foreach(q;carried[0]~carried[1]) loopState.insert(q[1]);
 	// Versions of quantum variables: within a block, a variable that is defined several times at the top level
 	// of the block gets fresh names for its intermediate values; its last definition in the loop body restores the name
 	// (definitions in nested blocks are handled recursively: a conditional all of whose branches define the variable is a
 	// definition, and other nested definitions update the current name in place). The partitioning below is by name: this allows values of
 	// different classes to pass through the same variable within an iteration (e.g., with swaps). (No renaming is needed
 	// to keep intermediate values alive: a quantum variable cannot be redefined before it is consumed.)
-	Id[const(void)*] versionOf;
+	IdMapSX!(Expression,Id) versionOf;
 	Id vname(Identifier id){
-		if(auto v=cast(const(void)*)id in versionOf) return *v;
+		if(auto v=versionOf.getPtr(id)) return *v;
 		return varName(id);
 	}
 	{
@@ -520,7 +520,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			});
 		});
 		foreach(x;candidates){
-			Id[const(void)*] vers;
+			IdMapX!(Expression,Id) vers;
 			bool isX(Expression e){
 				auto id=cast(Identifier)e;
 				return id&&varName(id)==x;
@@ -577,7 +577,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							renameBlock(ce,name,name);
 							return false;
 						}
-						if(isX(y)&&name!=x) vers[cast(const(void)*)y]=name;
+						if(isX(y)&&name!=x) vers[y]=name;
 						return true;
 					});
 				}
@@ -594,7 +594,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					auto next=++j==numDefs?exit:freshName();
 					if(auto lhs=simpleDef(s)){
 						renameAll((cast(DefineExp)s).e2,name);
-						if(next!=x) vers[cast(const(void)*)lhs]=next;
+						if(next!=x) vers[lhs]=next;
 					}else{
 						auto ite=cast(IteExp)s;
 						renameAll(ite.cond,name);
@@ -618,10 +618,10 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		walkShallow(e,(Expression x){ on~=x; });
 		walkShallow(c,(Expression x){ cn~=x; });
 		if(on.length!=cn.length){
-			if(on.any!(x=>cast(const(void)*)x in versionOf)) versionCopyFailed=true; // (checked before the split is used)
+			if(on.any!(x=>x in versionOf)) versionCopyFailed=true; // (checked before the split is used)
 			return c;
 		}
-		foreach(k,x;on) if(auto v=cast(const(void)*)x in versionOf) (cast(Identifier)cn[k]).id=*v;
+		foreach(k,x;on) if(auto v=versionOf.getPtr(x)) (cast(Identifier)cn[k]).id=*v;
 		return c;
 	}
 	Dependency[] classDeps;
@@ -672,8 +672,8 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		MapX!(Id,Expression) types;
 		bool nonQfree=false,isForget=false,effects=false;
 	}
-	Id[const(void)*] extracted;
-	bool[const(void)*] reanalyze,isExtractAtom;
+	IdMapSX!(Expression,Id) extracted;
+	SetX!Expression reanalyze,isExtractAtom;
 	bool hasQuantumReturn=false;
 	StmInfo analyzeStm(Expression s,out bool bad){
 		StmInfo info;
@@ -696,7 +696,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			});
 		}
 		visitStmSkip(s,(Expression x){
-			if(auto f=cast(const(void)*)x in extracted){
+			if(auto f=extracted.getPtr(x)){
 				info.uses.insert(*f);
 				if(x.type) info.types[*f]=x.type;
 				return false;
@@ -706,7 +706,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				// would also run the iterations after the return, which may fail or diverge where the original program does
 				// not. (Such loops are rewritten without early returns first, see `erpExplicitExits`.) The code after
 				// quantum-controlled returns is reachable in the original program anyway.
-				auto ri=erpKey(ret) in erpReturns;
+				auto ri=erpReturns.getPtr(erpKey(ret));
 				if(!ri||!ri.quantum){
 					bad=true;
 					return false;
@@ -803,8 +803,8 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		return r;
 	}
 	auto totalOcc=occurrences(stms);
-	Expression[const(void)*] replacedBy;
-	StmInfo[const(void)*] synthInfo;
+	IdMapX!(Expression,Expression) replacedBy;
+	IdMapX!(Expression,StmInfo) synthInfo;
 	bool dceRemoved=false; // (whether the loop has dead code)
 	void dce(ref Expression[] stms,ref StmInfo[] infos,scope bool delegate(Id) liveAtEnd){
 		struct Ver{ Id var; int stm; }
@@ -883,8 +883,8 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						if(auto t=infos[i].types.get(u,null)) fi.types[u]=t;
 						nstms~=fe;
 						ninfos~=fi;
-						replacedBy[cast(const(void)*)fe]=s;
-						synthInfo[cast(const(void)*)fe]=fi;
+						replacedBy[fe]=s;
+						synthInfo[fe]=fi;
 					}
 					continue;
 				}
@@ -1032,23 +1032,23 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			bool b2=false;
 			auto wi=analyzeStm(w,b2);
 			wi.types[fresh]=ce.type;
-			synthInfo[cast(const(void)*)w]=wi;
-			extracted[cast(const(void)*)ce]=fresh;
-			reanalyze[cast(const(void)*)root]=true;
-			isExtractAtom[cast(const(void)*)w]=true;
+			synthInfo[w]=wi;
+			extracted[ce]=fresh;
+			reanalyze.insert(root);
+			isExtractAtom.insert(w);
 			atoms~=Atom(w,i,ctx,inElse,[ce],dv);
 		});
 	}
-	bool[size_t] isPseudo;
+	SetX!size_t isPseudo;
 	bool atomCannotFail(size_t a){ // (the pseudo atom of a `with` statement also stands for the inverse of its transformation, see `inverseCannotFail`)
 		if(!cannotFail(atoms[a].e)) return false;
 		static if(language==silq) if(a in isPseudo) foreach(ref it;ites) if(it.isWith&&it.pseudo==a) if(auto we=cast(WithExp)it.e) if(!inverseCannotFail(we)) return false;
 		return true;
 	}
-	Id[size_t] condVars;
+	MapSX!(size_t,Id) condVars;
 	SetX!Id isCondVar;
 	Id condVar(size_t k){
-		if(auto r=k in condVars) return *r;
+		if(auto r=condVars.getPtr(k)) return *r;
 		auto n=freshName();
 		condVars[k]=n;
 		isCondVar.insert(n);
@@ -1096,7 +1096,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			auto list=blockStms(we.bdy.s,false);
 			foreach(j,dj;divsOf(list,including(dv,e))) flatten(list[j],i,ctx~k,inElse~false,dj);
 			if(atoms.length!=p+1){
-				isPseudo[p]=true;
+				isPseudo.insert(p);
 				return;
 			}
 			ites=ites[0..k];
@@ -1175,7 +1175,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	StmInfo[] ainfos;
 	foreach(ref a;atoms){
 		bool b=false;
-		auto info=a.e is stms[a.stm]&&cast(const(void)*)a.e !in reanalyze?infos[a.stm]:cast(const(void)*)a.e in synthInfo?synthInfo[cast(const(void)*)a.e]:analyzeStm(a.e,b);
+		auto info=a.e is stms[a.stm]&&a.e !in reanalyze?infos[a.stm]:a.e in synthInfo?synthInfo[a.e]:analyzeStm(a.e,b);
 		if(b) return null;
 		foreach(k;a.ites){
 			auto ci=&ites[k].info;
@@ -1247,7 +1247,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		foreach(ai,ref at;atoms) if(at.ites.canFind(k)) foreach(u;ites[k].info.uses) if(u in ainfos[ai].defs) return true;
 		return false;
 	}
-	size_t[size_t] hoistedFrom; // (the outermost quantum conditional that `hoistLocal` moved an atom out of)
+	MapSX!(size_t,size_t) hoistedFrom; // (the outermost quantum conditional that `hoistLocal` moved an atom out of)
 	bool hoistLocal(size_t q,Id t){
 		if(t in isCarried) return false;
 		size_t occ=0;
@@ -1777,42 +1777,42 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		Expression[] nodes;
 		bool[] conds;
 		walkCond(s,false,(Expression x,bool c){ nodes~=x; conds~=c; });
-		size_t[const(void)*] pos;
-		foreach(n,x;nodes) pos[cast(const(void)*)x]=n;
+		IdMapSX!(Expression,size_t) pos;
+		foreach(n,x;nodes) pos[x]=n;
 		auto owner=new int[](nodes.length), condOf=new int[](nodes.length);
 		owner[]=-1;
 		condOf[]=-1;
 		size_t endOf(size_t j){
 			size_t cnt=0;
 			walkCond(ites[j].e,false,(Expression x,bool c){ cnt++; });
-			return pos[cast(const(void)*)ites[j].e]+cnt;
+			return pos[ites[j].e]+cnt;
 		}
 		// positions of the definitions, in half-steps: an atom that `hoistLocal` moved out of quantum conditionals runs before
 		// the outermost one, or after it (then it counts as the end of that conditional)
 		MapX!(Id,size_t[]) defPos;
 		bool definedIn(Id v,size_t start,size_t end){ return defPos.get(v,[]).any!(d=>2*start<d&&d<2*end); }
 		foreach(ai,ref a;atoms) if(a.stm==i){
-			if(cast(const(void)*)a.e !in isExtractAtom) foreach(part;a.parts)
+			if(a.e !in isExtractAtom) foreach(part;a.parts)
 				walkCond(part,false,(Expression x,bool c){
-					if(auto p=cast(const(void)*)x in pos) owner[*p]=cast(int)ai;
+					if(auto p=pos.getPtr(x)) owner[*p]=cast(int)ai;
 				});
-			auto key=cast(const(void)*)a.parts[0];
-			if(key !in pos) key=cast(const(void)*)replacedBy[key];
+			Expression key=a.parts[0];
+			if(key !in pos) key=replacedBy[key];
 			auto at=2*pos[key]+1;
-			if(auto q=ai in hoistedFrom){
+			if(auto q=hoistedFrom.getPtr(ai)){
 				auto after=atoms[0..ai].any!(b=>b.ites.canFind(*q));
-				at=after?2*endOf(*q)-1:2*pos[cast(const(void)*)ites[*q].e];
+				at=after?2*endOf(*q)-1:2*pos[ites[*q].e];
 			}
 			foreach(d;ainfos[ai].defs) defPos[d]=defPos.get(d,[])~at;
 		}
-		foreach(ai,ref a;atoms) if(a.stm==i&&cast(const(void)*)a.e in isExtractAtom) // (the arguments of an extracted call)
+		foreach(ai,ref a;atoms) if(a.stm==i&&a.e in isExtractAtom) // (the arguments of an extracted call)
 			walkCond(a.parts[0],false,(Expression x,bool c){
-				if(x !is a.parts[0]) if(auto p=cast(const(void)*)x in pos) owner[*p]=cast(int)ai;
+				if(x !is a.parts[0]) if(auto p=pos.getPtr(x)) owner[*p]=cast(int)ai;
 			});
 		foreach(k,ref it;ites) if(it.stm==i)
 			foreach(h;it.heads)
 				walkCond(h,false,(Expression x,bool c){
-					if(auto p=cast(const(void)*)x in pos) condOf[*p]=cast(int)k;
+					if(auto p=pos.getPtr(x)) condOf[*p]=cast(int)k;
 				});
 		size_t[2][] needBits;
 		bool place(size_t n,int Y,Id[] vars,bool classical,out size_t level,out size_t wAt,out size_t rAt,out size_t rLevel,out bool slot){ // (`vars`: the variables that the logged value reads)
@@ -1847,7 +1847,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					continue;
 				}
 				bool loopBelow=chain[dd..$].any!(k=>ites[k].isLoop);
-				bool ins=inside(pos[cast(const(void)*)ites[j].e],loopBelow?endOf(j):n);
+				bool ins=inside(pos[ites[j].e],loopBelow?endOf(j):n);
 				if(ins&&(!q||loopBelow)) return false;
 				rLevel=dd;
 				rAt=regionStart(dd);
@@ -1861,7 +1861,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(d2;dd..chain.length){
 					auto k=chain[d2];
 					if(evalBy(k,Y)||isClassicalIte(k)&&bitSource(k,Y)!=NONE) continue;
-					if(inside(pos[cast(const(void)*)ites[k].e],n)) return false;
+					if(inside(pos[ites[k].e],n)) return false;
 					level=d2;
 					wAt=regionStart(d2);
 					break;
@@ -1901,7 +1901,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				}
 				if(Y==NONE) continue;
 				if(!ok||Y>X||!condOK(k,Y)) return null;
-				auto n=pos[cast(const(void)*)we.cond];
+				auto n=pos[we.cond];
 				size_t level,wAt,rAt,rLevel;
 				bool slot;
 				if(!place(n,Y,vars,true,level,wAt,rAt,rLevel,slot)) return null;
@@ -1944,7 +1944,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					});
 					if(read) continue;
 				}
-				auto n=pos[cast(const(void)*)it.heads[0]];
+				auto n=pos[it.heads[0]];
 				size_t level,wAt,rAt,rLevel;
 				bool slot;
 				if(!place(n,Y,vars,true,level,wAt,rAt,rLevel,slot)) continue;
@@ -2026,7 +2026,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							auto cn=owner[n]>=0?atoms[owner[n]].ites:ites[condOf[n]].ctx;
 							bool redefined=false; // (by a later iteration of a loop that the shared read is outside of)
 							foreach(k;cn[min(g.rLevel,cn.length)..$]) if(ites[k].isLoop){
-								auto start=pos[cast(const(void)*)ites[k].e],end=endOf(k);
+								auto start=pos[ites[k].e],end=endOf(k);
 								if(definedIn(u,start,end)) redefined=true;
 							}
 							if(redefined) continue;
@@ -2040,7 +2040,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				SetX!Expression covered;
 				foreach(n,x;nodes){
 					if(x in covered||x in condCovered||!inScope(n)) continue;
-					if(auto f=cast(const(void)*)x in extracted){
+					if(auto f=extracted.getPtr(x)){
 						if(*f==u&&!anchor(n)) return null;
 						continue;
 					}
@@ -2065,7 +2065,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					size_t[] rnodes;
 					bool whole=false;
 					foreach(n;g.reads){
-						if(cast(const(void)*)nodes[n] in extracted){
+						if(nodes[n] in extracted){
 							rnodes~=n;
 							whole=true;
 							continue;
@@ -2081,7 +2081,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							chain~=je;
 							r=je.e;
 						}
-						rnodes~=pos[cast(const(void)*)r];
+						rnodes~=pos[r];
 						if(consume||wholeLogs||isIndexedInTypes(u)){
 							whole=true;
 							continue;
@@ -2112,7 +2112,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 								continue;
 							}
 						}
-						auto el=Log(u,i,Y,X,freshName(),freshName(),Id.init,acc.type,acc,pos[cast(const(void)*)acc],bound,g.wAt,g.rAt,g.level);
+						auto el=Log(u,i,Y,X,freshName(),freshName(),Id.init,acc.type,acc,pos[acc],bound,g.wAt,g.rAt,g.level);
 						el.rLevel=g.rLevel;
 						if(g.slot) el.slot=freshName();
 						elems~=el;
@@ -2140,7 +2140,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			visitStm(ites[j].heads[0],(Expression x){
 				if(auto id=cast(Identifier)x) if(colorOf(vname(id))!=NONE) vars~=vname(id);
 			});
-			auto n=pos[cast(const(void)*)ites[j].heads[0]];
+			auto n=pos[ites[j].heads[0]];
 			size_t level,wAt,rAt,rLevel;
 			bool slot;
 			if(!place(n,Z,vars,true,level,wAt,rAt,rLevel,slot)) return null;
@@ -2199,7 +2199,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		auto num=freshName();
 		stmts~=define(mkId(num),annot(LiteralExp.makeInteger(0),ℕt(true)));
 	}
-	Id[Id] fNames;
+	MapSX!(Id,Id) fNames;
 	foreach(i,p;carried[0]) if(rank[classOf[i]]>P) fNames[p[1].name.id]=freshName();
 	bool checkedForget(size_t a){ // (a forget that the program states and that may fail, e.g., `forget(c=0:𝔹)` after `c:=1:𝔹`, as in `dce`)
 		auto fe=cast(ForgetExp)atoms[a].e;
@@ -2357,28 +2357,28 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		foreach(i,s;stms){
 			Expression[] nodes;
 			walkCond(s,false,(Expression x,bool c){ nodes~=x; });
-			Id[const(void)*] elemOf,renameOf;
+			IdMapSX!(Expression,Id) elemOf,renameOf;
 			foreach(l;logs) if(l.stm==i&&l.dst==X){
-				if(l.access) elemOf[cast(const(void)*)nodes[l.node]]=l.tmp;
-				else foreach(n;l.rnodes) renameOf[cast(const(void)*)nodes[n]]=l.tmp;
+				if(l.access) elemOf[nodes[l.node]]=l.tmp;
+				else foreach(n;l.rnodes) renameOf[nodes[n]]=l.tmp;
 			}
-			foreach(n;nodes) if(auto v=cast(const(void)*)n in versionOf) if(cast(const(void)*)n !in renameOf) renameOf[cast(const(void)*)n]=*v;
+			foreach(n;nodes) if(auto v=versionOf.getPtr(n)) if(n !in renameOf) renameOf[n]=*v;
 			bool ok=true;
-			void renameItrans(Expression c,Id[Id] names){
+			void renameItrans(Expression c,MapSX!(Id,Id) names){
 				if(!names.length) return;
 				walkShallow(c,(Expression x){
 					if(auto we=cast(WithExp)x) if(we.itrans)
 						walkShallow(we.itrans,(Expression y){
 							if(auto le=cast(LambdaExp)y) updateLambdaDefinition(le); // (as in the copy itself)
-							if(auto id=cast(Identifier)y) if(auto t=id.id in names) id.id=*t;
+							if(auto id=cast(Identifier)y) if(auto t=names.getPtr(id.id)) id.id=*t;
 						});
 				});
 			}
-			void renameSkipped(Expression c,Id[Id] names){
+			void renameSkipped(Expression c,MapSX!(Id,Id) names){
 				if(!names.length) return;
 				void ren(Expression y){
 					visitStm(y,(Expression z){
-						if(auto id=cast(Identifier)z) if(auto t=id.id in names) id.id=*t;
+						if(auto id=cast(Identifier)z) if(auto t=names.getPtr(id.id)) id.id=*t;
 					});
 				}
 				walkShallow(c,(Expression x){
@@ -2391,30 +2391,30 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				Expression[2][] calls; // (and their copies)
 				cargs.postCopy=(Expression x,Expression y){ if(cast(CallExp)x) calls~=[x,y]; };
 				auto c=o.copy(cargs);
-				scope(success) static if(language==silq) foreach(p;calls) if(cast(const(void)*)p[0] !in extracted) coerceKnownLengths(p[0],p[1]);
+				scope(success) static if(language==silq) foreach(p;calls) if(p[0] !in extracted) coerceKnownLengths(p[0],p[1]);
 				Expression[] on,cn;
 				walkShallow(o,(Expression x){ on~=x; });
 				walkShallow(c,(Expression x){ cn~=x; });
 				if(on.length!=cn.length){
-					Id[Id] names;
+					MapSX!(Id,Id) names;
 					foreach(x;on){
-						if(cast(const(void)*)x in elemOf||cast(const(void)*)x in extracted||cast(const(void)*)x in versionOf) ok=false;
-						if(auto t=cast(const(void)*)x in renameOf) if(auto id=cast(Identifier)x) names[vname(id)]=*t;
+						if(x in elemOf||x in extracted||x in versionOf) ok=false;
+						if(auto t=renameOf.getPtr(x)) if(auto id=cast(Identifier)x) names[vname(id)]=*t;
 						FunctionDef fd=cast(FunctionDef)x;
 						if(auto le=cast(LambdaExp)x) fd=le.fd;
-						if(fd) foreach(decl;fd.capturedDecls) foreach(id;fd.captures[decl]) if(auto t=cast(const(void)*)id in renameOf) names[varName(id)]=*t; // (the name in the copy, also of a capture with versions)
+						if(fd) foreach(decl;fd.capturedDecls) foreach(id;fd.captures[decl]) if(auto t=renameOf.getPtr(id)) names[varName(id)]=*t; // (the name in the copy, also of a capture with versions)
 					}
 					if(names.length){
 						import ast.substitute:statementFreeVarsImpl;
 						statementFreeVarsImpl(c,(Identifier y){
-							if(auto t=y.id in names) y.id=*t;
+							if(auto t=names.getPtr(y.id)) y.id=*t;
 							return 0;
 						});
 						updateLambdaDefinitions(c);
 					}
 					return c;
 				}
-				Id[Id] itransNames;
+				MapSX!(Id,Id) itransNames;
 				foreach(k,x;on){
 					FunctionDef ofd,cfd;
 					if(auto le=cast(LambdaExp)x){
@@ -2425,7 +2425,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						cfd=cast(FunctionDef)cn[k];
 					}
 					if(ofd) foreach(decl;ofd.capturedDecls) foreach(id;ofd.captures[decl]){
-						if(auto t=cast(const(void)*)id in renameOf){
+						if(auto t=renameOf.getPtr(id)){
 							import ast.substitute:functionDefFreeVarsImpl;
 							auto name=varName(id),tmp=*t; // (the name in the copy, also of a capture with versions, e.g., `w` in `w:=X(w); w:=X(w); w:=(λ()⇒X(w))();`)
 							functionDefFreeVarsImpl(cfd,(Identifier y){
@@ -2438,27 +2438,27 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						if(auto le=cast(LambdaExp)cn[k]) updateLambdaDefinition(le);
 						else updateLambdaDefinitions(cfd);
 					}
-					if(auto t=cast(const(void)*)x in elemOf){
+					if(auto t=elemOf.getPtr(x)){
 						auto ie=cast(IndexExp)cn[k];
 						ie.e=mkId(*t);
 						ie.a=LiteralExp.makeInteger(0);
 						ie.a.loc=loc;
 					}
-					if(auto f=cast(const(void)*)x in extracted) if(cast(const(void)*)o !in isExtractAtom){
+					if(auto f=extracted.getPtr(x)) if(o !in isExtractAtom){
 						auto ce=cast(CallExp)cn[k];
-						auto name=renameOf.get(cast(const(void)*)x,*f);
+						auto name=renameOf.get(x,*f);
 						ce.e=mkId(Id.s!"dup");
 						ce.arg=mkId(name);
 						ce.isSquare=false;
 						continue;
 					}
-					if(auto t=cast(const(void)*)x in renameOf){
+					if(auto t=renameOf.getPtr(x)){
 						itransNames[vname(cast(Identifier)x)]=*t;
 						(cast(Identifier)cn[k]).id=*t;
 					}
 				}
 				visitStm(o,(Expression x){
-					if(auto t=cast(const(void)*)x in renameOf) if(auto id=cast(Identifier)x) itransNames[vname(id)]=*t;
+					if(auto t=renameOf.getPtr(x)) if(auto id=cast(Identifier)x) itransNames[vname(id)]=*t;
 				});
 				renameItrans(c,itransNames);
 				renameSkipped(c,itransNames);
@@ -2469,11 +2469,11 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				if(X==P&&fNames.length){
 					import ast.substitute:statementFreeVarsImpl;
 					statementFreeVarsImpl(c,(Identifier y){
-						if(auto t=y.id in fNames) y.id=*t;
+						if(auto t=fNames.getPtr(y.id)) y.id=*t;
 						return 0;
 					});
 					walkShallow(c,(Expression x){
-						if(auto id=cast(Identifier)x) if(auto t=id.id in fNames) id.id=*t;
+						if(auto id=cast(Identifier)x) if(auto t=fNames.getPtr(id.id)) id.id=*t;
 					});
 					updateLambdaDefinitions(c);
 					renameItrans(c,fNames);
@@ -2502,14 +2502,14 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				if(!open.length) top~=e;
 				else open[$-1].block.s~=e;
 			}
-			SetX!Id[size_t] closedLocals;
-			bool[size_t] closedLoops;
+			MapSX!(size_t,SetX!Id) closedLocals;
+			SetX!size_t closedLoops;
 			struct Closed{
 				IteExp copy;
 				bool inElse;
 				size_t ite;
 			}
-			Closed[Id] closedIn,extended;
+			MapSX!(Id,Closed) closedIn,extended;
 			bool divergesOtherwise(size_t k,bool inElse){ // (then this loop does not contain the diverging statements, which have no results: they are part of the main loop, see `colorAtoms`)
 				if(X==P||ites[k].isLoop||ites[k].isWith||quantumIte(k)) return false;
 				auto ite=cast(IteExp)ites[k].e;
@@ -2577,7 +2577,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				}
 				SetX!Id merged; // (defined at the top level of both branches: available after the conditional, e.g., a version of a quantum variable, see `renameBlock`)
 				if(f.inElse) foreach(n;f.locals) if(n in f.thenLocals) merged.insert(n);
-				if(ites[f.ite].isLoop) closedLoops[f.ite]=true;
+				if(ites[f.ite].isLoop) closedLoops.insert(f.ite);
 				else{
 					auto cl=closedLocals.get(f.ite,SetX!Id.init);
 					foreach(n;f.locals) if(n !in merged) cl.insert(n);
@@ -2652,7 +2652,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				}
 				for(;d<chain.length;d++){
 					if(chain[d] in closedLoops) ok=false;
-					if(auto cl=chain[d] in closedLocals) foreach(n;*cl) outOfScope.insert(n);
+					if(auto cl=closedLocals.getPtr(chain[d])) foreach(n;*cl) outOfScope.insert(n);
 					if(ites[chain[d]].isWith){
 						auto we=cast(WithExp)ites[chain[d]].e;
 						auto lb=new CompoundExp([]);
@@ -2731,11 +2731,11 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						}
 					}
 					if(!ty||ty==l.type) continue;
-					Id[Id] names;
+					MapSX!(Id,Id) names;
 					foreach(m;logs) if(m.stm==i&&m.dst==X&&m.rAt==a&&m.rLevel<=level&&!m.access&&m.ite==size_t.max&&m.var!=Id.init&&m.var!=l.var) names[m.var]=m.tmp; // (also an alias, which reads an earlier entry of the log at the top level, see `addLog`)
 					visitStm(atoms[first].e,(Expression x){ // (the values that the region has read before for this use, e.g., the length of `y` for the second call in `if d { a+=f(y); a+=f(y); }`)
 						auto id=cast(Identifier)x;
-						auto t=id?cast(const(void)*)id in renameOf:null;
+						auto t=id?renameOf.getPtr(id):null;
 						if(!t||varName(id) in names||varName(id)==l.var) return;
 						if(logs.any!(m=>m.stm==i&&m.dst==X&&m.rAt<a&&m.rLevel<=level&&!m.access&&m.ite==size_t.max&&m.tmp==*t)) names[varName(id)]=*t;
 					});
@@ -2745,7 +2745,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						static if(is(T==ForExp)) if(loop.loopVar&&loop.loopVar.name&&loop.loopVar.name.id==v) available=true;
 						bool used=false;
 						if(available) visitStm(atoms[first].e,(Expression x){
-							if(auto id=cast(Identifier)x) if(varName(id)==v&&cast(const(void)*)id !in renameOf) used=true;
+							if(auto id=cast(Identifier)x) if(varName(id)==v&&id !in renameOf) used=true;
 						});
 						return used;
 					}
@@ -2812,7 +2812,7 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				alignTo(atoms[a].ites,atoms[a].inElse,a);
 				foreach(u;ainfos[a].uses) if(u in outOfScope){
 					auto ty=ainfos[a].types.get(u,null);
-					auto ci=u in closedIn;
+					auto ci=closedIn.getPtr(u);
 					if(!ci||!ty||!isQuantum(ty)) return null;
 					auto cite=ci.copy;
 					if(!ci.inElse&&!cite.othw){
@@ -2822,10 +2822,10 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					(ci.inElse?cite.then:cite.othw).s~=define(mkId(u),dummyOf(ty));
 					outOfScope.remove(u);
 					extended[u]=*ci;
-					if(auto cl=ci.ite in closedLocals) cl.remove(u);
+					if(auto cl=closedLocals.getPtr(ci.ite)) cl.remove(u);
 					closedIn.remove(u);
 				}
-				foreach(u;ainfos[a].consumed) if(auto ci=u in extended){
+				foreach(u;ainfos[a].consumed) if(auto ci=extended.getPtr(u)){
 					auto ty=ainfos[a].types.get(u,null);
 					foreach(ref f;open) if(f.ite==ci.ite&&f.inElse==ci.inElse){
 						auto fe=mk!ForgetExp(loc,mkId(u),dummyOf(ty));
@@ -2967,7 +2967,7 @@ private final class SliceNode{
 // not changed by the loop. (The recomputing loops are not split again: their results only depend on what they read.)
 // For a `do`-`while` loop, the recomputations are `do`-`while` loops whose resets run as often as those of the main loop,
 // and the lifted definitions of the body that are available after the loop are recomputed as well.
-Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFlags flags){
+Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFlags flags,out bool lowersPrecisely){ // (`lowersPrecisely`: the lowering of the whole loop is as precise)
 	alias K=SliceNode.Kind;
 	static if(language==silq) enum isDoWhile=is(T==DoWhileExp);
 	else enum isDoWhile=false;
@@ -2985,8 +2985,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	}
 	auto carried=state.prevStateSnapshot.loopParams(loop.bdy.blscope_,null,false,null);
 	if(!carried[0].length&&!isDoWhile) return null;
-	bool[Declaration] loopState;
-	foreach(p;carried[0]~carried[1]) loopState[p[1]]=true;
+	SetX!Declaration loopState;
+	foreach(p;carried[0]~carried[1]) loopState.insert(p[1]);
 	SetX!Id carriedNames,liftedNames;
 	MapSX!(Id,Q!(Id,Declaration,Expression,bool)) liftedParams;
 	Dependency[] classDeps;
@@ -3083,6 +3083,18 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		if(!liftedNames.length) return null;
 		static if(language==silq) foreach(v;liftedNames) state.liftedUnsliced.insert(v); // (as above)
 	}
+	void joinClasses(size_t c,size_t d)in{
+		assert(c<d);
+	}do{
+		classDeps[c].joinWith(classDeps[d]);
+		classVars[c]~=classVars[d];
+		classDeps=classDeps[0..d]~classDeps[d+1..$];
+		classVars=classVars[0..d]~classVars[d+1..$];
+		static if(isDoWhile){
+			classExits[c]~=classExits[d];
+			classExits=classExits[0..d]~classExits[d+1..$];
+		}
+	}
 	static if(language==silq&&isDoWhile){ // (variables that a decay packs into one union share its witness: one recomputation defines them, e.g., `q` and `z` in `(q,z):=(q,z):⋃[t:!ℕ^4]. (𝔹^t[1])^2;` for `t[1]=1;`, as the recomputation of one of them would decay a copy of the others with it, whose witness the lowering of its loop does not declare at the exit; not in other loops, which have no exits: the recomputation of each class decays such copies and forgets them, e.g., a copy of `z` in the recomputation of `q` for `repeat 2 { t[2]+=1; …; if t[0]>2 { t[1]=3; forget(z); z:=…; } … }`)
 		size_t classOf(Id v){
 			foreach(c,vs;classVars) if(vs.canFind(v)) return c;
@@ -3097,16 +3109,34 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			if(cs.length<2) continue;
 			cs.sort();
-			foreach_reverse(c;cs[1..$]){
-				classDeps[cs[0]].joinWith(classDeps[c]);
-				classVars[cs[0]]~=classVars[c];
-				classDeps=classDeps[0..c]~classDeps[c+1..$];
-				classVars=classVars[0..c]~classVars[c+1..$];
-				classExits[cs[0]]~=classExits[c];
-				classExits=classExits[0..c]~classExits[c+1..$];
-			}
+			foreach_reverse(c;cs[1..$]) joinClasses(cs[0],c);
 		}
 	}
+	// (classes whose dependencies only differ in variables that stay recomputable whatever the function does, i.e., `const`
+	// parameters and variables that it computes from them, have the same recomputation: distinguishing them has no effect)
+	MapX!(Declaration,bool) permanents;
+	bool permanent(Declaration d){
+		if(d in permanents) return permanents[d];
+		permanents[d]=false;
+		bool r=false;
+		if(auto p=cast(Parameter)d) r=p.isConst;
+		if(!r){
+			auto dep=state.prevStateSnapshot.dependencyOf(d);
+			r=!dep.isTop;
+			foreach(x;dep.dependencies) r&=permanent(x);
+		}
+		permanents[d]=r;
+		return r;
+	}
+	bool sameClass(ref Dependency a,ref Dependency b){
+		foreach(x;a.dependencies) if(x !in b.dependencies&&!permanent(x)) return false;
+		foreach(x;b.dependencies) if(x !in a.dependencies&&!permanent(x)) return false;
+		return true;
+	}
+	for(size_t i=0;i<classDeps.length;i++)
+		for(size_t j=i+1;j<classDeps.length;)
+			if(sameClass(classDeps[i],classDeps[j])) joinClasses(i,j);
+			else j++;
 	static Id[] sorted(ref SetX!Id s){
 		Id[] r;
 		foreach(x;s) r~=x;
@@ -3577,19 +3607,29 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		return u in loopVarNames||u !in bodyDefs;
 	}
 	// (the whole loop is lowered precisely if its body is `qfree` and only carries the lifted state of a single class
-	// whose dependencies include all quantum variables that the loop reads)
+	// whose dependencies include all quantum variables that the loop reads, except those that stay recomputable anyway)
 	{
 		bool bodyQfree=!nodes.any!(n=>n.nonQfree||n.extracted.length);
 		static if(is(T==WhileExp)||isDoWhile) bodyQfree&=!cnode.nonQfree;
 		if(bodyQfree&&allLifted&&classDeps.length==1){
 			bool precise=true;
+			bool local(Declaration d){ // (of a nested block of the body, e.g., the temporary for the replaced component in `x[i]:=X(x[i])`)
+				return d.derivedSequence.all!((x){
+					if(!x.scope_) return false;
+					static if(isDoWhile) if(x.scope_.isNestedIn(loop.reset.blscope_)) return true;
+					return x.scope_.isNestedIn(loop.bdy.blscope_);
+				});
+			}
 			foreach(u,d;invariantDecl){
-				if(u in bodyDefs) continue;
+				if(u in bodyDefs||local(d)||permanent(d)) continue;
 				bool found=false;
 				foreach(x;classDeps[0].dependencies) if(x.canonicalSource is d.canonicalSource) found=true;
 				if(!found) precise=false;
 			}
-			if(precise) return null;
+			if(precise){
+				lowersPrecisely=true;
+				return null;
+			}
 		}
 	}
 	SetX!Id[] regionLocal=new SetX!Id[](nodes.length); // (classical variables that a quantum region defines)
@@ -4045,11 +4085,11 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		static if(isDoWhile) if(loop.reset&&loop.reset.blscope_&&s.isNestedIn(loop.reset.blscope_)) return true;
 		return loop.bdy.blscope_&&s.isNestedIn(loop.bdy.blscope_);
 	}
-	bool readable(Identifier id,ref Declaration[Id] have){ // (the recomputation has the version `id` of a variable: one of `have`, the versions that it read or computed before, e.g., also the witnesses that it declares, or the one from before the loop, if the loop does not change the variable; or a copy of it, e.g., the `const` parameter of the function of an enclosing loop that stands for it; not another version of its name, e.g., for `m` in the value `m+1` of `n` after `n:=m+1; m=5;`)
+	bool readable(Identifier id,ref MapSX!(Id,Declaration) have){ // (the recomputation has the version `id` of a variable: one of `have`, the versions that it read or computed before, e.g., also the witnesses that it declares, or the one from before the loop, if the loop does not change the variable; or a copy of it, e.g., the `const` parameter of the function of an enclosing loop that stands for it; not another version of its name, e.g., for `m` in the value `m+1` of `n` after `n:=m+1; m=5;`)
 		if(!isVar(id)) return false;
 		auto v=varName(id);
 		Declaration d=null;
-		if(auto p=v in have) d=*p;
+		if(auto p=have.getPtr(v)) d=*p;
 		else if(available(v)){
 			static if(language==silq) if(isUnionWitness(id.meaning)) return false;
 			bool loopVar=v in loopVarNames?true:false;
@@ -4068,7 +4108,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}
 		return false;
 	}
-	Expression knownRead(Declaration d,Expression type,Location loc,ref Declaration[Id] have){ // (the value of the version `d` of a classical variable that the analysis knows, which the recomputations can compute instead of reading it from a log, so that their analysis knows it as well, e.g., `1` for `l` in `l:=z.length-1; (a:𝔹^1)~(b:𝔹^l):=z;` with `z:𝔹^2`, in terms of variables that the recomputation has, see `readable`: if the known value mentions others, by the definition of `d`, e.g., `n` for `k` in `n:=m+1; m=5; for i in 0..s { k:=n; … }`)
+	Expression knownRead(Declaration d,Expression type,Location loc,ref MapSX!(Id,Declaration) have){ // (the value of the version `d` of a classical variable that the analysis knows, which the recomputations can compute instead of reading it from a log, so that their analysis knows it as well, e.g., `1` for `l` in `l:=z.length-1; (a:𝔹^1)~(b:𝔹^l):=z;` with `z:𝔹^2`, in terms of variables that the recomputation has, see `readable`: if the known value mentions others, by the definition of `d`, e.g., `n` for `k` in `n:=m+1; m=5; for i in 0..s { k:=n; … }`)
 		MapX!(Declaration,Expression) memo;
 		Expression rec(Declaration d,Expression type,Location loc){
 			if(d in memo) return memo[d];
@@ -4147,7 +4187,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			logOf(node,key,var,type,idx);
 			otherTypes[node]~=type;
 		}
-		bool[size_t] undecided; // (conditions that may be evaluated again, see `plan`)
+		SetX!size_t undecided; // (conditions that may be evaluated again, see `plan`)
 		foreach(n;nodes){
 			if(sl.measDisp[n.id]) other(n.id,LogKey.measurement,n.result,n.resultType);
 			if(!sl.kept[n.id]||n.inR) continue;
@@ -4157,7 +4197,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					break;
 				case K.ite:
 					if(!n.quantum&&!diverging(n)&&!direct((cast(IteExp)n.e).cond)){
-						static if(language==silq) if(evaluatesAgain((cast(IteExp)n.e).cond)){ undecided[n.id]=true; break; }
+						static if(language==silq) if(evaluatesAgain((cast(IteExp)n.e).cond)){ undecided.insert(n.id); break; }
 						other(n.id,LogKey.cond,Id.init,Bool(true));
 					}
 					break;
@@ -4181,7 +4221,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		sl.mergedReads=new Q!(Id,Expression)[][](nodes.length);
 		sl.knownMerged=new MapX!(Id,Expression)[](nodes.length);
 		sl.mergedVarTypes=new Q!(Id,Expression)[][](nodes.length);
-		static if(language==silq) void planMergedReads(SliceNode n,ref Declaration[Id] have){ // (the versions of logged values that a classical conditional changes and merges, where the merged types of the recomputed variables that its branches define mention them: they are read after it, as the merge mentions them, and the variables are coerced to these types, which then agree with those of the later reads of the same versions, e.g., `t` for `q` after `if d { q:=vector(t[0],dup(x)); } else { t[1]=5; q:=vector(t[0],dup(x)); }` and before `z:=vector(t[0],0:𝔹);` and the decay `(q,z):=(q,z):⋃[t:!ℕ^2]. (𝔹^t[0])^2` for `t[0]+=1`, where the branches read different versions of `t`)
+		static if(language==silq) void planMergedReads(SliceNode n,ref MapSX!(Id,Declaration) have){ // (the versions of logged values that a classical conditional changes and merges, where the merged types of the recomputed variables that its branches define mention them: they are read after it, as the merge mentions them, and the variables are coerced to these types, which then agree with those of the later reads of the same versions, e.g., `t` for `q` after `if d { q:=vector(t[0],dup(x)); } else { t[1]=5; q:=vector(t[0],dup(x)); }` and before `z:=vector(t[0],0:𝔹);` and the decay `(q,z):=(q,z):⋃[t:!ℕ^2]. (𝔹^t[0])^2` for `t[0]+=1`, where the branches read different versions of `t`)
 			auto ite=cast(IteExp)n.e;
 			if(!ite) return;
 			SetX!Id defined;
@@ -4191,8 +4231,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				foreach(c;m.a~m.b) collect(c);
 			}
 			foreach(c;n.a~n.b) collect(c);
-			Expression[Id] valueTypes,varTypes;
-			Declaration[Id] versions;
+			MapX!(Id,Expression) valueTypes,varTypes;
+			MapX!(Id,Declaration) versions;
 			foreach(b;[ite.then,ite.othw]) if(b&&b.blscope_) foreach(m;b.blscope_.mergedVars){
 				if(!m.name||!m.mergedInto) continue;
 				auto v=m.name.id,type=typeForDecl(m.mergedInto);
@@ -4202,7 +4242,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				}else if(v in defined&&v in sl.availAfter[n.id]) varTypes[v]=type; // (not where the recomputation forgets it in a branch, as a statement that it omits consumes it there, e.g., `forget(z);` before `z:=vector(n,0:𝔹);` after `n=3;`)
 			}
 			SetX!Id reads;
-			auto vars=varTypes.keys;
+			auto vars=varTypes.keys.array;
 			vars.sort!((a,b)=>a.str<b.str);
 			foreach(v;vars){
 				auto type=varTypes[v];
@@ -4225,11 +4265,11 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				sl.mergedReads[n.id]~=q(u,valueTypes[u]);
 			}
 		}
-		void plan(SliceNode[] ns,Declaration[Id] have){ // (`have`: the versions of the values that the recomputation has)
+		void plan(SliceNode[] ns,MapSX!(Id,Declaration) have){ // (`have`: the versions of the values that the recomputation has)
 			have=have.dup;
 			foreach(n;ns){
 				Q!(Id,Expression)[] rd;
-				Declaration[Id] versions;
+				MapX!(Id,Declaration) versions;
 				void visit(Id u,Expression t,Identifier read){
 					if(!t||u in have||u in versions) return;
 					versions[u]=read.meaning;
@@ -4297,7 +4337,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				static if(language==silq) if(n.kind==K.ite&&sl.kept[n.id]&&!n.quantum&&!n.inR) planMergedReads(n,have); // (also where a branch diverges: the version after the conditional is the one of the other branch, which the recomputations run, see `diverging`)
 			}
 		}
-		plan(body_~reset_,null);
+		plan(body_~reset_,MapSX!(Id,Declaration).init);
 		foreach(n;nodes) if(n.id in undecided) logOf(n.id,LogKey.cond,Id.init,Bool(true));
 	}
 	// (the logs are defined before the loop: types mentioning values that the loop changes are weakened, and so are other
@@ -4321,15 +4361,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}
 		if(auto vt=cast(VectorTy)t) return elem(vt.next);
 		if(auto at=cast(ArrayTy)t) return elem(at.next);
-		if(auto tt=cast(TupleTy)t){
-			Expression[] ws;
-			foreach(c;tt.types){
-				auto w=weakened(c);
-				if(!w) return null;
-				ws~=w;
-			}
-			return tupleTy(ws);
-		}
+		if(auto tt=cast(TupleTy)t) return mapComponents!weakened(tt);
 		return null;
 	}
 	foreach(ref l;logs){
@@ -4437,8 +4469,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		return setLoc(new CatAssignExp(mkId(logs[li].name),setLoc(new VectorExp([e]))));
 	}
 	CompoundExp block(Expression[] s){ return setLoc(new CompoundExp(s)); }
-	Expression rename(Expression c,Id[Id] names){ return renameVariables(c,names,(Identifier id)=>hidden(id.meaning?id.meaning:id.copiedMeaning)); } // (not the copies of hidden variables, which the code of the loop mentions by the names of the variables of the loop, see `restoreShadowedMeanings`)
-	Expression cp(Expression o,Id[Id] names){
+	Expression rename(Expression c,MapSX!(Id,Id) names){ return renameVariables(c,names,(Identifier id)=>hidden(id.meaning?id.meaning:id.copiedMeaning)); } // (not the copies of hidden variables, which the code of the loop mentions by the names of the variables of the loop, see `restoreShadowedMeanings`)
+	Expression cp(Expression o,MapSX!(Id,Id) names){
 		Expression.CopyArgs args;
 		static if(language==silq) args.mapExp=(Expression e,ref Expression.CopyArgs args)=>forgetWrapperCopy(e,args); // (e.g., `y.length` in the condition `k=y.length`, whose facts the analysis of the copy finds)
 		static if(language==silq) args.postCopy=(Expression x,Expression c)=>coerceKnownLengths(x,c);
@@ -4446,7 +4478,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		return rename(o.copy(args),names);
 	}
 	// copy of `o` with the extracted `calls` replaced by the values of `temps`
-	Expression cpX(Expression o,CallExp[] calls,Id[] temps,Id[Id] names){
+	Expression cpX(Expression o,CallExp[] calls,Id[] temps,MapSX!(Id,Id) names){
 		Expression.CopyArgs args;
 		static if(language==silq) args.mapExp=(Expression e,ref Expression.CopyArgs args)=>forgetWrapperCopy(e,args); // (see `cp`)
 		static if(language==silq) args.reinferArguments=(Expression arguments)=>mentionsUnions(arguments); // (see `cp`)
@@ -4486,7 +4518,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}
 		static if(isDoWhile){
 			Expression[] mkDoWhileLoop(CompoundExp b,CompoundExp rst,Id[] outputs,Id[] witnesses){ // (the reset runs `num` times; `witnesses`: those that the body declares where they are available after the loop)
-				Id[Id] exitNames; // (the other definitions of the body that are available after the loop get fresh names)
+				MapSX!(Id,Id) exitNames; // (the other definitions of the body that are available after the loop get fresh names)
 				foreach(d;loop.exitScope.mergedVars) if(d.mergedInto&&d.mergedInto.name&&definedInLoop(d)){
 					auto v=d.mergedInto.name.id;
 					if(v in carriedNames||outputs.canFind(v)||v in exitNames) continue;
@@ -4533,7 +4565,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		stmts~=define(setLoc(new TupleExp([cast(Expression)mkId(v)])),setLoc(new TupleExp([annot(use,htype.copy())])));
 		stateTyped.insert(v);
 	}
-	Id[Id] copyOf;
+	MapSX!(Id,Id) copyOf;
 	auto liftedOrder=sorted(liftedNames).filter!(v=>v in mLive).array;
 	foreach(v;liftedOrder){
 		copyOf[v]=freshName();
@@ -4754,7 +4786,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}else if(mbdy.s.length) stmts~=mkLoop(mbdy);
 	}
 	SetX!Id declaredWitnesses; // (by the statements that the recomputation has copied so far, as the statements of the loop do, where they are visible, see `SliceNode.witnesses`)
-	bool mentionsLocalWitness(Expression t,Id[Id] names){ // (`names`: the logged values that the recomputation has read; the witnesses that the loop declares are not available to the recomputations, see `ast.semantic_.openUnions`: the logged value keeps its weakened type; unless the recomputation declares them again, e.g., `j₍₈₎` in `w:!𝔹^(m+j₍₈₎+k+1)` after an inner `do`-`while` loop that it recomputes, whose decay declares `j₍₈₎`)
+	bool mentionsLocalWitness(Expression t,MapSX!(Id,Id) names){ // (`names`: the logged values that the recomputation has read; the witnesses that the loop declares are not available to the recomputations, see `ast.semantic_.openUnions`: the logged value keeps its weakened type; unless the recomputation declares them again, e.g., `j₍₈₎` in `w:!𝔹^(m+j₍₈₎+k+1)` after an inner `do`-`while` loop that it recomputes, whose decay declares `j₍₈₎`)
 		static if(language==silq){
 			bool local(Scope s){
 				if(!s) return false;
@@ -4765,9 +4797,9 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}else return false;
 	}
 	// the recomputations
-	Id[Id][] renames;
+	MapSX!(Id,Id)[] renames;
 	foreach(ref sl;slices){
-		Id[Id] names;
+		MapSX!(Id,Id) names;
 		foreach(w;sorted(sl.carried)) if(!classVars[sl.cls].canFind(w)){
 			names[w]=freshName();
 			stmts~=define(mkId(names[w]),dupOf(mkId(w)));
@@ -4778,12 +4810,12 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	foreach(si,ref sl;slices){
 		S=sl;
 		declaredWitnesses=SetX!Id.init;
-		Id[size_t] counter;
+		MapX!(size_t,Id) counter;
 		Id[] counters;
-		Expression[] readLog(size_t li,out Id t,Id[Id] names){
+		Expression[] readLog(size_t li,out Id t,MapSX!(Id,Id) names){
 			auto c=counter.get(li,Id.init);
 			if(c==Id.init){
-				c=counter[li]=freshName();
+				counter[li]=c=freshName();
 				counters~=c;
 			}
 			t=freshName();
@@ -4795,7 +4827,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(auto via=coercionVia(type)) e=setLoc(new TypeAnnotationExp(e,via.copy(),TypeAnnotationType.conversion));
 			return setLoc(new TypeAnnotationExp(e,annotation,TypeAnnotationType.coercion));
 		}
-		static if(language==silq) Expression[] coerceRecomputed(SliceNode n,Expression[] parts,Id[Id] names,SetX!Id loopDefined){ // (the recomputed quantum values that the statement reads, whose types mention values that it reads from the logs, where their recomputations read other copies of those values, e.g., `q` in `(v,q):=(v,q):⋃[n:!ℕ]. !𝔹^n × 𝔹^n` after a `do`-`while` loop whose body defines `q:=vector(n,dup(x))` after `n:=3`, while the statement reads `v` with a type that mentions the copy of `n` that it reads: they are coerced to their types with the values that the statement reads, so that the types agree)
+		static if(language==silq) Expression[] coerceRecomputed(SliceNode n,Expression[] parts,MapSX!(Id,Id) names,SetX!Id loopDefined){ // (the recomputed quantum values that the statement reads, whose types mention values that it reads from the logs, where their recomputations read other copies of those values, e.g., `q` in `(v,q):=(v,q):⋃[n:!ℕ]. !𝔹^n × 𝔹^n` after a `do`-`while` loop whose body defines `q:=vector(n,dup(x))` after `n:=3`, while the statement reads `v` with a type that mentions the copy of `n` that it reads: they are coerced to their types with the values that the statement reads, so that the types agree)
 			Expression[] r;
 			auto decay=cast(DefineExp)n.e,decayTpl=decay?cast(TupleExp)decay.e1:null;
 			bool joint=decay&&decay.decay&&decayTpl&&decayTpl.e.length>1&&loopDefined.length; // (a decay of several variables, which gives them one witness, after a loop in the block that defined one of them last: its recomputation read the values that their types mention from the logs within the loop, e.g., `z` in `(z,q):=(z,q):⋃[t:!ℕ^2]. (𝔹^t[0])^2` for `t[0]+=1` after a nested loop that defines `z:=vector(t[0],0:𝔹)` and after `q:=vector(t[0],dup(x))`: it is coerced to its type with the copies here, so that the types agree)
@@ -4835,11 +4867,11 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			});
 			return r;
 		}
-		void dropName(ref Id[Id] names,Id u){ // (of a value from a log; the quantum versions of a variable keep the name that the recomputation has for them, e.g., of `y` in `(y,z):=(z,y); (y,z):=(z,y);` for `y:𝔹^0`, whose version after the second assignment is classical)
-			if(auto t=u in renames[si]) names[u]=*t;
+		void dropName(ref MapSX!(Id,Id) names,Id u){ // (of a value from a log; the quantum versions of a variable keep the name that the recomputation has for them, e.g., of `y` in `(y,z):=(z,y); (y,z):=(z,y);` for `y:𝔹^0`, whose version after the second assignment is classical)
+			if(auto t=renames[si].getPtr(u)) names[u]=*t;
 			else names.remove(u);
 		}
-		Id[Id] without(Id[Id] names,SetX!Id vars){
+		MapSX!(Id,Id) without(MapSX!(Id,Id) names,SetX!Id vars){
 			names=names.dup;
 			foreach(u;vars) dropName(names,u);
 			return names;
@@ -4937,7 +4969,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(we) inner(we.itrans);
 			return r;
 		}
-		static if(language==silq) Expression[] mergedTypes(SliceNode n,IteExp ite,Id[Id] names,SetX!Id before,bool logged){ // (the recomputed variables that the branches of a recomputed conditional define get the types that the merge of the analysis gives them where these differ from those of the branches: the branches read values from the logs that the analysis knew, e.g., `y` in `if d { n1:=y.length; y:=y coerce 𝔹^n1; }` with `y:𝔹^s` before the conditional, which the merge gives the type `𝔹^s`, as `n1` is `s`, while the merge of the recomputation, where `n1` is a logged value, gives it a type with a new witness; `logged`: it reads the condition from a log, so that its merge does not know the facts of the branches, e.g., for `if y.length=2&&i%2=0 { y:=flip2(y); }` with `def flip2(x:𝔹^2):𝔹^2`; `before`: the witnesses of the body that the recomputation declares before the conditional, see `declaredWitnesses`)
+		static if(language==silq) Expression[] mergedTypes(SliceNode n,IteExp ite,MapSX!(Id,Id) names,SetX!Id before,bool logged){ // (the recomputed variables that the branches of a recomputed conditional define get the types that the merge of the analysis gives them where these differ from those of the branches: the branches read values from the logs that the analysis knew, e.g., `y` in `if d { n1:=y.length; y:=y coerce 𝔹^n1; }` with `y:𝔹^s` before the conditional, which the merge gives the type `𝔹^s`, as `n1` is `s`, while the merge of the recomputation, where `n1` is a logged value, gives it a type with a new witness; `logged`: it reads the condition from a log, so that its merge does not know the facts of the branches, e.g., for `if y.length=2&&i%2=0 { y:=flip2(y); }` with `def flip2(x:𝔹^2):𝔹^2`; `before`: the witnesses of the body that the recomputation declares before the conditional, see `declaredWitnesses`)
 			Expression[] r;
 			SetX!Id defined;
 			bool reads=logged;
@@ -4971,7 +5003,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			return r;
 		}
-		static if(language==silq) Expression[] readMerged(SliceNode n,ref Id[Id] names){ // (the versions of the values that a conditional changes, after it, and the recomputed variables that it merges, with their merged types, see `planMergedReads`)
+		static if(language==silq) Expression[] readMerged(SliceNode n,ref MapSX!(Id,Id) names){ // (the versions of the values that a conditional changes, after it, and the recomputed variables that it merges, with their merged types, see `planMergedReads`)
 			Expression[] r;
 			foreach(x;S.mergedReads[n.id]){
 				Id t;
@@ -4985,12 +5017,12 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				auto use=mkId(names.get(x[0],x[0]));
 				use.moved=true;
 				auto tnames=names.dup; // (also by the names of the identifiers of the type, e.g., `t'` for `t` in the function of a lowered loop, which renames it, see `varName`)
-				foreach(id;x[1].freeIdentifiers) if(auto t=varName(id) in names) tnames[id.id]=*t;
+				foreach(id;x[1].freeIdentifiers) if(auto t=names.getPtr(varName(id))) tnames[id.id]=*t;
 				r~=define(mkId(names.get(x[0],x[0])),coercedTo(use,x[1],cp(x[1],tnames)));
 			}
 			return r;
 		}
-		Expression[] emitS(SliceNode[] ns,Id[Id] names,Id[Id]* namesAfter=null,SetX!Id loopDefined=SetX!Id.init){ // (`namesAfter`: the names at the end, e.g., for the reset of a `do`-`while` loop; `loopDefined`: the variables that a loop before the block defined last, see `coerceRecomputed`)
+		Expression[] emitS(SliceNode[] ns,MapSX!(Id,Id) names,MapSX!(Id,Id)* namesAfter=null,SetX!Id loopDefined=SetX!Id.init){ // (`namesAfter`: the names at the end, e.g., for the reset of a `do`-`while` loop; `loopDefined`: the variables that a loop before the block defined last, see `coerceRecomputed`)
 			Expression[] r;
 			names=names.dup;
 			loopDefined=loopDefined.dup; // (and the loops of the block)
@@ -5039,7 +5071,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						if(parts.length==n.comps.length||!n.comps.length){
 							static if(language==silq) r~=coerceRecomputed(n,[n.e],nnames,loopDefined);
 							auto copy=cpX(n.e,calls,temps,nnames);
-							static if(language==silq) if(auto de=cast(DefineExp)copy) if(de.decay) if(auto t=de.decayOf in nnames) de.decayOf=*t; // (a decay for an update of a variable whose value the recomputation reads from the log: for the copy of that value, which the decay eliminates from the types, see `ExitDefinitions`)
+							static if(language==silq) if(auto de=cast(DefineExp)copy) if(de.decay) if(auto t=nnames.getPtr(de.decayOf)) de.decayOf=*t; // (a decay for an update of a variable whose value the recomputation reads from the log: for the copy of that value, which the decay eliminates from the types, see `ExitDefinitions`)
 							r~=copy;
 							foreach(w;n.witnesses) declaredWitnesses.insert(w);
 							break;
@@ -5047,7 +5079,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						Expression[] ls,rs,used;
 						foreach(j,c;n.comps) if(S.compKept[n.id][j]){
 							ls~=n.lhs[j].copy();
-							rs~=cpX(n.rhs[j],calls,temps,null);
+							rs~=cpX(n.rhs[j],calls,temps,MapSX!(Id,Id).init);
 							used~=n.rhs[j];
 						}
 						static if(language==silq) r~=coerceRecomputed(n,used,nnames,loopDefined);
@@ -5100,7 +5132,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						scope(exit) if(!cast(DoWhileExp)n.e) declaredWitnesses=outer; // (the body of a `do`-`while` loop declares them for the code after it)
 						static if(language==silq) r~=entryStateTypes(n,loopBody(n.e),r);
 						static if(language==silq) if(auto dw=cast(DoWhileExp)n.e){
-							Id[Id] after;
+							MapSX!(Id,Id) after;
 							if(n.inR){
 								auto nb=emitS(n.a,names,&after,loopDefined);
 								auto nr=emitS(n.b,after,null,loopDefined);
@@ -5188,7 +5220,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			return r;
 		}
 		static if(isDoWhile){
-			Id[Id] after;
+			MapSX!(Id,Id) after;
 			auto sbdy=emitS(body_,renames[si],&after);
 			auto bodyWitnesses=sorted(declaredWitnesses); // (not those of the reset, which do not run after the last iteration)
 			auto srst=emitS(reset_,after);
@@ -5211,7 +5243,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		}
 	}
 	// (the copies of other lifted variables that the recomputations read end up with their recomputed values)
-	foreach(si,ref sl;slices) foreach(w;sorted(sl.carried)) if(auto c=w in renames[si]) stmts~=forgetOf(*c,dupOf(mkId(w)));
+	foreach(si,ref sl;slices) foreach(w;sorted(sl.carried)) if(auto c=renames[si].getPtr(w)) stmts~=forgetOf(*c,dupOf(mkId(w)));
 	foreach(v;liftedOrder){
 		static if(language==silq){
 			auto p=liftedParams[v];
@@ -5233,7 +5265,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		static if(language==silq) if(auto d=sc.rnsymtab.get(v,null)) lhs.loc=d.loc;
 		Expression value=mkId(v);
 		static if(language==silq) if(auto via=coercionVia(type)) value=setLoc(new TypeAnnotationExp(value,via.copy(),TypeAnnotationType.conversion));
-		return define(lhs,setLoc(new TypeAnnotationExp(value,cp(type,null),TypeAnnotationType.coercion)));
+		return define(lhs,setLoc(new TypeAnnotationExp(value,cp(type,MapSX!(Id,Id).init),TypeAnnotationType.coercion)));
 	}
 	static if(isDoWhile) foreach(v;sorted(liftedNames)){ // (the recomputation may express the type in terms of logged values)
 		Expression type=null;
@@ -5389,7 +5421,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	bool bad=false,lambdas=false;
 	int closureDepth=0;
 	Expression closureLoop=null; // (the loop within a closure that `walk` visits, see there)
-	bool[const(void)*] loweredInClosures; // (the lowered loops within closures, which the copy replaces by copies of the loops that they lower, see `walk`)
+	SetX!Expression loweredInClosures; // (the lowered loops within closures, which the copy replaces by copies of the loops that they lower, see `walk`)
 	SetX!Id assigned; // (the variables that the loop assigns or consumes, also in closures: unlike `changed`, not the variables of its `for` loops and comprehensions, whose ranges bound their values in each iteration, see `valueBounds`, and which are forgotten at the ends of their bodies; an assignment makes another version, which the uses after it refer to, see `Declaration.canonicalSource`)
 	{
 		void visitOriginal(Expression e,scope void delegate(Expression) dg){ // (as `visitWithClosures`, but the loops that the analysis of a closure lowers as the loops that they lower, as `walk` does)
@@ -5642,7 +5674,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 						bad=true;
 						return;
 					}
-					if(stm !is e) loweredInClosures[cast(const(void)*)e]=true;
+					if(stm !is e) loweredInClosures.insert(e);
 					auto prev=closureLoop;
 					closureLoop=stm;
 					walk(stm);
@@ -5891,45 +5923,45 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 			}
 		}
 	}
-	size_t[const(void)*] componentOf; // (the nodes of the accesses that the borrowed components replace)
-	Expression[const(void)*] offsetOf; // (of the nodes within a borrowed slice that is not the same: its lower bound)
-	Expression[const(void)*] elementOf; // (of those nodes: the components that they access, see `accesses`)
+	IdMapSX!(Expression,size_t) componentOf; // (the nodes of the accesses that the borrowed components replace)
+	IdMapSX!(Expression,Expression) offsetOf; // (of the nodes within a borrowed slice that is not the same: its lower bound)
+	IdMapX!(Expression,Expression) elementOf; // (of those nodes: the components that they access, see `accesses`)
 	foreach(i,path;accesses){
 		auto c=components[componentIndex[i]];
 		auto elem=accessElems[i][c.path.length-1],node=accessNodes[i][c.path.length-1];
-		componentOf[cast(const(void)*)node]=componentIndex[i];
+		componentOf[node]=componentIndex[i];
 		if(auto sl=cast(SliceExp)c.path[$-1]) if(!guaranteedSameLocations(elem,sl,loop.loc,sc,InType.no)){
-			offsetOf[cast(const(void)*)node]=sl.l;
-			elementOf[cast(const(void)*)node]=elem;
+			offsetOf[node]=sl.l;
+			elementOf[node]=elem;
 		}
 	}
 	// (the writes of the components that the loop accesses, see `lowerIndexReplacement`, are writes of the borrowed values instead)
-	bool[const(void)*] flattened;
+	SetX!Expression flattened;
 	foreach(we;isIndicesWiths){
 		bool[2] accessed=false,part=false;
 		foreach(k,s;chain(we.trans.s,we.itrans.s).enumerate){
 			auto de=cast(DefineExp)s;
 			auto ie=de?unwrap(k<we.trans.s.length?de.e2:de.e1):null; // (an index or a slice)
-			auto borrowed=(cast(IndexExp)ie||cast(SliceExp)ie)&&cast(const(void)*)ie in componentOf;
+			auto borrowed=(cast(IndexExp)ie||cast(SliceExp)ie)&&ie in componentOf;
 			accessed[borrowed]=true;
-			if(borrowed) part[!!(cast(const(void)*)ie in offsetOf)]=true;
+			if(borrowed) part[!!(ie in offsetOf)]=true;
 		}
 		if(accessed[1]&&accessed[0]||part[1]&&part[0]) return fail();
-		if(accessed[1]&&!part[1]) flattened[cast(const(void)*)we]=true; // (the replacement of a part of a borrowed slice remains a replacement, of the part of the borrowed value, e.g., `c[1-1]:=X(c[1-1])` for `x[1]:=X(x[1])` and `c:=x[1..3]`)
+		if(accessed[1]&&!part[1]) flattened.insert(we); // (the replacement of a part of a borrowed slice remains a replacement, of the part of the borrowed value, e.g., `c[1-1]:=X(c[1-1])` for `x[1]:=X(x[1])` and `c:=x[1..3]`)
 	}
 	auto loc=loop.loc;
 	T at(T)(T e){ e.loc=loc; return e; }
 	Expression.CopyArgs cargs;
 	cargs.analyzedLambdas=lambdas; // (the accesses of their analyzed definitions are replaced, see `walk`)
 	cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
-		if(auto ce=cast(CompoundExp)e) if(cast(const(void)*)ce in loweredInClosures) return ce.loweredFrom.copy(args); // (lowered again in the copy, see `walk`)
-		if(cast(IndexExp)e||cast(SliceExp)e) if(auto i=cast(const(void)*)e in componentOf){
+		if(auto ce=cast(CompoundExp)e) if(ce in loweredInClosures) return ce.loweredFrom.copy(args); // (lowered again in the copy, see `walk`)
+		if(cast(IndexExp)e||cast(SliceExp)e) if(auto i=componentOf.getPtr(e)){
 			Expression id=mk!Identifier(e.loc,components[*i].name);
-			if(auto l=cast(const(void)*)e in offsetOf){ // (relative to the lower bound of the borrowed slice)
+			if(auto l=offsetOf.getPtr(e)){ // (relative to the lower bound of the borrowed slice)
 				Expression.CopyArgs dargs;
 				Expression rel(Expression b){ return mk!NSubExp(b.loc,b.copy(dargs),(*l).copy(dargs)); }
 				Expression r;
-				auto elem=elementOf[cast(const(void)*)e];
+				auto elem=elementOf[e];
 				if(auto ie=cast(IndexExp)elem) r=mk!IndexExp(e.loc,id,rel(ie.a));
 				else{
 					auto sl=cast(SliceExp)elem;
@@ -5942,7 +5974,7 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 			id.implicitDup=e.implicitDup; // (e.g., `dup(x[i])` of `s&&=x[i]`, see `opAssignExpSemantic`, a copy of the borrowed component)
 			return id;
 		}
-		if(auto we=cast(WithExp)e) if(cast(const(void)*)we in flattened){
+		if(auto we=cast(WithExp)e) if(we in flattened){
 			auto r=mk!CompoundExp(we.loc,chain(we.trans.s,we.bdy.s,we.itrans.s).map!(s=>s.copy(args)).array);
 			return cast(Expression)r;
 		}
@@ -6104,8 +6136,9 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	if(!keepLifted){
 		static if(language==silq) if(auto r=borrowAccessedComponents(loop,state,sc,flags)) return r;
 		if(!singleIteration){
-			if(auto r=sliceLoop(loop,state,sc,flags)) return r;
-			static if(!isDoWhile) if(auto r=splitLoop(loop,state,sc,flags)) return r;
+			bool lowersPrecisely;
+			if(auto r=sliceLoop(loop,state,sc,flags,lowersPrecisely)) return r;
+			static if(!isDoWhile) if(!lowersPrecisely) if(auto r=splitLoop(loop,state,sc,flags)) return r;
 		}
 	}
 	enum returnOnlyMoved=false; // (experimental)
@@ -6432,11 +6465,11 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		size_t[] resultOrder; // (of the components of the result: a value comes before the variables that it depends on, which the `return` consumes, as the function may have to compute it again there, e.g., `z` before `q` for `do { q:=X(q); z:=1:𝔹; if q { z:=X(z); } t+=measure(z); … }while …;`)
 		static if(language==silq) if(!continuation&&exitLocals.length){
 			import ast.semantic_:loopChangedNames;
-			bool[Id][Id] reads; // (the variables that the statements of the body that define a variable mention, also in the conditions around them)
-			static void addNames(Expression e,ref bool[Id] names){
-				if(e) foreach(id;e.freeIdentifiers) if(id.meaning&&id.meaning.name) names[id.meaning.name.id]=true;
+			MapSX!(Id,SetX!Id) reads; // (the variables that the statements of the body that define a variable mention, also in the conditions around them)
+			static void addNames(Expression e,ref SetX!Id names){
+				if(e) foreach(id;e.freeIdentifiers) if(id.meaning&&id.meaning.name) names.insert(id.meaning.name.id);
 			}
-			void collect(Expression s,bool[Id] around){
+			void collect(Expression s,SetX!Id around){
 				if(!s) return;
 				void parts(Expression[] conditions,Expression[] blocks...){
 					auto names=around.dup;
@@ -6451,13 +6484,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				else if(auto re=cast(RepeatExp)s) parts([],re.bdy);
 				else if(auto dw=cast(DoWhileExp)s) parts([dw.cond],dw.bdy,dw.reset);
 				else foreach(n;loopChangedNames(s)){ // (also by updates of components)
-					auto names=reads.get(n,null);
-					foreach(x,_;around) names[x]=true;
+					auto names=reads.get(n,SetX!Id.init);
+					foreach(x;around) names.insert(x);
 					addNames(s,names);
 					reads[n]=names;
 				}
 			}
-			collect(loop.bdy,null);
+			collect(loop.bdy,SetX!Id.init);
 			auto names=returnTpl.e.map!((e){
 				if(auto tae=cast(TypeAnnotationExp)e) e=tae.e;
 				auto id=cast(Identifier)e;
@@ -6465,14 +6498,14 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			}).array;
 			bool dependsOn(Id p,Id q){ // (also through other variables)
 				if(p==Id.init||q==Id.init||p==q) return false;
-				bool[Id] seen;
+				SetX!Id seen;
 				Id[] todo=[p];
 				while(todo.length){
 					auto n=todo[$-1];
 					todo=todo[0..$-1];
 					if(n in seen) continue;
-					seen[n]=true;
-					if(auto r=n in reads) foreach(x,_;*r){
+					seen.insert(n);
+					if(auto r=reads.getPtr(n)) foreach(x;*r){
 						if(x==q) return true;
 						todo~=x;
 					}
@@ -6700,12 +6733,12 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 			}
 		};
 	}
-	bool[const(void)*] diverging; // (the copies of the statements whose analysis does not complete, see `reachableStatements`)
+	SetX!Expression diverging; // (the copies of the statements whose analysis does not complete, see `reachableStatements`)
 	static if(language==silq){
 		auto snapshotCopy=bargs.postCopy;
 		bargs.postCopy=(Expression src,Expression cpy){
 			if(snapshotCopy) snapshotCopy(src,cpy);
-			if(divergingStatement(src)) diverging[cast(const(void)*)cpy]=true;
+			if(divergingStatement(src)) diverging.insert(cpy);
 		};
 	}
 	auto nbdy=loop.bdy.copy(bargs);
@@ -6752,7 +6785,7 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		auto rargs=cargsDefault;
 		static if(language==silq) rargs.reinferArguments=bargs.reinferArguments;
 		static if(language==silq) rargs.mapExp=(Expression e,ref Expression.CopyArgs args)=>forgetWrapperCopy(e,args);
-		static if(language==silq) rargs.postCopy=(Expression src,Expression cpy){ if(divergingStatement(src)) diverging[cast(const(void)*)cpy]=true; };
+		static if(language==silq) rargs.postCopy=(Expression src,Expression cpy){ if(divergingStatement(src)) diverging.insert(cpy); };
 		auto nrst=loop.reset.copy(rargs);
 		if(dropped.length) nrst.s=withoutForgets(nrst.s,dropped,false);
 		nrst.s=flattenStatementBlocks(nrst.s);
@@ -7269,7 +7302,7 @@ struct ERPVar{
 	bool lifted,isConst;
 	bool renamed; // (a witness that the analysis of the transformed code declares under another name, see `erpJoinPoint`)
 }
-ERPVar[][size_t] erpJoins; // by location of the statement
+MapSX!(size_t,ERPVar[]) erpJoins; // by location of the statement
 // statements are identified across copies by `Expression.erpId` (0: not identified, e.g. generated code)
 size_t erpKey(Expression e){ return e.erpId; }
 size_t erpNextId=1;
@@ -7530,7 +7563,7 @@ bool containsContinuationLoop(Expression e){
 // loops whose lowering needs the code after them, as for loops with early returns, where it is not the rest of their block,
 // e.g., a loop in a branch of a conditional whose rest does not end in a `return`, see `lowerLoopImpl`: the early-return
 // elimination moves the code after the conditional into a join point, which the branches call at their ends (by location)
-bool[const(char)*] continuationLoops;
+SetX!(const(char)*) continuationLoops;
 // thrown by the lowering of a loop that needs the code after it (see `continuationLoops`) to analyze its function again with
 // the early-return elimination, see `ast.semantic_.functionDefSemantic`
 final class ContinuationRestart: Exception{
@@ -7575,11 +7608,11 @@ void restartForContinuation(Expression loop,Scope sc){
 	}
 	if(!fd||fd.erpStage==1||fd.erpStage==2&&!fd.erpOrigBody_) return;
 	if(fd.errorsBeforeBody<0||sc.handler.nerrors!=fd.errorsBeforeBody) return;
-	continuationLoops[key]=true;
+	continuationLoops.insert(key);
 	throw new ContinuationRestart(fd);
 }
 // (renames the variables `names` in the copy `c` of analyzed code, also in its nested functions, the inverses of its `with` statements, its types and the witnesses that it declares)
-Expression renameVariables(Expression c,Id[Id] names,scope bool delegate(Identifier) kept=null){ // (`kept`: identifiers that are not renamed)
+Expression renameVariables(Expression c,MapSX!(Id,Id) names,scope bool delegate(Identifier) kept=null){ // (`kept`: identifiers that are not renamed)
 	if(!names.length) return c;
 	import ast.substitute:statementFreeVarsImpl,functionDefFreeVarsImpl;
 	bool renames(Identifier y){ return y.id in names&&!(kept&&kept(y)); }
@@ -7588,7 +7621,7 @@ Expression renameVariables(Expression c,Id[Id] names,scope bool delegate(Identif
 		return 0;
 	});
 	void renameNested(FunctionDef fd){ // (nested functions can refer to definitions of `c`, e.g., to a local function of a loop body)
-		if(fd.name) if(auto t=fd.name.id in names) fd.name.id=*t;
+		if(fd.name) if(auto t=names.getPtr(fd.name.id)) fd.name.id=*t;
 		functionDefFreeVarsImpl(fd,(Identifier y){
 			if(renames(y)) y.id=names[y.id];
 			return 0;
@@ -7606,7 +7639,7 @@ Expression renameVariables(Expression c,Id[Id] names,scope bool delegate(Identif
 		if(auto id=cast(Identifier)x) if(renames(id)) id.id=names[id.id];
 		if(auto le=cast(LetExp)x) if(le.isForward(true)){ // (its definition is not a component)
 			auto id=cast(Identifier)le.e,did=cast(Identifier)(cast(DefineExp)le.s.s[0]).e1;
-			if(auto t=id.id in names) id.id=did.id=*t;
+			if(auto t=names.getPtr(id.id)) id.id=did.id=*t;
 		}
 		static if(language==silq){ // (the witnesses that the copies declare, see `ast.semantic_.openUnions`)
 			Id[] renamed(Id[] ids){ return ids.any!(w=>w in names)?ids.map!(w=>names.get(w,w)).array:ids; }
@@ -7689,11 +7722,11 @@ private final class ExitDefinitions{
 		ExitDefinitions ctx; size_t k; Id v;
 		Key key(){ return Key(k,v); }
 	}
-	bool[Key] entryOk;
-	Id[Id][Key] renamesAt;
-	Q!(CallExp,Id)[][Key] callsAt; // (the calls whose results the definitions read from copies, see `extracted`)
-	Entry[][Key] chainAt;
-	Id[Key] freshOf;
+	MapSX!(Key,bool) entryOk;
+	MapX!(Key,MapSX!(Id,Id)) renamesAt;
+	MapX!(Key,Q!(CallExp,Id)[]) callsAt; // (the calls whose results the definitions read from copies, see `extracted`)
+	MapX!(Key,Entry[]) chainAt;
+	MapX!(Key,Id) freshOf;
 	static Expression definition(Expression st,Id v){ // (the value that `st` defines `v` as, if it is a definition of `v` or a definition of a tuple from a tuple that defines it by a component, e.g., `c` for `(k,c):=(k+1,c)`, whose components read the values before it, see `readsAvailable`)
 		auto de=cast(DefineExp)st;
 		if(!de) return null;
@@ -7717,7 +7750,7 @@ private final class ExitDefinitions{
 		else if(auto tpl=cast(TupleExp)de.e1) foreach(c;tpl.e) if(auto id=cast(Identifier)c) if(id.meaning) r~=varName(id);
 		return r;
 	}
-	ExitDefinitions[size_t] inners;
+	MapX!(size_t,ExitDefinitions) inners;
 	this(DoWhileExp loop,ExitDefinitions parent,size_t index){
 		this.loop=loop;
 		this.parent=parent;
@@ -7805,9 +7838,9 @@ private final class ExitDefinitions{
 			auto ut=cast(UnionTy)type;
 			if(all.length>1){ // (of the components that it opens)
 				auto tt=ut?cast(TupleTy)ut.cod:null;
-				if(!tt||tt.types.length!=all.length) return null;
+				if(!tt||tt.length!=all.length) return null;
 				Expression[] types;
-				foreach(i,x;all) if(lhs.canFind(x)) types~=tt.types[i];
+				foreach(i,x;all) if(lhs.canFind(x)) types~=tt[i];
 				type=unionTy(ut.name,ut.dom,types.length==1?types[0]:tupleTy(types));
 			}
 			foreach(id;type.freeIdentifiers) if(id.id in laterAt[j]||!(ut&&id.id==ut.name)&&!id.meaning) return null;
@@ -7834,7 +7867,7 @@ private final class ExitDefinitions{
 		return de.witnesses[0].name.id;
 	}
 	ExitDefinitions inner(size_t k){ // (of the inner loop `stms[k]`)
-		if(auto r=k in inners) return *r;
+		if(k in inners) return inners[k];
 		auto root=this;
 		while(root.parent) root=root.parent;
 		auto dw=cast(DoWhileExp)stms[k];
@@ -7859,7 +7892,7 @@ private final class ExitDefinitions{
 		}
 		return Entry.init;
 	}
-	bool available(size_t i,Id v,Declaration meaning,Expression type,ref Id[Id] renames,ref Entry[] chain,bool after=false){ // (whether the value of `v` that `stms[i]` reads, or that it has after `stms[i]`, an inner loop, is available after the outermost loop: unchanged, as the witness of a later decay, see `witnessAt`, or computed again by an earlier definition, see `chainDefinition`; `renames`: the names in the copy after the loop, `chain`: the definitions that it needs)
+	bool available(size_t i,Id v,Declaration meaning,Expression type,ref MapSX!(Id,Id) renames,ref Entry[] chain,bool after=false){ // (whether the value of `v` that `stms[i]` reads, or that it has after `stms[i]`, an inner loop, is available after the outermost loop: unchanged, as the witness of a later decay, see `witnessAt`, or computed again by an earlier definition, see `chainDefinition`; `renames`: the names in the copy after the loop, `chain`: the definitions that it needs)
 		bool outside=meaning&&meaning.scope_&&!meaning.scope_.isNestedIn(loop.bdy.blscope_);
 		if(v !in laterAt[i]){
 			if(!parent){
@@ -7900,7 +7933,7 @@ private final class ExitDefinitions{
 		auto d=exitDecls.get(m.name.id,null);
 		return d&&d.canonicalSource !is m.canonicalSource;
 	}
-	bool readsAvailable(size_t i,Id name,Expression value,ref Id[Id] renames,ref Entry[] chain,Q!(CallExp,Id)[] calls=null){ // (whether the values that `value` of `stms[i]` reads are available after the outermost loop, see `available`, besides those that `calls` read, see `extracted`)
+	bool readsAvailable(size_t i,Id name,Expression value,ref MapSX!(Id,Id) renames,ref Entry[] chain,Q!(CallExp,Id)[] calls=null){ // (whether the values that `value` of `stms[i]` reads are available after the outermost loop, see `available`, besides those that `calls` read, see `extracted`)
 		SetX!Expression inCalls;
 		foreach(c;calls) visitStm(c[0],(Expression y){ inCalls.insert(y); });
 		SetX!Id definedHere; // (the other variables that a definition of a tuple defines, whose values before it its components read, e.g., `k` for `c` in `(k,c):=(k+1,𝔹^k)`, see `definition`)
@@ -7953,15 +7986,15 @@ private final class ExitDefinitions{
 	}
 	Entry entry(size_t k,Id v){ // (`stms[k]` as a definition of `v` that is computed again for others: it performs only `qfree` calls, besides calls whose results the function keeps, see `extracted`, and reads values that are available, see `readsAvailable`)
 		auto key=Key(k,v);
-		if(auto ok=key in entryOk) return *ok?Entry(this,k,v):Entry.init;
+		if(auto ok=entryOk.getPtr(key)) return *ok?Entry(this,k,v):Entry.init;
 		auto de=cast(DefineExp)stms[k];
 		auto value=definition(de,v);
-		Id[Id] renames;
+		MapSX!(Id,Id) renames;
 		Entry[] chain;
 		Q!(CallExp,Id)[] calls;
 		bool ok=!de.decay&&!de.witnesses.length;
 		if(ok&&!(hasOnlyQfreeCalls(value)&&readsAvailable(k,v,value,renames,chain))){
-			renames=null;
+			renames.clear();
 			chain=null;
 			calls=extracted(k,value);
 			ok=calls.length&&readsAvailable(k,v,value,renames,chain,calls);
@@ -8014,7 +8047,7 @@ private final class ExitDefinitions{
 		}
 		return r;
 	}
-	static Expression copyOf(Expression e,Id[Id] renames,Q!(CallExp,Id)[] calls){ // (renamed, with copies of results of calls, see `extracted`)
+	static Expression copyOf(Expression e,MapSX!(Id,Id) renames,Q!(CallExp,Id)[] calls){ // (renamed, with copies of results of calls, see `extracted`)
 		Expression.CopyArgs rargs;
 		rargs.analyzedLambdas=true; // (see `lowerLoopImpl`)
 		auto copies=new Expression[](calls.length);
@@ -8031,7 +8064,7 @@ private final class ExitDefinitions{
 		cc.isSquare=false;
 		cc.isClassical_=false;
 	}
-	static Expression chainedValue(Expression value,Id[Id] renames,Entry[] chain,Q!(CallExp,Id)[] calls=null){ // (`let{ x₁:=…; … } in value`: the copies of the definitions that `value` needs, in the order in which the loops run them, and of `value`, renamed, see `available`)
+	static Expression chainedValue(Expression value,MapSX!(Id,Id) renames,Entry[] chain,Q!(CallExp,Id)[] calls=null){ // (`let{ x₁:=…; … } in value`: the copies of the definitions that `value` needs, in the order in which the loops run them, and of `value`, renamed, see `available`)
 		Entry[] all;
 		void add(Entry e){
 			if(all.canFind(e)) return;
@@ -8079,19 +8112,19 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 		bool ok=true;
 		visitStm(loop.cond,(Expression x){ if(auto cid=cast(Identifier)x) if(varName(cid)==name) ok=false; });
 		if(!ok) return;
-		Id[Id] renames;
+		MapSX!(Id,Id) renames;
 		Entry[] chain;
 		Q!(CallExp,Id)[] calls;
 		auto available=at.ctx.readsAvailable(at.k,name,value,renames,chain);
 		if(!available&&typeValue){ // (by the values of the type variables of the loop body, whose versions that the value reads can be unavailable after the loop, e.g., `c` for `e:=c` after a `with` statement whose body defines `c` again)
-			renames=null;
+			renames.clear();
 			chain=null;
 			value=unfoldTypeVariables(value,(Declaration d)=>d.scope_&&d.scope_.isNestedIn(loop.bdy.blscope_));
 			available=at.ctx.readsAvailable(at.k,name,value,renames,chain);
 		}
 		if(!available||!hasOnlyQfreeCalls(value)){ // (it computes the same value again only if it performs only `qfree` calls, e.g., not `y:=vector(2,measure(H(0:𝔹)):𝔹)`, unless the function of the loop keeps the results of the others, see `ExitDefinitions.extracted`)
 			if(cast(FunctionDef)value) return;
-			renames=null;
+			renames.clear();
 			chain=null;
 			calls=at.ctx.extracted(at.k,value);
 			if(!calls.length||!at.ctx.readsAvailable(at.k,name,value,renames,chain,calls)) return;
@@ -8218,15 +8251,7 @@ Expression weakenedExitType(Expression t,ref SetX!Id changed){
 		if(auto ft=isFixedIntTy(t)) return t.isClassical()?(ft.isSigned?ℤt(true):ℕt(true)):arrayTy(Bool(false)); // (a coercion between fixed-width integers has to go through a vector)
 		if(auto vt=cast(VectorTy)t){ if(auto w=rec(vt.next)) return arrayTy(w); return null; }
 		if(auto at=cast(ArrayTy)t){ if(auto w=rec(at.next)) return arrayTy(w); return null; }
-		if(auto tt=cast(TupleTy)t){
-			Expression[] ws;
-			foreach(c;tt.types){
-				auto w=rec(c);
-				if(!w) return null;
-				ws~=w;
-			}
-			return tupleTy(ws);
-		}
+		if(auto tt=cast(TupleTy)t) return mapComponents!rec(tt);
 		return null;
 	}
 	return rec(t);
@@ -8262,15 +8287,7 @@ Expression coercionVia(Expression type){
 		if(isFixedIntTy(type)) return arrayTy(Bool(type.isClassical()));
 		if(auto vt=cast(VectorTy)type){ auto next=bits(vt.next); return next?arrayTy(next):null; }
 		if(auto at=cast(ArrayTy)type){ auto next=bits(at.next); return next?arrayTy(next):null; }
-		if(auto tt=cast(TupleTy)type){
-			Expression[] types;
-			foreach(c;tt.types){
-				auto b=bits(c);
-				if(!b) return null;
-				types~=b;
-			}
-			return tupleTy(types);
-		}
+		if(auto tt=cast(TupleTy)type) return mapComponents!bits(tt);
 		return type.freeIdentifiers.any!(id=>true)?null:type;
 	}
 	if(!type||!type.isSemEvaluated()||!type.subexpressions.any!(x=>cast(CallExp)x&&x.isSemEvaluated()&&isFixedIntTy(x))) return null;
@@ -8430,12 +8447,12 @@ void erpAfterStatement(Expression original,Expression[] stms,size_t i,Scope sc){
 				if(auto id=cast(Identifier)x)
 					if(cast(VarDecl)id.meaning&&!id.constLookup&&!id.implicitDup) consumes=true;
 			});
-			if(consumes&&erpKey(original)) erpConsumingGuards[erpKey(original)]=true;
+			if(consumes&&erpKey(original)) erpConsumingGuards.insert(erpKey(original));
 		}
 	}
 }
-bool[size_t] erpDiverging; // whether statements never complete normally: loops with returns that never exit, and statements that abort without returning
-bool[size_t] erpConsumingGuards; // `while` conditions that consume variables
+MapX!(size_t,bool) erpDiverging; // whether statements never complete normally: loops with returns that never exit, and statements that abort without returning
+SetX!size_t erpConsumingGuards; // `while` conditions that consume variables
 // information about `return` statements, recorded in stage 1
 struct ERPReturn{
 	bool quantum; // under quantum control
@@ -8446,20 +8463,20 @@ struct ERPReturn{
 	SetX!Id captured; // (quantum variables among `consumed` that closures in the returned expression consume, e.g., `a` in `return (λ()⇒measure(a))();`, which the analysis does not `dup`: they get placeholders, see `erpLoopExplicit`)
 	bool recorded=false; // (the information above, see `erpBeforeReturn`)
 }
-ERPReturn[size_t] erpReturns;
-SetX!Id[size_t] erpForgettableAtReturn; // quantum variables that can be forgotten before the returned expression is evaluated
-SetX!Id[size_t] erpConsumedBeforeReturn; // variables consumed before a `return`, unless the explicit exits keep them (see `erpLoopExplicit`)
+MapSX!(size_t,ERPReturn) erpReturns;
+MapSX!(size_t,SetX!Id) erpForgettableAtReturn; // quantum variables that can be forgotten before the returned expression is evaluated
+MapSX!(size_t,SetX!Id) erpConsumedBeforeReturn; // variables consumed before a `return`, unless the explicit exits keep them (see `erpLoopExplicit`)
 // For a long-running host (the language server): drop the early-return elimination state of
 // previous checks. `erpNextId` keeps counting, so ids stay unique among nodes that survive a check.
 void clearLoopLoweringState(){
-	erpJoins=null;
-	continuationLoops=null;
+	erpJoins.clear();
+	continuationLoops.clear();
 	erpStage1Functions=null;
-	erpDiverging=null;
-	erpConsumingGuards=null;
-	erpReturns=null;
-	erpForgettableAtReturn=null;
-	erpConsumedBeforeReturn=null;
+	erpDiverging.clear();
+	erpConsumingGuards.clear();
+	erpReturns.clear();
+	erpForgettableAtReturn.clear();
+	erpConsumedBeforeReturn.clear();
 }
 void erpBeforeReturn(ReturnExp ret,Scope sc){
 	if(!erpRecording(sc)||!erpKey(ret)) return;
@@ -8494,7 +8511,7 @@ void erpBeforeReturn(ReturnExp ret,Scope sc){
 	}
 	// (in any iteration of the analysis of the loops: the rewritten loops are analyzed with the same iterations, e.g., only
 	// the first one forgets `y:𝔹^n` at `n+=1` if the body weakens the type of `y`)
-	if(auto prev=erpKey(ret) in erpConsumedBeforeReturn) foreach(n;*prev) consumed.insert(n);
+	if(auto prev=erpConsumedBeforeReturn.getPtr(erpKey(ret))) foreach(n;*prev) consumed.insert(n);
 	erpConsumedBeforeReturn[erpKey(ret)]=consumed;
 	Q!(Id,Expression)[] types;
 	SetX!Id typed;
@@ -8515,7 +8532,7 @@ void erpBeforeReturn(ReturnExp ret,Scope sc){
 // a:=measure(o); return (measure(x),a);`: the rewritten loop consumes them on that path as well)
 void erpBeforeClose(ReturnExp ret,Scope sc){
 	if(!erpRecording(sc)||!erpKey(ret)) return;
-	auto consumed=erpKey(ret) in erpConsumedBeforeReturn;
+	auto consumed=erpConsumedBeforeReturn.getPtr(erpKey(ret));
 	if(!consumed) return;
 	auto fun=sc.getFunction();
 	SetX!Identifier returned;
@@ -8556,7 +8573,7 @@ void erpBeforeClose(ReturnExp ret,Scope sc){
 		}
 		if(cast(FunctionScope)c) break;
 	}
-	if(auto p=erpKey(ret) in erpReturns) foreach(n;unforgettable) p.unforgettable.insert(n);
+	if(auto p=erpReturns.getPtr(erpKey(ret))) foreach(n;unforgettable) p.unforgettable.insert(n);
 }
 void erpRecordReturn(ReturnExp ret,Scope sc){
 	if(!erpRecording(sc)) return;
@@ -8579,7 +8596,7 @@ void erpRecordReturn(ReturnExp ret,Scope sc){
 			if(!r.consumed.any!(c=>c[0]==decl.name.id)) r.consumed~=q(decl.name.id,type);
 		}
 	});
-	if(auto p=erpKey(ret) in erpReturns){ // (see `erpBeforeReturn` and `erpBeforeClose`)
+	if(auto p=erpReturns.getPtr(erpKey(ret))){ // (see `erpBeforeReturn` and `erpBeforeClose`)
 		r.types=p.types;
 		r.unforgettable=p.unforgettable;
 	}
@@ -8679,7 +8696,7 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 	bool ok=true;
 	visitStm(loop,(Expression x){
 		if(auto ret=cast(ReturnExp)x){
-			auto info=erpKey(ret) in erpReturns;
+			auto info=erpReturns.getPtr(erpKey(ret));
 			if(!info||!info.recorded||info.quantum) ok=false;
 			else foreach(c;info.consumed){
 				if(!isQuantum(c[1])) ok=false;
@@ -8690,19 +8707,19 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 	static if(language==silq) visitStm(loop,(Expression x){ // (returns within `do`-`while` loops are not made explicit, TODO)
 		if(cast(DoWhileExp)x&&containsReturn(x)) ok=false;
 	});
-	auto after=erpKey(loop) in erpJoins;
+	auto after=erpJoins.getPtr(erpKey(loop));
 	if(!ok||!after) return null;
 	// (the rewritten loop continues after the returns, so the types of the variables after it join their types at the
 	// returns, e.g., `k:!ℕ` after `k+=1;` in `k:=0; while k<n { k+=1; return 0; }`, after which `k:!𝔹`)
 	visitStm(loop,(Expression x){
-		if(auto ret=cast(ReturnExp)x) if(auto info=erpKey(ret) in erpReturns)
+		if(auto ret=cast(ReturnExp)x) if(auto info=erpReturns.getPtr(erpKey(ret)))
 			foreach(v;*after) foreach(t;chain(info.types,info.consumed))
 				if(t[0]==v.name&&v.type&&!isSubtype(t[1],v.type)) ok=false;
 	});
 	if(!ok) return null;
 	visitStm(loop,(Expression x){ // (variables consumed before a return would need placeholders, TODO)
 		if(auto ret=cast(ReturnExp)x){
-			auto consumed=erpKey(ret) in erpConsumedBeforeReturn;
+			auto consumed=erpConsumedBeforeReturn.getPtr(erpKey(ret));
 			if(!consumed||(*after).any!(v=>v.name in *consumed)) ok=false;
 		}
 	});
@@ -8733,7 +8750,7 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 		bool r=true;
 		visitStm(loop,(Expression x){
 			if(auto ret=cast(ReturnExp)x) if(erpReturns[erpKey(ret)].consumed.any!(c=>c[0]==n)){
-				auto f=erpKey(ret) in erpForgettableAtReturn;
+				auto f=erpForgettableAtReturn.getPtr(erpKey(ret));
 				if(!f||n !in *f) r=false;
 			}
 		});
@@ -8842,14 +8859,14 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 			definedFirst([st],consumedBefore,usedLater,false);
 			auto used=names(returningBranch(st)?cont:rest~cont),inStm=names([st]);
 			visitStm(st,(Expression x){
-				if(auto ret=cast(ReturnExp)x) if(auto consumed=erpKey(ret) in erpConsumedBeforeReturn)
+				if(auto ret=cast(ReturnExp)x) if(auto consumed=erpConsumedBeforeReturn.getPtr(erpKey(ret)))
 					foreach(n;*consumed) if(n in inStm&&n in used) ok=false;
 			});
 			// (as do the variables that a return in `st` makes unforgettable: the rewritten loop keeps them on the path that returns,
 			// e.g., `o` in `o:=dup(x); if c { if d { return measure(x); } } b:=measure(o);`)
 			auto kept=names(returningBranch(st)?reached:rest~reached);
 			visitStm(st,(Expression x){
-				if(auto ret=cast(ReturnExp)x) if(auto info=erpKey(ret) in erpReturns)
+				if(auto ret=cast(ReturnExp)x) if(auto info=erpReturns.getPtr(erpKey(ret)))
 					foreach(n;info.unforgettable) if(n in kept) ok=false;
 			});
 			// (as do the loops in `st` that consume a variable from before them before a return: the rewritten loops continue,
@@ -8862,7 +8879,7 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 					if(auto de=cast(DefineExp)y) visitStm(de.e1,(Expression z){ if(auto id=cast(Identifier)z) defs.insert(varName(id)); });
 				});
 				visitStm(x,(Expression y){
-					if(auto ret=cast(ReturnExp)y) if(auto consumed=erpKey(ret) in erpConsumedBeforeReturn)
+					if(auto ret=cast(ReturnExp)y) if(auto consumed=erpConsumedBeforeReturn.getPtr(erpKey(ret)))
 						foreach(n;*consumed) if(n in inLoop&&(n in before||n !in defs)) ok=false;
 				});
 			});
@@ -9113,7 +9130,7 @@ Expression[] erpTransformImpl(Expression[] stms,Expression[] tail,out bool ok,Se
 		Expression[] ntail=tail;
 		Expression kdef=null;
 		if(rest.length){
-			auto vars=erpKey(s) in erpJoins;
+			auto vars=erpJoins.getPtr(erpKey(s));
 			auto ite=cast(IteExp)s;
 			if(ite&&endsWithReturn(ite.then)!=(ite.othw&&endsWithReturn(ite.othw))){ // (the rest only continues the branch that does not return, as the code after the conditional does in normal mode, see `continuedBranch`, e.g., after `if l { while true { if k { return x; } } }`, also for a conditional without the variables of a join point, e.g., the exit test `if c{}else{ exit }` of a `do`-`while` loop with a continuation, which the lowering synthesizes; a join point would lose the dependencies of the variables that it passes, e.g., of `v` on `x` for `v:=dup(x)`)
 				decideNeverTaken(ite); // (as written, before the branch that does not return continues with `rest`)
@@ -9362,13 +9379,13 @@ static if(language==silq)
 private bool divergingStatement(Expression src){ // (a statement whose analysis does not complete, whose copy the code after it does not follow, see `reachableStatements`; not a `with` statement: `reachableStatements` keeps its parts, so the code after it, which the analysis of the loop checked, can follow it, e.g., the write-back of a borrowed component, `__tmp5:=__tmp1;`, after `with { s:=(__tmp1 coerce ⊥); } do { … }` for the replacement of `x[1..3]` that `borrowAccessedComponents` borrows as `__tmp5`, which the inverse of the borrowing `with` statement needs)
 	return src.type&&isEmpty(src.type)&&!cast(WithExp)src;
 }
-Expression[] reachableStatements(Expression[] stms,bool[const(void)*] diverging=null){
+Expression[] reachableStatements(Expression[] stms,SetX!Expression diverging=SetX!Expression.init){
 	foreach(i,x;stms){
 		if(auto ite=cast(IteExp)x){
 			ite.then.s=reachableStatements(ite.then.s,diverging);
 			if(ite.othw) ite.othw.s=reachableStatements(ite.othw.s,diverging);
 		}
-		if(endsWithReturn(x)||cast(const(void)*)x in diverging) return stms[0..i+1];
+		if(endsWithReturn(x)||x in diverging) return stms[0..i+1];
 	}
 	return stms;
 }

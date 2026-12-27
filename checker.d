@@ -1232,9 +1232,9 @@ class Checker {
 
 	void implExpr(ast_exp.TupleTy e) {
 		assert(ast_ty.isTypeTy(e.type) || ast_ty.isQNumericTy(e.type));
-		foreach(sub; e.types) {
-			assert(ast_ty.isTypeTy(sub.type) || ast_ty.isQNumericTy(sub.type));
-			visExpr(sub);
+		foreach(run; e.runs) {
+			assert(ast_ty.isTypeTy(run.type.type) || ast_ty.isQNumericTy(run.type.type));
+			visExpr(run.type);
 		}
 	}
 

@@ -304,6 +304,7 @@ struct DummyWitnessContext{
 	MapX!(Declaration,Declaration) results; // candidates witnessed so far
 	MapSX!(Declaration,Dependency) consumedDeps; // dependency each decl had when it was consumed while this context was active
 	SetX!Id[] nestedLoopCarried; // the loop-carried candidates of each nested quantum loop analyzed while this context was active
+	Q!(Id,Dependency)[] nestedLoopEntries; // their dependencies at the loop headers, which their versions after the lowered nested loops have as well, also where no iteration reads them, e.g., `x` for `x=dup(y); do{ x=0:𝔹; … }while c;`
 	Dependency[] reconstructed; // dependencies of quantum guards whose inputs change while borrowed, and of variables that recomputed temporaries depend on (see `noteImplicitDupCancelled`)
 	size_t order; // (of the implicit duplications and the recomputed temporaries below)
 	MapX!(Identifier,size_t) dupOrder; // implicit duplications
@@ -323,7 +324,7 @@ final class AbortingBranchEnd{ // (the versions of the variables at the end of a
 	SymbolTable table;
 	SetX!Id droppable; // (quantum variables of the branch that it can forget, also at their last uses, e.g., `q` for `q:=dup(b); b:=fail(b);`)
 	Id[] fresh; // (the variables that the branch defines, which are not from outside)
-	Dependency[Id] dependencies; // (of the versions of the variables)
+	MapX!(Id,Dependency) dependencies; // (of the versions of the variables)
 	this(BlockScope bs){
 		import ast.semantic_: typeForDecl;
 		table=bs.rnsymtab.dup;
@@ -355,11 +356,11 @@ final class AbortingBranchEnd{ // (the versions of the variables at the end of a
 }
 
 final class Mentions{ // (the variables that a branch or a loop body that diverges mentions, see `Scope.closeUnreachable`)
-	private bool[Id] names;
+	private SetX!Id names;
 	Id[] ids;
 	void add(Id id){
 		if(id in names) return;
-		names[id]=true;
+		names.insert(id);
 		ids~=id;
 	}
 	bool opCall(Declaration d){ return !!(d.getId in names); }
@@ -1842,25 +1843,29 @@ abstract class Scope{
 		}
 		return read;
 	}
-	final Declaration consume(Declaration decl,Identifier use,Expression consumedComponent=null,bool splitting=false,bool constBlockEnded=false){ // (`constBlockEnded`: a lazy consumption at a use where `decl` was `const`, see `LastUse.consume`)
-		if(use&&!decl.isSemError&&!use.isSemError){
-			if(auto read=isConstThroughSplits(decl)){
-				auto csc=use.scope_&&use.scope_.isNestedIn(this)?use.scope_:this; // (where the component is consumed, e.g., in a branch, where facts can show that it is not borrowed: `k<2` for `x[k]` in `if x[3] { assert(k<2); x[k]:=X(x[k]); }`, also when the consumption reaches the scope of the `const` block)
-				static if(language==silq) bool loopArgument=use.loopArgument&&componentConstBlocksOnly(decl); // (the function of the loop consumes the aggregate, but only changes the components that the analysis of the loop allowed, e.g., `x` for `x[i]` in `if x[3] { for i in 0..2 { x[i]:=X(x[i]); } }`: the condition is evaluated again after the branch to uncompute it, see `IteExp.condForget`)
-				else enum loopArgument=false;
-				if(!(consumedComponent&&csc.componentConstBlocksAllow(decl,consumedComponent,use.loc))&&!loopArgument){
-					if(!splitting){
-						for(auto d=decl;d;d=d.splitFrom){
-							foreach(prop;nestedDeclProp(d)){
-								foreach(block;prop.constBlock)
-									block.consumedDuringBorrow=true;
-							}
+	private void recordConstBlockedUse(Declaration decl,Identifier use,Expression consumedComponent,bool splitting,bool constBlockEnded){ // (see `consume`)
+		if(auto read=isConstThroughSplits(decl)){
+			auto csc=use.scope_&&use.scope_.isNestedIn(this)?use.scope_:this; // (where the component is consumed, e.g., in a branch, where facts can show that it is not borrowed: `k<2` for `x[k]` in `if x[3] { assert(k<2); x[k]:=X(x[k]); }`, also when the consumption reaches the scope of the `const` block)
+			static if(language==silq) bool loopArgument=use.loopArgument&&componentConstBlocksOnly(decl); // (the function of the loop consumes the aggregate, but only changes the components that the analysis of the loop allowed, e.g., `x` for `x[i]` in `if x[3] { for i in 0..2 { x[i]:=X(x[i]); } }`: the condition is evaluated again after the branch to uncompute it, see `IteExp.condForget`)
+			else enum loopArgument=false;
+			if(!(consumedComponent&&csc.componentConstBlocksAllow(decl,consumedComponent,use.loc))&&!loopArgument){
+				if(!splitting){
+					for(auto d=decl;d;d=d.splitFrom){
+						foreach(prop;nestedDeclProp(d)){
+							foreach(block;prop.constBlock)
+								block.consumedDuringBorrow=true;
 						}
 					}
-					if(!constBlockEnded) recordConstBlockedConsumption(read,use); // (after the end of the `const` block, `LastUse.checkConsumable` checks the dependency as it was there, e.g., `x` for `y:=dup(x); z:=cnot(y,y); return (x,z);`, whose consumption processes the last use of `y` first)
 				}
+				if(!constBlockEnded) recordConstBlockedConsumption(read,use); // (after the end of the `const` block, `LastUse.checkConsumable` checks the dependency as it was there, e.g., `x` for `y:=dup(x); z:=cnot(y,y); return (x,z);`, whose consumption processes the last use of `y` first)
 			}
 		}
+	}
+	final void consumeFurtherComponent(Declaration decl,Identifier use,Expression component){ // (that a definition replaces, after `consume` for the first one, e.g., `x[1]` for `(x[0],x[1]):=(x[1],x[0]);`: the values that read the component before cannot be computed again from the new version of the aggregate, e.g., the condition of `if x[1]⊕1 { (x[0],x[1]):=(x[1],x[0]); }`)
+		if(!decl.isSemError&&!use.isSemError) recordConstBlockedUse(decl,use,component,false,false);
+	}
+	final Declaration consume(Declaration decl,Identifier use,Expression consumedComponent=null,bool splitting=false,bool constBlockEnded=false){ // (`constBlockEnded`: a lazy consumption at a use where `decl` was `const`, see `LastUse.consume`)
+		if(use&&!decl.isSemError&&!use.isSemError) recordConstBlockedUse(decl,use,consumedComponent,splitting,constBlockEnded);
 		if(rnsymtab.get(decl.getId,null) !is decl) return null;
 		if(cast(DeadDecl)decl) return null;
 		if(auto fsc=providedCapture(decl)){ // (consumed or split through the function, as by a lookup that captures it by consumption: then its version of the function is consumed or split here)
@@ -2597,9 +2602,9 @@ abstract class Scope{
 			// (a variable is consumed before the variables that its dependency mentions: consuming a variable from outside of the
 			// branch splits it into the other branches, where the variables that are not split yet would lose their dependency on it)
 			Declaration[] decls;
-			size_t[const(void)*] index;
+			IdMapSX!(Declaration,size_t) index;
 			foreach(d;rnsymtab.liveValues()){
-				index[cast(const(void)*)d]=decls.length;
+				index[d]=decls.length;
 				decls~=d;
 			}
 			size_t[] mentioned(Declaration d){ // (the variables of the scope that the dependency of `d` mentions)
@@ -2608,7 +2613,7 @@ abstract class Scope{
 					if(!sc.dependencyTracked(d)) continue;
 					auto dep=sc.dependencies.get(d);
 					size_t[] r;
-					if(!dep.isTop) foreach(x;dep.dependencies) if(auto j=cast(const(void)*)x in index) if(decls[*j] !is d) r~=*j;
+					if(!dep.isTop) foreach(x;dep.dependencies) if(auto j=index.getPtr(x)) if(decls[*j] !is d) r~=*j;
 					return r;
 				}
 				return null;
@@ -2762,10 +2767,12 @@ abstract class Scope{
 			}
 		}
 	}
-	final void noteNestedLoopCarried(SetX!Id ids){
+	final void noteNestedLoopCarried(SetX!Id ids,Q!(Id,Dependency)[] entries){
 		if(!dummyWitnessActive||!ids.length) return;
-		foreach(ref context;dummyWitnessContexts)
+		foreach(ref context;dummyWitnessContexts){
 			context.nestedLoopCarried~=ids;
+			context.nestedLoopEntries~=entries;
+		}
 	}
 
 	auto controlDependency=Dependency(false,SetX!Declaration.init);
@@ -4189,7 +4196,7 @@ abstract class Scope{
 			auto va=cast(VectorTy)a,vb=cast(VectorTy)b;
 			if(va&&vb) return va.num!=vb.num||lengthsDiffer(va.next,vb.next);
 			auto ta=a.isTupleTy(),tb=b.isTupleTy();
-			return ta&&tb&&ta.length==tb.length&&iota(ta.length).any!(i=>lengthsDiffer(ta[i],tb[i]));
+			return ta&&tb&&ta.length==tb.length&&componentPairs(ta,tb).any!(pair=>lengthsDiffer(pair.a,pair.b));
 		}
 		bool inLet=false; // (as before in `let` expressions, as their copies, e.g., in the types that mention their values, do not keep the witnesses of their merges consistent)
 		for(Scope s=this;s&&!cast(FunctionScope)s;s=cast(NestedScope)s?(cast(NestedScope)s).parent:null)
@@ -4511,6 +4518,10 @@ abstract class Scope{
 	}
 
 	struct ScopeState{
+		Dependency loopEntryDependency(Id id){ // (of the variable at loop entry)
+			auto decl=rnsymtab.get(id,null);
+			return decl?dependencyOf(decl):Dependency(true);
+		}
 		bool loopEntryCanForget(Id id){ // whether the variable was forgettable at loop entry
 			auto decl=rnsymtab.get(id,null);
 			if(!decl) return false;
@@ -4576,12 +4587,12 @@ abstract class Scope{
 					mustBeConst.insert(v.getId);
 			import ast.semantic_: typeForDecl;
 			Expression typeCopy(Expression type){ // (a free identifier whose name denotes another declaration at the loop keeps its meaning, e.g., the generic parameter `n` in the type of `x` after `n:=3`, which the lowered loop then captures)
-				bool[const(void)*] free; // (not those that the type binds, e.g., `r` in `𝔹^(let { r:=dup(n); } in r)`)
-				foreach(id;type.freeIdentifiers) free[cast(const(void)*)id]=true;
+				SetX!Identifier free; // (not those that the type binds, e.g., `r` in `𝔹^(let { r:=dup(n); } in r)`)
+				foreach(id;type.freeIdentifiers) free.insert(id);
 				Expression.CopyArgs cargs;
 				cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
 					auto id=cast(Identifier)e;
-					if(!id||cast(const(void)*)id !in free||!id.meaning||!id.meaning.name||id.meaning.isToplevelDeclaration()) return null;
+					if(!id||id !in free||!id.meaning||!id.meaning.name||id.meaning.isToplevelDeclaration()) return null;
 					auto probe=mk!Identifier(id.loc,id.meaning.name.id);
 					auto cur=loopScope.lookup(probe,false,true,Lookup.probing,null);
 					if(!cur||cur.canonicalSource is id.meaning.canonicalSource) return null;

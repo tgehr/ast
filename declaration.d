@@ -400,7 +400,7 @@ class ToplevelDefinition: FixedPointDeclaration{
 	VarDecl[] vars;
 	int numActiveUpdates=0; // (analyses, together with the following reanalysis of dependents)
 	string[] projecting; // (the parts of the value that are being analyzed on demand, see `toplevelProjection`)
-	Expression[string] projections; // (the analyzed parts, each analyzed once per analysis of the definition)
+	MapSX!(string,Expression) projections; // (the analyzed parts, each analyzed once per analysis of the definition)
 	this(DefineExp definition){
 		super(null);
 		this.definition=definition;
@@ -905,7 +905,12 @@ class ConsumedDecl: DeadDecl{
 	}
 	override void explain(string kind,Scope sc){
 		import std.format:format;
-		sc.note(format("%s `%s` consumed here",kind,use.meaning),use.loc);
+		static if(language==silq){
+			import ast.callfailure:isCapture,consumptionReason;
+			if(kind=="previous declaration"&&use.meaning&&isCapture(use.meaning,sc)) kind="capture";
+			auto reason=consumptionReason(use,sc);
+		}else auto reason="";
+		sc.note(format("%s `%s` consumed here%s",kind,use.meaning,reason),use.loc);
 	}
 	override bool consumedByError(){ return use.erroneousUse; }
 	static if(language==silq)

@@ -207,6 +207,40 @@ void explainUndefinedIdentifier(Identifier id,Scope sc,bool called=false,bool in
 	if(auto hint=foreignNameHint(id.name,called)) sc.note(hint,id.loc);
 }
 
+static if(language==silq){
+/// whether a function that contains `sc` captured `decl`, e.g., `x` for `def g(){ y:=move(x); … }`
+bool isCapture(Declaration decl,Scope sc){
+	for(auto fd=sc.getFunction();fd;fd=fd.scope_?fd.scope_.getFunction():null)
+		if(fd.capturedDecls.any!(c=>decl.isSplitFrom(c))) return true;
+	return false;
+}
+/// why `use` consumes a variable that `sc` cannot use after that, if the program does not show it there, e.g., `, as the
+/// definition of `h` captures it` for `def h(){ return x; }`, or, with an enclosing function `g` that captures it,
+/// `, as `g` captures it` for `y:=g();` and `, as the definition of `h` captures `g`, which captures it` for `def h(){ return g(); }`
+string consumptionReason(Identifier use,Scope sc){
+	bool encloses(FunctionDef fd){
+		for(auto f=sc.getFunction();f;f=f.scope_?f.scope_.getFunction():null) if(f is fd) return true;
+		return false;
+	}
+	FunctionDef closure=null,through=null; // (the outermost function around `use` that does not contain `sc`, and the function whose name `use` stands for, see `CapturingScope.addCapture`)
+	import std.string: strip;
+	auto name=use.loc.rep;
+	while(name.startsWith("(")&&name.endsWith(")")) name=strip(name[1..$-1]);
+	bool inside=true;
+	for(auto fd=use.scope_?use.scope_.getFunction():null;fd;fd=fd.scope_?fd.scope_.getFunction():null){
+		inside&=!encloses(fd);
+		if(inside) closure=fd;
+		if(!through&&fd.name&&fd.name.name!=use.name&&fd.name.name==name) through=fd;
+	}
+	if(!inside&&closure){
+		if(closure.lowersLoop) return "";
+		auto what=closure.name?format("the definition of `%s`",closure.name.name):"this lambda expression";
+		return through?format(", as %s captures `%s`, which captures it",what,through.name.name):format(", as %s captures it",what);
+	}
+	return through?format(", as `%s` captures it",through.name.name):"";
+}
+}
+
 /// whether `ae` assigns only to undefined variables, e.g., `x = 3`, which is likely meant to be a definition `x := 3`
 bool isUndefinedAssignment(AssignExp ae,Scope sc){
 	if(isComponentAssignment(ae)) return false;
@@ -939,6 +973,27 @@ void explainMismatch(Scope sc,Expression e,Expression from,Expression to,Locatio
 		static string signedness(FixedIntTy fit){ return fit.isSigned?"a signed":"an unsigned"; }
 		sc.note(format("argument is %s integer, but %s integer is expected",signedness(ff),signedness(tf)),loc);
 	}
+	bool explainComponents(ComponentPairs pairs,size_t length,TupleExp tpl){ // (one note for consecutive components with the same types, e.g., for a vector; whether there is one)
+		bool explained=false;
+		size_t end=0;
+		foreach(pair;pairs){
+			auto start=end;
+			end+=pair.count;
+			if(isSubtype(pair.a,pair.b)) continue;
+			explained=true;
+			if(!tpl&&pair.count>1){
+				auto which=pair.count==length?"elements":format("elements at indices %s to %s",start,end-1);
+				sc.note(format("%s have type `%s`, but `%s` is expected",which,pair.a,pair.b),loc);
+				explainMismatch(sc,null,pair.a,pair.b,loc,concrete,depth+1);
+			}else foreach(i;start..end){
+				auto ei=tpl?tpl.e[i]:null;
+				auto li=ei?ei.loc:loc;
+				sc.note(format("element at index %s has type `%s`, but `%s` is expected",i,pair.a,pair.b),li);
+				explainMismatch(sc,ei,pair.a,pair.b,li,concrete,depth+1);
+			}
+		}
+		return explained;
+	}
 	if(auto ftpl=from.isTupleTy()) if(auto ttpl=to.isTupleTy()){
 		if(ftpl.length!=ttpl.length){
 			sc.note(format("tuple has %s elements, but %s %s expected",ftpl.length,ttpl.length,ttpl.length==1?"is":"are"),loc);
@@ -946,14 +1001,13 @@ void explainMismatch(Scope sc,Expression e,Expression from,Expression to,Locatio
 		}
 		auto tpl=e?cast(TupleExp)unwrap(e):null;
 		if(tpl&&tpl.length!=ftpl.length) tpl=null;
-		foreach(i;0..ftpl.length){
-			if(isSubtype(ftpl[i],ttpl[i])) continue;
-			auto ei=tpl?tpl.e[i]:null;
-			auto li=ei?ei.loc:loc;
-			sc.note(format("element at index %s has type `%s`, but `%s` is expected",i,ftpl[i],ttpl[i]),li);
-			explainMismatch(sc,ei,ftpl[i],ttpl[i],li,concrete,depth+1);
-		}
+		explainComponents(componentPairs(ftpl,ttpl),ftpl.length,tpl);
 		return;
+	}
+	if(auto ftpl=cast(TupleTy)from) if(auto next=elementType(to)){ // (e.g., `!ℕ × !ℤ` for `!ℕ[]`)
+		auto tpl=e?cast(TupleExp)unwrap(e):null;
+		if(tpl&&tpl.length!=ftpl.length) tpl=null;
+		if(explainComponents(componentPairs(ftpl.runs,uniformRuns(next,ftpl.length)),ftpl.length,tpl)) return;
 	}
 	if(e&&isType(e)&&!isTypeTy(to)){
 		sc.note(format("`%s` is a type, not a value",sourceText(e)),loc);
@@ -1411,11 +1465,11 @@ bool precededBy(Location loc,char c){
 	return src&&loc.rep.ptr>src.code.ptr&&loc.rep.ptr[-1]==c;
 }
 
-bool[size_t[2]] warnedLocations; // (code may be analyzed repeatedly, e.g., in loops, but each warning is shown once)
+SetX!(size_t[2]) warnedLocations; // (code may be analyzed repeatedly, e.g., in loops, but each warning is shown once)
 bool shouldWarn(Scope sc,Location loc){
 	if(sc.handler.suppress||!loc.rep.length) return false;
 	size_t[2] key=[cast(size_t)loc.rep.ptr,loc.rep.length];
 	if(key in warnedLocations) return false;
-	warnedLocations[key]=true;
+	warnedLocations.insert(key);
 	return true;
 }

@@ -54,15 +54,15 @@ private template memoize(alias fun){
 	import std.traits: Parameters, ReturnType;
 	import std.typecons: Tuple;
 	alias Args=Tuple!(Parameters!fun);
-	ReturnType!fun[Args] cache;
+	MapSX!(Args,ReturnType!fun) cache;
 	bool registered=false;
 	ReturnType!fun memoize(Parameters!fun args){
 		if(!registered){
 			registered=true;
-			typeCacheClearers~=function(){ cache=null; };
+			typeCacheClearers~=function(){ cache.clear(); };
 		}
 		auto key=Args(args);
-		if(auto r=key in cache) return *r;
+		if(auto r=cache.getPtr(key)) return *r;
 		auto r=fun(args);
 		cache[key]=r;
 		return r;
@@ -165,7 +165,10 @@ bool isFloat(Expression e){ return preludeNumericTypeName(e)=="float"; }
 bool isRat(Expression e){ return preludeNumericTypeName(e)=="rat"; }
 
 bool isSubtype(Expression lhs,Expression rhs,EqualityContext* ctx=null){
-	if(!ctx&&lhs&&lhs.isLeafType()) if(auto tt=cast(TypeTy)rhs) return tt.hasLeafSubtype(lhs); // (e.g., `isTypeTy(𝔹)`)
+	if(lhs) if(auto tt=cast(TypeTy)rhs){ // (e.g., `isTypeTy(𝔹)`)
+		if(lhs.isLeafType()) return tt.hasLeafSubtype(lhs);
+		if(lhs.isStructuredType()) return false;
+	}
 	return isSubtypeUncached(lhs,rhs,ctx);
 }
 private bool isSubtypeUncached(Expression lhs,Expression rhs,EqualityContext* ctx,Expression[] same=null){ // (`same`: see `UnionTy.isSubtypeImpl`)
@@ -413,7 +416,7 @@ ContextTy contextTy(bool classical=true){
 }
 
 
-class BottomTy: Type{
+final class BottomTy: Type{
 	this(){
 		type = etypeTy;
 		setSemEvaluated();
@@ -476,141 +479,228 @@ class ClassicalTy: Expression{
 }
 
 
+struct ComponentRun{ // (`count` consecutive components of type `type`, see `ITupleTy.runs`)
+	Expression type;
+	size_t count;
+}
 interface ITupleTy{
 	@property size_t length();
+	@property ComponentRun[] runs(); // (the types of the components: the work for a long vector, or for a long tuple that an update of a component of a vector makes of it, does not have to grow with the length)
 	Expression opIndex(size_t i);
 	Expression opSlice(size_t l,size_t r);
 }
+struct ComponentPairs{ // (see `componentPairs`)
+	private ComponentRun[] a,b;
+	private size_t usedA,usedB; // (of the components of the first runs)
+	@property bool empty(){ return !a.length||!b.length; }
+	@property auto front(){ import std.typecons:tuple; return tuple!("a","b","count")(a[0].type,b[0].type,min(a[0].count-usedA,b[0].count-usedB)); }
+	void popFront(){
+		auto count=front.count;
+		usedA+=count, usedB+=count;
+		if(usedA==a[0].count) a=a[1..$], usedA=0;
+		if(usedB==b[0].count) b=b[1..$], usedB=0;
+	}
+}
+ComponentPairs componentPairs(ComponentRun[] a,ComponentRun[] b){ return ComponentPairs(a,b); } // (the pairs of the types of corresponding components, with the numbers of consecutive components that have them)
+ComponentPairs componentPairs(ITupleTy a,ITupleTy b){ return componentPairs(a.runs,b.runs); }
+ComponentRun[] uniformRuns(Expression type,size_t length){ return length?[ComponentRun(type,length)]:[]; } // (of `length` components of type `type`)
+Expression mapComponents(alias f)(ITupleTy tt){ // (the type of tuples with the component types `f(t)`, or `null` where it is `null` for one of them)
+	ComponentRun[] runs;
+	foreach(run;tt.runs){
+		auto type=f(run.type);
+		if(!type) return null;
+		runs~=ComponentRun(type,run.count);
+	}
+	return tupleOfRuns(runs);
+}
+Expression mapComponents(alias f)(ITupleTy a,ITupleTy b){ // (as above, for corresponding components)
+	ComponentRun[] runs;
+	foreach(pair;componentPairs(a,b)){
+		auto type=f(pair.a,pair.b);
+		if(!type) return null;
+		runs~=ComponentRun(type,pair.count);
+	}
+	return tupleOfRuns(runs);
+}
+Expression mapChanged(alias f)(TupleTy tt){ // (as `mapComponents`, but `tt` itself if `f` changes no type)
+	ComponentRun[] runs;
+	bool changed=false;
+	foreach(run;tt.runs){
+		auto type=f(run.type);
+		if(!type) return null;
+		changed|=type !is run.type;
+		runs~=ComponentRun(type,run.count);
+	}
+	return changed?tupleOfRuns(runs):tt;
+}
+Expression combineComponents(ITupleTy tt,Expression type,bool meet=false,EqualityContext* here=null){ // (the join, or the meet, of `type` and the types of all components, or `null`)
+	foreach(run;tt.runs){
+		if(!type) break;
+		type=combineTypes(type,run.type,meet,here);
+	}
+	return type;
+}
+private ComponentRun[] slicedRuns(ComponentRun[] runs,size_t l,size_t r){ // (of the components `l..r`)
+	ComponentRun[] slice;
+	size_t start=0;
+	foreach(run;runs){
+		auto first=max(l,start),last=min(r,start+run.count);
+		if(first<last) slice~=ComponentRun(run.type,last-first);
+		start+=run.count;
+	}
+	return slice;
+}
+Expression replaceComponents(ITupleTy tt,size_t l,size_t r,ComponentRun[] by){ // (`tt`, but with the component types `by` for the components `l..r`)
+	return tupleOfRuns(slicedRuns(tt.runs,0,l)~by~slicedRuns(tt.runs,r,tt.length));
+}
 
 class TupleTy: Type,ITupleTy{
-	Expression[] types;
+	private ComponentRun[] runs_;
+	private size_t length_;
+	private size_t[] ends; // (of the runs, if they have more than one component)
+	private Expression[] listed;
 	override ITupleTy isTupleTy(){ return this; }
-	@property size_t length(){ return types.length; }
-	Expression opIndex(size_t i){ return types[i]; }
-	Expression opSlice(size_t l,size_t r){ return tupleTy(types[l..r]); }
+	override bool isStructuredType(){ return true; }
+	@property size_t length(){ return length_; }
+	@property ComponentRun[] runs(){ return runs_; }
+	@property Expression[] types(){ // (one by one, for code that has to go through all components anyway)
+		if(!isSemEvaluated()) return runs_.map!(run=>run.type.repeat(run.count)).joiner.array;
+		if(listed.length!=length) listed=runs_.map!(run=>run.type.repeat(run.count)).joiner.array;
+		return listed;
+	}
+	Expression opIndex(size_t i){
+		if(!ends.length) return runs_[i].type;
+		return runs_[ends.assumeSorted.lowerBound(i+1).length].type;
+	}
+	Expression opSlice(size_t l,size_t r)in{
+		assert(l<=r&&r<=length);
+	}do{
+		return tupleOfRuns(slicedRuns(runs_,l,r));
+	}
 	this(Expression[] types)in{
 		assert(types.all!());
 	}do{
-		this.types=types;
+		this(types.map!(type=>ComponentRun(type,1)).array,types.length);
+	}
+	this(ComponentRun[] runs,size_t length)in{
+		assert(runs.all!(run=>run.type&&run.count));
+		assert(runs.map!(run=>run.count).sum==length);
+	}do{
+		runs_=runs;
+		length_=length;
+		if(runs.length==length) return;
+		size_t end=0;
+		foreach(run;runs) ends~=end+=run.count;
 	}
 	override TupleTy copyImpl(CopyArgs args){
-		return new TupleTy(types.map!(ty => ty.copy(args)).array);
+		return new TupleTy(runs_.map!(run=>ComponentRun(run.type.copy(args),run.count)).array,length);
 	}
 	override string toString(){
-		if(!types.length) return "𝟙";
-		if(types.length==1) return "("~types[0].toString()~")¹";
+		if(!length) return "𝟙";
+		if(length==1) return "("~runs_[0].type.toString()~")¹";
+		if(length>=32&&2*runs_.length<=length){ // (e.g., `∏(vector(2,!𝔹)~[𝔹]~vector(97,!𝔹))`, which denotes the same type)
+			string[] parts;
+			for(size_t i=0;i<runs_.length;){
+				auto j=i;
+				while(j<runs_.length&&runs_[j].count==1) j++;
+				if(j==i) parts~=text("vector(",runs_[i].count,",",runs_[i].type,")"), i++;
+				else parts~=text("[",runs_[i..j].map!(run=>run.type.toString()).join(","),"]"), i=j;
+			}
+			return "∏("~parts.join("~")~")";
+		}
 		string addp(Expression a){
 			if(cast(FunTy)a||cast(UnionTy)a) return "("~a.toString()~")";
 			return a.toString();
 		}
 		return types.map!(a=>a.isTupleTy()&&a!=unit?"("~a.toString()~")":addp(a)).join(" × ");
 	}
-	override bool isConstant(){ return types.all!(ty=>ty.isConstant()); }
-	override bool isTotal(){ return types.all!(ty=>ty.isTotal()); }
-	override Type substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
-		auto ntypes=types.dup;
-		foreach(ref t;ntypes) t=t.substitute(subst,tt);
-		if(iota(types.length).all!(i => ntypes[i] is types[i])) return this;
-		return tupleTy(ntypes);
+	override bool isConstant(){ return runs_.all!(run=>run.type.isConstant()); }
+	override bool isTotal(){ return runs_.all!(run=>run.type.isTotal()); }
+	override Expression substituteImpl(MapSX!(Id,Expression) subst,TypeTransition* tt){
+		return mapChanged!(type=>type.substitute(subst,tt))(this);
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		auto tt=rhs.isTupleTy();
-		if(!tt||types.length!=tt.length) return false;
-		size_t[] later; // (see `hasUndeterminedSum`)
-		foreach(i,t;types){
-			if(hasUndeterminedSum(t,subst)) later~=i;
-			else if(!t.unify(tt[i],subst,meet)) return false;
+		if(!tt||length!=tt.length) return false;
+		typeof(componentPairs(this,tt).front)[] later; // (see `hasUndeterminedSum`)
+		foreach(pair;componentPairs(this,tt)){
+			if(hasUndeterminedSum(pair.a,subst)) later~=pair;
+			else if(!pair.a.unify(pair.b,subst,meet)) return false;
 		}
-		return later.all!(i=>types[i].unify(tt[i],subst,meet));
+		return later.all!(pair=>pair.a.unify(pair.b,subst,meet));
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
-		if(auto r=cast(TupleTy)rhs){
-			if(types.length!=r.types.length) return false;
-			return all!(i=>isEqual(types[i],r.types[i],&ctx))(iota(types.length));
-		}
+		if(auto r=cast(TupleTy)rhs) return length==r.length&&componentPairs(this,r).all!(pair=>isEqual(pair.a,pair.b,&ctx));
 		return false;
 	}
 	override bool isSubtypeImpl(Expression r,EqualityContext* ctx){
-		auto ltup=this,rtup=r.isTupleTy();
-		if(rtup&&ltup.types.length==rtup.length)
-			return all!(i=>isSubtype(ltup.types[i],rtup[i],ctx))(iota(ltup.types.length));
-		auto rarr=cast(ArrayTy)r;
-		if(rarr) return all!(i=>isSubtype(ltup.types[i],rarr.next,ctx))(iota(ltup.types.length));
-		if(auto rvec=cast(VectorTy)r) if(!rtup&&isEqual(LiteralExp.makeInteger(ltup.types.length),rvec.num,ctx)) // (e.g., `!𝔹^n` after `n:=3`)
-			return all!(i=>isSubtype(ltup.types[i],rvec.next,ctx))(iota(ltup.types.length));
+		auto rtup=r.isTupleTy();
+		if(rtup&&length==rtup.length)
+			return componentPairs(this,rtup).all!(pair=>isSubtype(pair.a,pair.b,ctx));
+		if(auto rarr=cast(ArrayTy)r) return runs_.all!(run=>isSubtype(run.type,rarr.next,ctx));
+		if(auto rvec=cast(VectorTy)r) if(!rtup&&isEqual(LiteralExp.makeInteger(length),rvec.num,ctx)) // (e.g., `!𝔹^n` after `n:=3`)
+			return runs_.all!(run=>isSubtype(run.type,rvec.next,ctx));
 		return false;
 	}
 	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
-		auto ltup=this,rtup=r.isTupleTy();
-		if(rtup&&ltup.types.length==rtup.length){
-			auto rtypes=zip(ltup.types,iota(rtup.length).map!(i=>rtup[i])).map!((t)=>combineTypes(t.expand,meet,here)).array;
-			if(all!(x=>x !is null)(rtypes)) return tupleTy(rtypes);
-		}
-		if(here&&!rtup) if(auto rvec=cast(VectorTy)r) if(isEqual(LiteralExp.makeInteger(ltup.types.length),rvec.num,here)){ // (e.g., `!𝔹^n` after `n:=2`, as for subtyping)
-			auto rtypes=ltup.types.map!(t=>combineTypes(t,rvec.next,meet,here)).array;
-			if(all!(x=>x !is null)(rtypes)) return tupleTy(rtypes);
-		}
+		auto rtup=r.isTupleTy();
+		if(rtup&&length==rtup.length)
+			if(auto type=mapComponents!((a,b)=>combineTypes(a,b,meet,here))(this,rtup)) return type;
+		if(here&&!rtup) if(auto rvec=cast(VectorTy)r) if(isEqual(LiteralExp.makeInteger(length),rvec.num,here)) // (e.g., `!𝔹^n` after `n:=2`, as for subtyping)
+			if(auto type=mapComponents!(type=>combineTypes(type,rvec.next,meet,here))(this)) return type;
 		auto rarr=cast(ArrayTy)r;
 		if(!rarr&&!meet){
 			if(auto rvec=cast(VectorTy)r)
 				rarr=arrayTy(rvec.next);
-			if(rtup&&!meet){
-				if(auto next=chain(ltup.types,iota(rtup.length).map!(i=>rtup[i])).fold!((a,b)=>combineTypes(a,b,meet,here))(cast(Expression)bottom))
+			if(rtup)
+				if(auto next=combineComponents(rtup,combineComponents(this,bottom,meet,here),meet,here))
 					rarr=arrayTy(next);
-			}
 		}
 		if(rarr){
 			if(meet){
-				auto rtypes=zip(ltup.types,iota(length).map!(i=>rarr.next)).map!((t)=>combineTypes(t.expand,meet,here)).array;
-				if(all!(x=>x !is null)(rtypes)) return tupleTy(rtypes);
-			}else{
-				auto rtype=ltup.types.fold!((a,b)=>combineTypes(a,b,meet,here))(rarr.next);
-				if(rtype) return arrayTy(rtype);
-			}
+				if(auto type=mapComponents!(type=>combineTypes(type,rarr.next,meet,here))(this)) return type;
+			}else if(auto next=combineComponents(this,rarr.next,meet,here)) return arrayTy(next);
 		}
 		return null;
 	}
-	override Expression getClassical(){
-		auto ntypes=types.map!(x=>x.getClassical()).array;
-		if(all!(x=>x !is null)(ntypes)) return tupleTy(ntypes);
-		return null;
-	}
-	override Expression getQuantum(){
-		auto ntypes=types.map!(x=>x.getQuantum()).array;
-		if(all!(x=>x !is null)(ntypes)) return tupleTy(ntypes);
-		return null;
-	}
-	override bool mayBeClassical(){ return types.all!(x=>x.mayBeClassical()); }
-	override bool mayBeQuantum(){ return types.all!(x=>x.mayBeQuantum()); }
-	override int componentsImpl(scope int delegate(Expression) dg){
-		foreach(x;types) if(auto r=dg(x)) return r;
+	override Expression getClassical(){ return mapComponents!(type=>type.getClassical())(this); }
+	override Expression getQuantum(){ return mapComponents!(type=>type.getQuantum())(this); }
+	override bool mayBeClassical(){ return runs_.all!(run=>run.type.mayBeClassical()); }
+	override bool mayBeQuantum(){ return runs_.all!(run=>run.type.mayBeQuantum()); }
+	override int componentsImpl(scope int delegate(Expression) dg){ // (each run once)
+		foreach(run;runs_) if(auto r=dg(run.type)) return r;
 		return 0;
 	}
 	override Expression evalImpl(){
 		assert(isTypeTy(type) || isQNumericTy(type));
-		auto ntypes=types.map!(t=>t.eval()).array;
-		auto r=tupleTy(ntypes); // (e.g., a product type of the source, `𝔹×𝔹` is `𝔹^2`)
-		if(cast(TupleTy)r&&iota(types.length).all!(i => ntypes[i] is types[i])) return this;
+		auto evaluated=runs_.map!(run=>ComponentRun(run.type.eval(),run.count)).array;
+		auto r=tupleOfRuns(evaluated); // (e.g., a product type of the source, `𝔹×𝔹` is `𝔹^2`)
+		if(auto tt=cast(TupleTy)r) if(tt.runs_.length==runs_.length&&iota(runs_.length).all!(i=>evaluated[i].type is runs_[i].type)) return this;
 		return r;
 	}
 }
 
 Type unit(){ return tupleTy([]); }
 
-Type tupleTy(Expression[] types)in{
-	assert(types.all!(e=>isType(e)||isQNumeric(e)));
-	assert(types.all!(e=>e.isSemEvaluated()));
+Type tupleTy(Expression[] types){ return tupleOfRuns(types.map!(type=>ComponentRun(type,1)).array); }
+Type tupleOfRuns(ComponentRun[] runs)in{
+	assert(runs.all!(run=>isType(run.type)||isQNumeric(run.type)));
+	assert(runs.all!(run=>run.type.isSemEvaluated()));
 }do{
-	import ast.lexer: Token,Tok;
-	if(types.length&&types.all!(x=>x==types[0])){
-		return vectorTy(types[0], types.length);
+	ComponentRun[] merged; // (equal neighbors in the same run)
+	size_t length=0;
+	foreach(run;runs) if(run.count){
+		if(merged.length&&merged[$-1].type==run.type) merged[$-1].count+=run.count;
+		else merged~=run;
+		length+=run.count;
 	}
-	return memoize!((Expression[] types){
-		auto r = new TupleTy(types);
-		r.type = typeOfTupleTy(r.types);
+	if(merged.length==1) return vectorTy(merged[0].type,length);
+	return memoize!((ComponentRun[] runs,size_t length){
+		auto r=new TupleTy(runs,length);
+		r.type=typeOfTupleTy(runs.map!(run=>run.type).array);
 		r.setSemEvaluated();
 		return r;
-	})(types);
+	})(merged,length);
 }
 
 size_t numComponents(Expression t){
@@ -626,6 +716,7 @@ class ArrayTy: Type{
 	}do{
 		this.next=next;
 	}
+	override bool isStructuredType(){ return true; }
 	override ArrayTy copyImpl(CopyArgs args){
 		return new ArrayTy(next.copy(args));
 	}
@@ -642,7 +733,7 @@ class ArrayTy: Type{
 		if(auto vt=cast(VectorTy)rhs)
 			return next.unify(vt.next,subst,meet);
 		if(auto tt=cast(TupleTy)rhs)
-			return tt.types.all!(ty=>next.unify(ty,subst,meet));
+			return tt.runs.all!(run=>next.unify(run.type,subst,meet));
 		if(auto at=cast(ArrayTy)rhs)
 			return next.unify(at.next,subst,meet);
 		return false;
@@ -679,12 +770,8 @@ class ArrayTy: Type{
 		}
 		if(auto rtup=r.isTupleTy()){
 			if(meet){
-				auto ntypes=iota(rtup.length).map!(i=>combineTypes(next,rtup[i],meet,here)).array;
-				if(all!(x=>x !is null)(ntypes)) return tupleTy(ntypes);
-			}else{
-				auto rtype=iota(rtup.length).map!(i=>rtup[i]).fold!((a,b)=>a?combineTypes(a,b,meet,here):null)(next);
-				if(rtype) return arrayTy(rtype);
-			}
+				if(auto type=mapComponents!(type=>combineTypes(next,type,meet,here))(rtup)) return type;
+			}else if(auto nnext=combineComponents(rtup,next,meet,here)) return arrayTy(nnext);
 		}
 		return null;
 	}
@@ -739,6 +826,7 @@ class VectorTy: Type, ITupleTy{
 			if(len.get()<=size_t.max) return this;
 		return null;
 	}
+	override bool isStructuredType(){ return true; }
 	override VectorTy copyImpl(CopyArgs args){
 		return new VectorTy(next.copy(args), num.copy(args));
 	}
@@ -747,6 +835,7 @@ class VectorTy: Type, ITupleTy{
 		assert(!!iconst);
 		return iconst.get().to!size_t(); // TODO: avoid crash if length is too big
 	}
+	@property ComponentRun[] runs(){ return uniformRuns(next,length); }
 	Expression opIndex(size_t i){ return next; }
 	Expression opSlice(size_t l,size_t r){
 		assert(0<=l&&l<=r&&r<=length);
@@ -771,7 +860,7 @@ class VectorTy: Type, ITupleTy{
 		if(auto tt=cast(TupleTy)rhs){
 			auto length=LiteralExp.makeInteger(tt.length);
 			if(lengthFirst&&!num.unify(length,subst,meet)) return false;
-			return tt.types.all!(ty=>next.unify(ty,subst,meet)) && (lengthFirst||num.unify(length,subst,meet));
+			return tt.runs.all!(run=>next.unify(run.type,subst,meet)) && (lengthFirst||num.unify(length,subst,meet));
 		}
 		if(auto vt=cast(VectorTy)rhs){
 			if(lengthFirst) return num.unify(vt.num,subst,meet)&&next.unify(vt.next,subst,meet);
@@ -805,9 +894,9 @@ class VectorTy: Type, ITupleTy{
 		}
 		auto ltup=this.isTupleTy(),rtup=r.isTupleTy();
 		if(ltup&&rtup&&ltup.length==rtup.length)
-			return all!(i=>isSubtype(ltup[i],rtup[i]))(iota(ltup.length));
+			return rtup.runs.all!(run=>isSubtype(next,run.type));
 		if(!ltup&&rtup&&isEqual(num,LiteralExp.makeInteger(rtup.length),ctx)) // (e.g., `!𝔹^n` after `n:=3`)
-			return all!(i=>isSubtype(next,rtup[i],ctx))(iota(rtup.length));
+			return rtup.runs.all!(run=>isSubtype(next,run.type,ctx));
 		return false;
 	}
 	override Expression combineTypesImpl(Expression r,bool meet,EqualityContext* here){
@@ -836,11 +925,9 @@ class VectorTy: Type, ITupleTy{
 			if(ltup) equal=ltup.length==rtup.length;
 			else equal=num==LiteralExp.makeInteger(rtup.length)||here&&isEqual(num,LiteralExp.makeInteger(rtup.length),here); // (`here`: e.g., `!𝔹^n` after `n:=2`, as for subtyping)
 			if(equal){
-				auto rtypes=iota(rtup.length).map!(i=>combineTypes(next,rtup[i],meet,here)).array;
-				if(all!(x=>x !is null)(rtypes)) return tupleTy(rtypes);
+				if(auto type=mapComponents!(type=>combineTypes(next,type,meet,here))(rtup)) return type;
 			}else if(!meet){
-				auto nnext=iota(rtup.length).map!(i=>rtup[i]).fold!((a,b)=>combineTypes(a,b,meet,here))(next);
-				if(nnext) return arrayTy(nnext);
+				if(auto nnext=combineComponents(rtup,next,meet,here)) return arrayTy(nnext);
 			}else return null;
 		}
 		return null;
@@ -974,6 +1061,7 @@ private bool mentionsSourceName(Expression type,Id name){ // (`type` mentions a 
 	return type.freeIdentifiers.any!(id=>id.meaning&&id.meaning.name&&id.meaning.name.id==name);
 }
 class ProductTy: Type{
+	override bool isStructuredType(){ return true; }
 	Parameter[] params;
 	bool[] isConst;
 	Id[] names;
@@ -1908,15 +1996,8 @@ private Expression generalize(Expression a,Expression b,ref Expression[2][] leng
 		return next?arrayTy(next):null;
 	}
 	auto ta=a.isTupleTy(),tb=b.isTupleTy();
-	if(ta&&tb&&ta.length==tb.length&&(cast(TupleTy)a||cast(TupleTy)b)){
-		Expression[] types;
-		foreach(i;0..ta.length){
-			auto t=generalize(ta[i],tb[i],lengths,names,doms,avoid,here,instances);
-			if(!t) return null;
-			types~=t;
-		}
-		return tupleTy(types);
-	}
+	if(ta&&tb&&ta.length==tb.length&&(cast(TupleTy)a||cast(TupleTy)b))
+		return mapComponents!((a,b)=>generalize(a,b,lengths,names,doms,avoid,here,instances))(ta,tb);
 	return joinTypes(a,b,here);
 }
 Expression unionOf(Id name,Expression dom,Expression cod){ // (`⋃[name:dom]. cod`, normalized as by its evaluation, see `UnionTy.evalImpl`)
@@ -1947,7 +2028,7 @@ Expression widenUnions(Expression type,Expression previous){ // (the type `type`
 			if(ut.dom==Bool(true)) r++;
 			type=ut.cod;
 		}
-		if(auto tt=cast(TupleTy)type) foreach(c;tt.types) r+=count(c);
+		if(auto tt=cast(TupleTy)type) foreach(run;tt.runs) r+=count(run.type);
 		else if(auto vt=cast(VectorTy)type) r+=count(vt.next);
 		else if(auto at=cast(ArrayTy)type) r+=count(at.next);
 		return r;
@@ -1990,7 +2071,7 @@ Expression widenUnions(Expression type,Expression previous){ // (the type `type`
 			}
 			return r;
 		}
-		if(auto tt=cast(TupleTy)type) return tupleTy(tt.types.map!(c=>rec(c)).array);
+		if(auto tt=cast(TupleTy)type) return mapComponents!rec(tt);
 		if(auto vt=cast(VectorTy)type) return vectorTy(rec(vt.next),vt.num);
 		if(auto at=cast(ArrayTy)type) return arrayTy(rec(at.next));
 		return type;
@@ -2059,7 +2140,7 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 }
 /// the type of `e` as the program states it, before its evaluation, e.g., `[!ℕ,!ℚ[]][1]` for `v:[!ℕ,!ℚ[]][1]`, whose type is `!ℚ[]`: unification tries it first, as the evaluation can lose structure that it matches, see `unionWitness`; or `null`
 Expression statedType(Expression e){
-	bool[VarDecl] following; // (the variables whose definitions it follows)
+	SetX!VarDecl following; // (the variables whose definitions it follows)
 	Expression rec(Expression e){
 		Expression stated=null;
 		if(auto tae=cast(TypeAnnotationExp)e){
@@ -2071,7 +2152,7 @@ Expression statedType(Expression e){
 			while(vd&&!vd.initializer&&!vd.definition&&vd.splitFrom&&!acrossLoop(vd.scope_,vd.splitFrom.scope_)) vd=cast(VarDecl)vd.splitFrom; // (e.g., in a branch, but not in a loop, whose lowering passes the variable as a parameter of its evaluated type)
 			if(vd){
 				if(vd in following) return null; // (an erroneous definition can refer to itself, e.g., `a:=a;` at the top level)
-				following[vd]=true;
+				following.insert(vd);
 				if(vd.dtype&&!vd.dtype.isSemEvaluated()&&vd.dtype.isSemCompleted()&&!vd.dtype.isSemError()) stated=vd.dtype; // (e.g., of a parameter)
 				else if(auto de=vd.definition){ // (also `p:=p` for a parameter that the body opens, see `openedParameter`)
 					auto lid=cast(Identifier)de.e1;
@@ -2107,16 +2188,14 @@ private bool isSubtypeOfUnion(Expression lhs,UnionTy rhs,EqualityContext* ctx,Ex
 Expression typeOfVariadicTy(Expression next, bool isClassical)in{
 	assert(next&&next.type,text(next));
 	if(auto tpl=cast(TupleTy)next.type)
-		assert(tpl.types.all!(t=>isType(t)||isQNumeric(t)));
+		assert(tpl.runs.all!(run=>isType(run.type)||isQNumeric(run.type)));
 	else{
 		auto et=elementType(next.type);
 		assert(isType(et)||isQNumeric(et));
 	}
 }do{
 	if(auto tpl=cast(TupleTy)next.type){
-		Expression r=utypeTy;
-		foreach(t;tpl.types)
-			r=joinTypes(r,t);
+		Expression r=combineComponents(tpl,utypeTy);
 		return isClassical ? r.getClassicalTy() : r;
 	}
 	auto enext=elementType(next.type);
@@ -2236,12 +2315,7 @@ class VariadicTy: Type{
 				return vectorTy(lv.next,num.eval());
 			}
 			auto lt=l.isTupleTy(), rt=r.isTupleTy();
-			if(lt&&rt&&!cast(VariadicTy)l&&!cast(VariadicTy)r){
-				Expression[] types;
-				foreach(i;0..lt.length) types~=lt[i];
-				foreach(i;0..rt.length) types~=rt[i];
-				return tupleTy(types);
-			}
+			if(lt&&rt&&!cast(VariadicTy)l&&!cast(VariadicTy)r) return tupleOfRuns(lt.runs~rt.runs);
 		}
 		return null;
 	}
@@ -2303,7 +2377,7 @@ class VariadicTy: Type{
 Expression variadicTy(Expression next,bool isClassical)in{
 	assert(next&&next.isSemEvaluated());
 	if(auto tpl=cast(TupleTy)next.type)
-		assert(tpl.types.all!(t=>isType(t)||isQNumeric(t)));
+		assert(tpl.runs.all!(run=>isType(run.type)||isQNumeric(run.type)));
 	else assert(isType(elementType(next.type))||isQNumeric(elementType(next.type)));
 }do{
 	if(auto ve=cast(VectorExp)next){
@@ -2371,10 +2445,7 @@ Expression mapSizes(Expression type,scope Expression delegate(Expression) size){
 		auto next=mapSizes(at.next,size);
 		return next is at.next?type:arrayTy(next);
 	}
-	if(auto tt=cast(TupleTy)type){
-		auto types=tt.types.map!(t=>mapSizes(t,size)).array;
-		return iota(types.length).all!(i=>types[i] is tt.types[i])?type:tupleTy(types);
-	}
+	if(auto tt=cast(TupleTy)type) return mapChanged!(type=>mapSizes(type,size))(tt);
 	if(auto ut=cast(UnionTy)type){
 		auto cod=mapSizes(ut.cod,size);
 		return cod is ut.cod?type:unionLayer(ut.name,ut.dom,cod);
@@ -2537,15 +2608,7 @@ private Expression eliminateVariablesImpl(Expression type,scope bool delegate(De
 		auto next=eliminateVariablesImpl(at.next,eliminated,packed);
 		return next?arrayTy(next):null;
 	}
-	if(auto tt=cast(TupleTy)type){
-		Expression[] types;
-		foreach(t;tt.types){
-			auto w=eliminateVariablesImpl(t,eliminated,packed);
-			if(!w) return null;
-			types~=w;
-		}
-		return tupleTy(types);
-	}
+	if(auto tt=cast(TupleTy)type) return mapComponents!(type=>eliminateVariablesImpl(type,eliminated,packed))(tt);
 	return null;
 }
 
@@ -2574,15 +2637,13 @@ private immutable TypeType[5][5] typeMeet = [
 	[TypeType.etype, TypeType.utype, TypeType.ctype, TypeType.qtype, TypeType.mtype],
 ];
 
-class TypeTy: Type{
+final class TypeTy: Type{
 	private TypeType tyty;
-	private bool[const(void)*] leafSubtypes; // (the results of `isSubtype` for leaf types, which are singletons)
-	final bool hasLeafSubtype(Expression lhs)in{
+	final bool hasLeafSubtype(Expression lhs)in{ // (as `isSubtypeUncached`: among the types without components, only kinds and `⊥` are subtypes of a kind)
 		assert(lhs.isLeafType());
 	}do{
-		auto key=cast(const(void)*)lhs;
-		if(auto r=key in leafSubtypes) return *r;
-		return leafSubtypes[key]=isSubtypeUncached(lhs,this,null);
+		if(auto ty=cast(TypeTy)lhs) return typeJoin[ty.tyty][this.tyty]==this.tyty;
+		return !!cast(BottomTy)lhs;
 	}
 	private this(TypeType tyty){
 		assert(theTypeTys[tyty] is null, "types are singletons");

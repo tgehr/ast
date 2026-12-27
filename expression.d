@@ -148,6 +148,7 @@ abstract class Expression: Node{
 	bool isConstant(){ return false; }
 	bool isTotal(){ return false; }
 	bool isLeafType(){ return false; } // (a type without components, e.g., `𝔹` or `*`, which mentions no variable, see `freeIdentifiers`)
+	bool isStructuredType(){ return false; } // (the type of arrays, vectors, tuples or functions, which is not a kind such as `*`)
 
 	Maybe!ℤ asIntegerConstant(bool eval=false) {
 		if(!eval) return none!(ℤ);
@@ -2547,7 +2548,7 @@ private bool mentions(Expression e,Parameter p){
 }
 private bool aliasValueType(Expression type){ // (a classical integer, or a tuple of such values, e.g., `!ℕ×!ℕ×!ℕ^2` for `(1,2,(3,4))`, see `valueAliasCandidate`; not an array, whose value could be a large table that the types would repeat)
 	if(!type||!type.isClassical()) return false;
-	if(auto tt=cast(TupleTy)type) return tt.types.all!aliasValueType;
+	if(auto tt=cast(TupleTy)type) return tt.runs.all!(run=>aliasValueType(run.type));
 	if(auto vt=cast(VectorTy)type) return aliasValueType(vt.next);
 	auto nt=isNumericTy(type);
 	return nt!=NumericType.none&&nt<=NumericType.ℤt;
@@ -3556,12 +3557,7 @@ struct ForContainer{
 			return vec.next;
 		if(auto arr=cast(ArrayTy)e.type)
 			return arr.next;
-		if(auto tpl=cast(TupleTy)e.type){
-			Expression ety=bottom;
-			foreach(ty;tpl.types)
-				ety=joinTypes(ety,ty);
-			return ety;
-		}
+		if(auto tpl=cast(TupleTy)e.type) return combineComponents(tpl,bottom);
 		return null;
 	}
 }
