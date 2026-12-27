@@ -1640,7 +1640,7 @@ static if(language==silq) final class AnnotationRestart: Exception{ // (see `res
 static if(language==silq) void restartForAnnotation(FunctionDef fd,Scope sc){ // (the analysis weakened the annotation of `fd`: if the current analysis of `fd` relied on the earlier one, see `FunctionDef.annotationAssumed`, e.g., where its body calls itself in the length of a vector, which is `qfree` until a later measurement weakens the annotation, it is analyzed again with the weaker one, after the functions that depend on it, see `functionDefSemantic`; not the functions that the lowering of loops and the early-return elimination define, whose analyses they drive, or after errors, which the analysis would report again)
 	if(!fd.annotationAssumed||fd.sstate!=SemState.started||!fd.scope_) return;
 	if(Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes) return;
-	if(fd.errorsBeforeBody<0||sc.handler.nerrors!=fd.errorsBeforeBody) return;
+	if(fd.errorsBeforeBody<0||sc.handler.errorsHere!=fd.errorsBeforeBody) return;
 	throw new AnnotationRestart(fd);
 }
 Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression whole=null){ // (the parts of a classical argument for a dependent parameter that are not `qfree` or consume variables: each is opened into a witness, a `const` local with its value, which the type of the call mentions instead, so that the value has an identity, e.g., `!ℕ^(1+n₍₁₎)` for `vector(1+measure(H(0)),2)`; the operations around them are `qfree`, so they are kept; not the parts that only some paths evaluate, e.g., the second operand of `&&`; also the parts that read variables that the argument consumes, `whole`, e.g., `k` in `vector(k+(λ(){ return move(k); })(),0:𝔹)`, as the type cannot mention them after the call)
@@ -2950,7 +2950,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 	}else if(with_.trans.isSemCompleted()){
 		enum unchecked=false,noImplicitDup=true;
 		static if(language==silq) resolveForgets(with_.trans); // (the inverse recomputes the quantum variables that the transformation forgets)
-		auto nerrorsReversal=sc.handler.nerrors;
+		auto nerrorsReversal=sc.handler.errorsHere;
 		static if(language==silq){
 			Id[] classicalLocals;
 			foreach(local;transLocals) if(auto d=transLocal(local,sc)) if(auto type=typeForDecl(d)) if(type.isClassical()) classicalLocals~=local[0];
@@ -2962,7 +2962,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			if(auto oe=cast(OpenExp)x) if(oe.declares&&oe.witnessNames.length&&oe.witnessNames.all!(n=>transLocals.any!(local=>local[0]==n&&local[1]))) oe.declares=false;
 		});
 		static if(language==silq){ sc.withTransInverse=true; scope(exit) sc.withTransInverse=false; }
-		auto nerrors=sc.handler.nerrors;
+		auto nerrors=sc.handler.errorsHere;
 		bool reversalFailed=nerrors!=nerrorsReversal; // (the statements that it cannot reverse are erroneous copies, whose analysis would report follow-up errors, e.g., for the temporaries of a component replacement in a branch: it is analyzed without reporting them)
 		{
 			if(reversalFailed) sc.handler.suppress++;
@@ -2974,7 +2974,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			forgetTransLocals(with_.itrans,flags);
 			sc.merge(false,isc);
 		}
-		if(with_.itrans.isSemError()&&sc.handler.nerrors!=nerrors){
+		if(with_.itrans.isSemError()&&sc.handler.errorsHere!=nerrors){
 			sc.note("unable to reverse with transformation",with_.itrans.loc);
 		}
 		propErr(with_.itrans,with_);
@@ -4685,9 +4685,13 @@ bool isLiftedImpl(LetExp le,Scope sc){
 		}
 		return false;
 	}
+	bool checkCaptures(FunctionDef fd){ // (not if it consumes a variable from outside, e.g., `t` for `let{ def g()⇒X(t); } in g()`)
+		return fd.capturedDecls.all!(d=>!(d in fd.captures)||fd.captures[d].all!(id=>id.constLookup||isLocal(id.meaning)||id.type&&id.type.isClassical()));
+	}
 	bool check(Expression e){
 		if(auto id=cast(Identifier)e)
 			return id.constLookup||isLocal(id.meaning); // (as for identifiers, an implicit `dup` may become a consumption)
+		if(auto le=cast(LambdaExp)e) return checkCaptures(le.fd);
 		if(auto ce=cast(CallExp)e){
 			if(auto ft=cast(ProductTy)ce.e.type)
 				if(ft.annotation<Annotation.qfree)
@@ -4702,7 +4706,7 @@ bool isLiftedImpl(LetExp le,Scope sc){
 		if(auto ce=cast(CompoundExp)s) return ce.s.all!(x=>checkStm(x));
 		if(auto ite=cast(IteExp)s) return check(ite.cond)&&checkStm(ite.then)&&(!ite.othw||checkStm(ite.othw));
 		if(auto fe=cast(ForgetExp)s) return check(fe.var);
-		if(cast(FunctionDef)s) return true;
+		if(auto fd=cast(FunctionDef)s) return checkCaptures(fd);
 		return check(s);
 	}
 	if(!le.s.s.all!(s=>checkStm(s))) return false;
@@ -6621,7 +6625,7 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 				static if(language==silq)
 				auto allowComponentConstBlocks=!id.meaning.isSemError()&&sc.componentConstBlocksAllow(id.meaning,comp,comp.e.loc);
 				else enum allowComponentConstBlocks=false;
-				auto r=checkAssignable(id.meaning,comp.e.loc,sc,true,allowComponentConstBlocks);
+				auto r=checkAssignable(id.meaning,comp.e.loc,sc,true,allowComponentConstBlocks,true);
 				static if(language==silq)
 				if(r){
 					if(auto blocking=sc.blockingComponentReplacement(id.meaning)){
@@ -7151,7 +7155,7 @@ Expression swapSemantic(DefineExp be,Scope sc){
 	auto id=getIdFromIndex(idx2[0]);
 	assert(!!id&&id.byRef);
 	id.meaning=lookupMeaning(id,Lookup.probingWithCapture,sc,false,null);
-	if(id.meaning&&!id.meaning.isSemError()&&!checkAssignable(id.meaning,idx1[0].e.loc,sc,true)) id.setSemForceError(); // (as for other definitions of components)
+	if(id.meaning&&!id.meaning.isSemError()&&!checkAssignable(id.meaning,idx1[0].e.loc,sc,true,false,true)) id.setSemForceError(); // (as for other definitions of components)
 	if(id.meaning) id.meaning=sc.split(id.meaning,id);
 	propErr(id,be.e2);
 	be.e2=expressionSemantic(be.e2,econtext);
@@ -7451,6 +7455,10 @@ bool buildIndexReplacements(Scope.DeclProp.ComponentReplacement[][] creplss,Scop
 					replacePromotedMeanings(crepl.write,replacements,sc);
 					replacePromotedMeanings(crepl.read,replacements,sc);
 				}
+			}
+			static if(language==silq) foreach(ref crepl;crepls){
+				if(!crepl.write||crepl.write.isSemError()) continue;
+				if(auto cid=getIdFromComponent(crepl.write)) if(cid.meaning) sc.replacesComponents(dependencyDecl(cid,sc),cid);
 			}
 		}
 		Expression[] writes;
@@ -7918,7 +7926,7 @@ Expression lowerIndexReplacement(CompoundExp[] prologues,CompoundExp[] epilogues
 		assert(parent is ce);
 		void recordArrayDefinitions(WithExp we){
 			if(!we||!we.isIndices) return;
-			recordArrayDefinitions(cast(WithExp)we.bdy);
+			if(we.bdy.s.length) recordArrayDefinitions(cast(WithExp)we.bdy.s[0]); // (the replacement of components of another variable, e.g., of `y[0]` for `(x[0],y[0])=(dup(a),dup(b));`)
 			foreach(s;we.itrans.s){
 				auto de=cast(DefineExp)s;
 				assert(!!de);
@@ -9307,7 +9315,7 @@ void typeConstBlockNote(Declaration decl,Scope sc){
 	}
 }
 
-bool isNonConstDecl(Declaration decl,Scope sc,bool allowComponentConstBlocks=false,bool allowRecomputable=false){
+bool isNonConstDecl(Declaration decl,Scope sc,bool allowComponentConstBlocks=false,bool allowRecomputable=false,bool component=false){ // (`component`: for an update of a component of `decl`)
 	if(!decl) return false;
 	if(decl.isConst||typeConstBlocked(decl,sc))
 		return false;
@@ -9316,7 +9324,7 @@ bool isNonConstDecl(Declaration decl,Scope sc,bool allowComponentConstBlocks=fal
 			if(sc.hasNonComponentConstBlock(decl)) return false;
 			return true;
 		}
-	if(sc.isConst(decl)){
+	if(sc.isConstForUpdate(decl,component)){
 		if(allowRecomputable&&sc.canRecompute(decl)){ // (const-blocked reads can be recomputed)
 			static if(language==silq) sc.noteDependencyResolved(sc.getDependency(decl)); // (as in `canSplit`)
 			return true;
@@ -9326,13 +9334,13 @@ bool isNonConstDecl(Declaration decl,Scope sc,bool allowComponentConstBlocks=fal
 	return true;
 }
 
-bool checkNonConstDecl(string action,Declaration meaning,Location loc,Scope sc,bool allowComponentConstBlocks=false,bool allowRecomputable=false){ // TODO: also use this for variables that were originally forgettable
+bool checkNonConstDecl(string action,Declaration meaning,Location loc,Scope sc,bool allowComponentConstBlocks=false,bool allowRecomputable=false,bool component=false){ // TODO: also use this for variables that were originally forgettable
 	if(!meaning) return false;
-	if(isNonConstDecl(meaning,sc,allowComponentConstBlocks,allowRecomputable)) return true;
+	if(isNonConstDecl(meaning,sc,allowComponentConstBlocks,allowRecomputable,component)) return true;
 	if(!meaning.isSemError()){
 		sc.error(text("cannot "~action~" `const` ",meaning.kind," ",meaning.name),loc);
 		if(typeConstBlocked(meaning,sc)) typeConstBlockNote(meaning,sc);
-		else if(auto read=sc.isConst(meaning)) sc.note(text(meaning.kind," was made `const` here"), read.loc);
+		else if(auto read=sc.isConstForUpdate(meaning,component)) sc.note(text(meaning.kind," was made `const` here"), read.loc);
 	}
 	return false;
 }
@@ -9346,9 +9354,9 @@ Expression typeForDeclAnalyzing(Declaration meaning){ // (analyzes a top-level d
 	return type;
 }
 
-bool checkAssignable(Declaration meaning,Location loc,Scope sc,bool isReversible,bool allowComponentConstBlocks=false){
+bool checkAssignable(Declaration meaning,Location loc,Scope sc,bool isReversible,bool allowComponentConstBlocks=false,bool component=false){
 	if(!meaning||meaning.isSemError()) return false;
-	if(!checkNonConstDecl("assign to",meaning,loc,sc,allowComponentConstBlocks,true))
+	if(!checkNonConstDecl("assign to",meaning,loc,sc,allowComponentConstBlocks,true,component))
 		return false;
 	static if(language==silq) if(consumesOutsideType(meaning,sc.letTypeBoundary())){ // (the assignment consumes the previous value)
 		sc.error(format("cannot consume `%s` in a type",meaning.name),loc);
@@ -10082,7 +10090,7 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 			static if(language==silq)
 			auto allowComponentConstBlocks=component&&id.meaning&&!id.meaning.isSemError()&&sc.componentConstBlocksAllow(id.meaning,component,component.loc);
 			else enum allowComponentConstBlocks=false;
-			if(!checkAssignable(id.meaning,id.loc,sc,false,allowComponentConstBlocks)){
+			if(!checkAssignable(id.meaning,id.loc,sc,false,allowComponentConstBlocks,indexed)){
 				id.setSemForceError();
 				if(id.meaning) id.meaning.setSemForceError();
 				ae.setSemError();
@@ -10485,7 +10493,7 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 	void checkULhs(Expression lhs,bool indexed=false){
 		if(auto id=cast(Identifier)lhs){
 			bool isReversible=!!isInvertibleOpAssignExp(be);
-			if(!checkAssignable(id.meaning,id.loc,sc,isReversible)){
+			if(!checkAssignable(id.meaning,id.loc,sc,isReversible,false,indexed)){
 				id.setSemForceError();
 				if(id.meaning) id.meaning.setSemForceError();
 				be.setSemError();
@@ -11310,6 +11318,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			void badReverseImplicitDup(Expression arg){
 				if(unwrap(arg).implicitDup) return;
 				if(!ce.checkReverse) return;
+				if(auto id=cast(Identifier)unwrap(arg)) if(id.name.canFind("₍")) return; // (a witness of a union, which programs cannot name, for a length, e.g., `n₍₀₎` for `xs.length` in the function of a lowered loop, see `ast.type.isUnionWitness`)
 				Expression display=arg;
 				if(auto id=cast(Identifier)arg){
 					if(!id.meaning){ // (display temporaries as their initializers)
@@ -12632,9 +12641,9 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 
 Declaration lookupMeaning(Identifier id,Lookup lookup,Scope sc,bool ignoreExisting,DeadDecl[]* failures){
 	if(!ignoreExisting&&id.meaning) return id.meaning;
-	int nerr=sc.handler.nerrors; // TODO: this is a bit hacky
+	int nerr=sc.handler.errorsHere; // TODO: this is a bit hacky
 	id.meaning=sc.lookup(id,false,true,lookup,failures);
-	if(nerr!=sc.handler.nerrors&&!id.isSemError()&&(!id.meaning||!id.meaning.isSemError)){ // TODO: still needed?
+	if(nerr!=sc.handler.errorsHere&&!id.isSemError()&&(!id.meaning||!id.meaning.isSemError)){ // TODO: still needed?
 		sc.note("error caused by lookup",id.loc);
 		id.setSemError();
 	}
@@ -12652,7 +12661,7 @@ void undefinedIdentifierError(Identifier id,DeadDecl[] failures,Scope sc,bool sh
 			handled=f.reportUndefinedIdentifier(id,sc)||handled;
 	static if(language==silq) if(!handled&&showError) handled=reportMissingInReversal(id,sc);
 	if(!handled&&showError){
-		if(failures.length) sc.error(format("`%s` is no longer available",id.name),id.loc);
+		if(failures.length) sc.error(format(failures[0].wasAvailable?"`%s` is no longer available":"`%s` is not available here",id.name),id.loc);
 		else{
 			sc.error(format("undefined identifier `%s`",id.name),id.loc);
 			explainUndefinedIdentifier(id,sc,called,inType);
@@ -15383,9 +15392,11 @@ Expression expressionSemanticImplDefault(Expression expr,ExpSemContext context){
 	return expr;
 }
 
-void nonLiftedError(Expression expr,Scope sc){
-	if(!discardedCallError(expr,discardedCall,sc)) // e.g., `H(x);` instead of `x := H(x);`
+void nonLiftedError(Expression expr,Scope sc,Dependency dep=Dependency.init){
+	if(!discardedCallError(expr,discardedCall,sc)){ // e.g., `H(x);` instead of `x := H(x);`
 		sc.error("quantum control expression must be `lifted`",expr.loc);
+		if(dep.lostVar&&dep.lostAt) sc.note(format("it cannot be uncomputed after `%s` was consumed here",dep.lostVar.getName),dep.lostAt.loc);
+	}
 	expr.setSemForceError();
 }
 
@@ -15406,7 +15417,7 @@ bool checkLifted(alias error=nonLiftedError)(Expression expr,ExpSemContext conte
 	if(context.unliftedIndex) return true; // (error recovery: it may be an argument instead)
 	if(context.loweringOfAnalyzed) return true; // (checked with the analyzed expression)
 	if(context.sc.trackTemporary(expr)) return true;
-	nonLiftedError(expr,context.sc);
+	nonLiftedError(expr,context.sc,getDependency(expr,context.sc));
 	return false;
 }
 bool isConstLookup(Expression expr,ExpSemContext context){
@@ -16068,7 +16079,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		static if(language==silq) fd.body_.blscope_.facts~=parameterLengthFacts(fd);
 	}
 	static if(language==silq){
-		fd.errorsBeforeBody=sc.handler.nerrors; // (see `ast.looplowering.restartForContinuation`)
+		fd.errorsBeforeBody=sc.handler.errorsHere; // (see `ast.looplowering.restartForContinuation`)
 		fd.annotationAssumed=false;
 		CompoundExp bdy=null;
 		try bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
@@ -16133,9 +16144,9 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 	static if(language==silq){ // (once the forgets in the branches are known)
 		auto pendingBranchOrders=fsc.pendingBranchOrders;
 		fsc.pendingBranchOrders=[];
-		auto nerrors=sc.handler.nerrors;
+		auto nerrors=sc.handler.errorsHere;
 		foreach(p;pendingBranchOrders) imported!"ast.lastuse".checkBranchOrder(p.expand);
-		if(sc.handler.nerrors!=nerrors) fd.setSemError(); // (as for the errors of the analysis of the body: e.g., the final pass of the function does not report them again)
+		if(sc.handler.errorsHere!=nerrors) fd.setSemError(); // (as for the errors of the analysis of the body: e.g., the final pass of the function does not report them again)
 	}
 	if(!fd.sealed) fd.seal();
 	static if(language==silq){

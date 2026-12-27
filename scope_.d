@@ -592,12 +592,24 @@ abstract class Scope{
 		}
 		return rec(decl);
 	}
+	private static Location definitionLocation(Declaration decl){ // (for messages)
+		static if(language==silq){
+			SetX!Declaration visited;
+			for(auto d=decl;d&&d !in visited;){
+				visited.insert(d);
+				auto vd=cast(VarDecl)d.canonicalSource;
+				if(vd&&vd.loweredFrom) decl=d=vd.loweredFrom; // (in a loop that `--remove-loops` lowers)
+				else d=vd&&vd.mergedFrom.length?vd.mergedFrom[0]:null; // (e.g., in a later loop)
+			}
+		}
+		return decl.name.loc;
+	}
 	final void redefinitionError(Declaration decl, Declaration prev) in{
 		assert(decl&&prev);
 		assert(!cast(DeadDecl)decl&&!cast(DeadDecl)prev);
 	}do{
 		error(format("redefinition of \"%s\"",decl.name), decl.name.loc);
-		note("previous definition was here",prev.name.loc);
+		note("previous definition was here",definitionLocation(prev));
 		static if(language==silq){
 			import ast.semantic_:explainChangedCapture;
 			explainChangedCapture(prev,this);
@@ -1324,12 +1336,13 @@ abstract class Scope{
 		typeConstBlockLog.length=j;
 	}
 	final void recordConstBlockedConsumption(Identifier read,Identifier use)in{
-		assert(read.meaning&&read is isConst(read.meaning));
+		assert(!!read.meaning);
 		assert(read.scope_);
 	}do{
 		if(read.meaning.isSemError()) return;
 		import ast.semantic_:getDependency;
 		auto dep=getDependency(read,read.scope_); // can already be top, will cause an error later
+		substituteConsumed(dep,read.scope_.consumedDepLog); // (that of a version which the scope has already split into the branches, e.g., `t` for the lazy consumption in `if t { a:=X(a); } else { if c { x:=X(t); } }` after `t:=dup(a);`, which the merge of the inner branches performs when `a` is gone)
 		read.scope_.trackedTemporaries~=TrackedTemporary(use,dep,read);
 	}
 	final void recordImplicitDup(Identifier id)in{
@@ -1441,10 +1454,10 @@ abstract class Scope{
 		lastUses.cancelImplicitDup(id.meaning); // TOOD: what if this fails?
 		return ok;
 	}
-	final void pushTrackedTemporaryDependencies(Declaration decl){
+	final void pushTrackedTemporaryDependencies(Declaration decl,Identifier consumedAt){
 		foreach(ref tt;trackedTemporaries){
 			if(tt.dep.isTop) continue;
-			this.pushUp(tt.dep,decl);
+			this.pushUp(tt.dep,decl,consumedAt);
 			if(!tt.dep.isTop) continue;
 			if(auto id=cast(Identifier)tt.expr){
 				if(!tt.read){
@@ -1462,7 +1475,10 @@ abstract class Scope{
 		bool success=true;
 		foreach(ref tt;trackedTemporaries){
 			if(!tt.dep.isTop){ // nothing to do for recomputable temporaries
-				if(!cast(Identifier)tt.expr) noteRecomputedTemporary(tt.dep);
+				if(!cast(Identifier)tt.expr){
+					noteRecomputedTemporary(tt.dep);
+					lastUses.temporary(tt.expr,tt.dep,this);
+				}
 				continue;
 			}
 			if(auto id=cast(Identifier)tt.expr){
@@ -1470,9 +1486,13 @@ abstract class Scope{
 					if(id.meaning&&(!id.constLookup&&!id.implicitDup)){
 						success=false;
 						assert(tt.read.meaning);
-						blockConst(tt.read.meaning,tt.read); // TODO: why needed?
-						if(tt.read.scope_.checkConsumable(id,tt.read.meaning))
-							assert(tt.read.meaning.isSemError);
+						if(!id.isSemError()){ // (otherwise it is reported, also for the read of another enclosing condition)
+							blockConst(tt.read.meaning,tt.read); // TODO: why needed?
+							auto reported=tt.read.meaning.isSemError();
+							if(tt.read.scope_.checkConsumable(id,tt.read.meaning))
+								assert(tt.read.meaning.isSemError);
+							else if(!reported) explainUnknownDependency(tt.read.meaning,tt.dep);
+						}
 						id.setSemForceError();
 						id.meaning.setSemForceError();
 						parent.setSemForceError();
@@ -1489,7 +1509,10 @@ abstract class Scope{
 			}
 			success=false;
 			import ast.semantic_:nonLiftedError;
-			nonLiftedError(tt.expr,this);
+			bool reported=false; // (e.g., for `X(b)` in `X(b)&c`)
+			foreach(e;tt.expr.subexpressions) if(e.isSemError()) reported=true;
+			if(!reported) nonLiftedError(tt.expr,this,tt.dep);
+			else tt.expr.setSemForceError();
 			tt.expr.setSemError();
 			parent.setSemForceError();
 		}
@@ -1843,6 +1866,23 @@ abstract class Scope{
 		}
 		return read;
 	}
+	private Identifier[] constReadsThroughSplits(Declaration decl){ // (the last read in each scope whose `const` blocks keep `decl` or a version that it is split from, the innermost scope first, e.g., both conditions for `t` in `if t { if t { forget(t); } }`)
+		Identifier[] r;
+		foreach(ref props;&nestedDeclProps){
+			foreach(d;props.blocked){
+				auto prop=props.tryGet(d);
+				if(!prop||!prop.constBlock.length) continue;
+				auto x=decl;
+				while(x&&x !is d) x=x.splitFrom;
+				if(x&&!r.canFind!"a is b"(prop.constBlock[$-1])) r~=prop.constBlock[$-1];
+			}
+		}
+		return r;
+	}
+	final Identifier isConstForUpdate(Declaration decl,bool component){ // (as `isConst`; if the update consumes or defines a component, also for reads of the versions that `decl` is split from, e.g., `v[1]` for the version of `v` in the `else` branch of `if v[1] { v[0]:=X(v[0]); } else { v[1]:=X(v[1]); }`, which exists because the other branch replaces a component; the consumption of a whole variable is recorded, see `recordConstBlockedUse`)
+		static if(language==silq) if(component) return isConstThroughSplits(decl);
+		return isConst(decl);
+	}
 	private void recordConstBlockedUse(Declaration decl,Identifier use,Expression consumedComponent,bool splitting,bool constBlockEnded){ // (see `consume`)
 		if(auto read=isConstThroughSplits(decl)){
 			auto csc=use.scope_&&use.scope_.isNestedIn(this)?use.scope_:this; // (where the component is consumed, e.g., in a branch, where facts can show that it is not borrowed: `k<2` for `x[k]` in `if x[3] { assert(k<2); x[k]:=X(x[k]); }`, also when the consumption reaches the scope of the `const` block)
@@ -1857,7 +1897,7 @@ abstract class Scope{
 						}
 					}
 				}
-				if(!constBlockEnded) recordConstBlockedConsumption(read,use); // (after the end of the `const` block, `LastUse.checkConsumable` checks the dependency as it was there, e.g., `x` for `y:=dup(x); z:=cnot(y,y); return (x,z);`, whose consumption processes the last use of `y` first)
+				if(!constBlockEnded) foreach(r;constReadsThroughSplits(decl)) recordConstBlockedConsumption(r,use); // (after the end of the `const` block, `LastUse.checkConsumable` checks the dependency as it was there, e.g., `x` for `y:=dup(x); z:=cnot(y,y); return (x,z);`, whose consumption processes the last use of `y` first)
 			}
 		}
 	}
@@ -1911,11 +1951,14 @@ abstract class Scope{
 		unconsume(result);
 		return result;
 	}
+	private bool forking=false; // (during `forkSplit`: the variables of this scope that depend on the version from the enclosing scope depend on its split here)
 	final Declaration forkSplit(Declaration decl)in{ // (into sibling scopes that do not rejoin, e.g., the exit of a `do`-`while` loop: declarations whose types depend on `decl` are split as well)
 		assert(decl.scope_&&this.isNestedIn(decl.scope_));
 	}do{
 		if(decl.scope_ is this) return decl;
 		auto blocker=decl.typeConstBlocker;
+		forking=true;
+		scope(exit) forking=false;
 		auto result=consume(decl,null,null,true);
 		if(!result) return decl;
 		unconsume(result);
@@ -2076,11 +2119,11 @@ abstract class Scope{
 			if(odecl !is ndecl)
 				replaceDecl(odecl,ndecl);
 			static if(language==silq) if(!splitting&&!dependencyTracked(ndecl)) addDefaultDependency(ndecl); // (consumed like a tracked declaration, such that its dependency is not tracked again afterwards)
-			if(dependencyTracked(ndecl)){
+			if(!forking&&dependencyTracked(ndecl)){
 				auto prevConsumingUse=consumingUse;
 				consumingUse=use;
 				scope(exit) consumingUse=prevConsumingUse;
-				pushDependencies(ndecl,true,splitting?null:use,false,onDivergingPath);
+				pushDependencies(ndecl,true,use,false,onDivergingPath);
 			}
 			recordConsumption(odecl,use);
 		}else if(odecl !is ndecl){
@@ -2093,10 +2136,10 @@ abstract class Scope{
 	}
 	private Declaration[] toRemove;
 	private TrackedTemporary[] trackedTemporaries;
-	final void pushUp(ref Dependency dependency,Declaration removed){
+	final void pushUp(ref Dependency dependency,Declaration removed,Identifier consumedAt=null){
 		static if(language==psi) return; // (in PSI, all data is classical: dependencies are not tracked)
 		if(!dependencyTracked(removed)) return; // TODO: ideally can be removed
-		dependency.replace(removed,dependencies.get(removed));
+		dependency.replace(removed,dependencies.get(removed),consumedAt);
 	}
 	final void clearConsumed(){
 		foreach(removed;toRemove)
@@ -2131,7 +2174,7 @@ abstract class Scope{
 		static if(language==silq)
 			if(consumedComponent&&componentConstBlocksAllow(meaning,consumedComponent,id.loc))
 				return true; // consumption only affects components that are not borrowed
-		if(isConst(meaning)) return false;
+		if(isConstForUpdate(meaning,!!consumedComponent)) return false;
 		if(meaning.isPinned) return false;
 		return true;
 	}
@@ -2196,7 +2239,7 @@ abstract class Scope{
 			id.setSemForceError();
 			return false;
 		}
-		if(auto read=isConst(meaning)){
+		if(auto read=isConstForUpdate(meaning,!!consumedComponent)){
 			if(canRecompute(meaning))
 				return true;
 			static if(language==silq) if(auto fd=getFunction()) if(fd.movedCaptures.canFind(meaning)) return true; // (the closure's own copy, which it consumed where it was created, see `addCapture`)
@@ -2895,6 +2938,14 @@ abstract class Scope{
 			if(dep.isTop) break;
 		}
 	}
+	static if(language==silq)
+	final void replacesComponents(Declaration decl,Identifier use){ // (a statement replaces components of `decl`, which takes them out before it evaluates its right-hand side and puts the new ones in afterwards: the values that depend on `decl` cannot be computed again in between, e.g., `t` for `t:=dup(x[0]); x[0]:=f(t,x[0]);`, although the consumption of `decl` is only recorded at the end, where the new version is defined, see `ArrayConsumer`)
+		if(!dependencyTracked(decl)) return;
+		auto prevConsumingUse=consumingUse;
+		consumingUse=use;
+		scope(exit) consumingUse=prevConsumingUse;
+		pushDependencies(decl,true,use,false,false,false,true);
+	}
 	Identifier consumingUse;
 	final void continueDependencies(Declaration decl,Declaration ndecl){ // (`ndecl` has the value of `decl`, which it replaces)
 		static if(language==psi) return; // (in PSI, all data is classical: dependencies are not tracked)
@@ -2927,9 +2978,9 @@ abstract class Scope{
 			return r;
 		}else return null;
 	}
-	final void pushDependencies(Declaration decl,bool keep,Identifier consumedAt=null,bool mergesBranches=false,bool onDivergingPath=false,bool notesOnly=false){ // (`mergesBranches`: the merge of several branches pushes their versions, also of one branch whose merged versions do not depend on each other, see `unknownAfterMerge` in `merge`; `onDivergingPath`: a nested scope consumed it on a path that does not reach the end of this scope, see `NestedScope.consumeImpl`: it only notes the versions that it makes unavailable on that path, without cancelling their implicit `dup`s for the paths that continue; `notesOnly`: without changing the dependencies, see `NestedScope.consumeImpl`)
+	final void pushDependencies(Declaration decl,bool keep,Identifier consumedAt=null,bool mergesBranches=false,bool onDivergingPath=false,bool notesOnly=false,bool replacesComponents=false){ // (`replacesComponents`: `decl` remains available, see `Scope.replacesComponents`; `mergesBranches`: the merge of several branches pushes their versions, also of one branch whose merged versions do not depend on each other, see `unknownAfterMerge` in `merge`; `onDivergingPath`: a nested scope consumed it on a path that does not reach the end of this scope, see `NestedScope.consumeImpl`: it only notes the versions that it makes unavailable on that path, without cancelling their implicit `dup`s for the paths that continue; `notesOnly`: without changing the dependencies, see `NestedScope.consumeImpl`)
 		static if(language==psi) return; // (in PSI, all data is classical: dependencies are not tracked)
-		if(!notesOnly){
+		if(!notesOnly&&!replacesComponents){
 			consumedDepLog[decl]=getDependency(decl).dup;
 			if(sinceMergeLogged) consumedLogged~=decl;
 			noteDependencyConsumed(decl,getDependency(decl));
@@ -2979,9 +3030,10 @@ abstract class Scope{
 		}
 		if(notesOnly) return;
 		dependencies.pushUp(decl,keep,consumedAt);
+		if(replacesComponents) return;
 		if(keep) toRemove~=decl;
 		this.pushUp(controlDependency,decl);
-		pushTrackedTemporaryDependencies(decl);
+		pushTrackedTemporaryDependencies(decl,consumedAt?consumedAt:consumingUse);
 	}
 
 	static if(language==silq) private bool keptOnConsumingPath(Declaration mdecl,Declaration decl){ // (the nested scope that contains the consumption has its own dependency of `mdecl`, which does not mention `decl`: it decides about `mdecl` on its path, e.g., `v1` in the `else` branch of `v0:=dup(a); v1:=!v0; t1:=h(v1); if c { forget(v0); assert(false); } else { x:=X(a); t:=measure(v1); }`, which keeps its dependency on its version of `v0` (see `splitForDivergingSibling`), while the consumption of `v0` on the path that aborts made `v1` depend on `a` here)
@@ -3068,13 +3120,23 @@ abstract class Scope{
 		bool returned(Scope sc){ // (the consumption is on a path that returns before the end of this branch)
 			return divergesWithin(sc,this);
 		}
+		SetX!Declaration kept; // (those that it cannot forget at the split, whose implicit `dup`s the merge of an enclosing conditional or loop cancels)
+		bool dependsOnKept(ref Dependency dep){ // (then its value is not recomputable at the split either, e.g., of `v` for `u:=!a; v:=u; w:=v; if c { for i in 0..n { if d { a:=X(a); } } }`, where `v:=u` and `w:=v` consume `u` and `v`)
+			if(dep.isTop) return false;
+			foreach(x;dep.dependencies) foreach(k;kept) if(x is k||x.isSplitFrom(k)||k.isSplitFrom(x)) return true;
+			return false;
+		}
 		foreach(e;deadOnPaths){
 			if(returned(e[3].scope_)) continue;
 			auto cur=rnsymtab.get(e[0].getId,null);
 			if(!cur||cast(DeadDecl)cur||cur !is e[0]&&!cur.isSplitFrom(e[0])) continue;
 			auto lu=lastUses.here(cur);
 			while(lu&&lu.forwardTo&&lu.kind==LastUse.Kind.lazySplitSink) lu=lu.forwardTo; // (also after nested conditionals that do not use it)
-			if(!lu||lu.forwardTo||lu.kind!=LastUse.Kind.lazySplit&&lu.kind!=LastUse.Kind.lazyMerge||lu.use||!lastUses.canForget(cur,false,false)) continue;
+			if(!lu||lu.forwardTo||lu.kind!=LastUse.Kind.lazySplit&&lu.kind!=LastUse.Kind.lazyMerge||lu.use) continue;
+			if(dependsOnKept(lu.dep)||!lastUses.canForget(cur,false,false)){
+				kept.insert(cur);
+				continue;
+			}
 			foreach(d;only(e[0],cur)) if(auto vd=cast(VarDecl)d) if(!vd.outOfScopeCause) vd.outOfScopeCause=e[3];
 			lastUses.forget(cur,false);
 			if(!rnsymtab.get(cur.getId,null)) recordConsumption(cur,e[1]); // (explained by the implicit `dup` and the consumption on this path)
@@ -3194,7 +3256,7 @@ abstract class Scope{
 			}
 			auto dependents=dependencies.mentioning(ndecl).dup;
 			while(lu.forwardTo) lu=lu.forwardTo;
-			auto forgets=lu.kind==LastUse.Kind.constUse&&!(lu.constConsume&&lu.constConsume.canCancelImplicitDup()); // (a `const` use after the implicit `dup`: forgotten there, before the conditional, see `forgetting`)
+			auto forgets=lu.kind==LastUse.Kind.constUse&&!lu.cancelsInMerge(); // (a `const` use after the implicit `dup`: forgotten there, before the conditional, see `forgetting`)
 			if(cancelDup(ndecl,lu,todo[i][1])&&!forgets)
 				foreach(d;dependents) todo~=q(d,todo[i][1]);
 		}
@@ -3414,7 +3476,7 @@ abstract class Scope{
 		private SetX!Id seen;
 		private Q!(SymbolTable*,size_t)[] logs;
 		this(Scope sc,NestedScope[] scopes){
-			all=sc.handler.nerrors||!sc.restrictsToChanges()||!sc.sinceMergeLogged||scopes.any!(s=>s.parent !is sc||!s.logSinceNesting||!s.rnsymtab.isLogging||!s.dependencies.isLogging||s.nestChanges!=scopes[0].nestChanges||s.nestDepsChanges!=scopes[0].nestDepsChanges||s.nestRenamedDead);
+			all=sc.handler.failed||!sc.restrictsToChanges()||!sc.sinceMergeLogged||scopes.any!(s=>s.parent !is sc||!s.logSinceNesting||!s.rnsymtab.isLogging||!s.dependencies.isLogging||s.nestChanges!=scopes[0].nestChanges||s.nestDepsChanges!=scopes[0].nestDepsChanges||s.nestRenamedDead);
 			if(!all) foreach(s;scopes) watch(&s.rnsymtab,true);
 		}
 		void watch(SymbolTable* table,bool logged){ // (`logged`: also the changes so far)
@@ -3537,7 +3599,7 @@ abstract class Scope{
 		if(diverged.length)
 			scopes=scopes.filter!(sc=>!sc.diverges).array;
 		if(!scopes.length) return false;
-		static if(language==silq) bool unknownAfterMerge=scopes.length>1||!continued; // (the merged versions do not depend on each other: the merge of several branches, and of one branch after branches that diverge, unless the code after the conditional continues it, see below)
+		static if(language==silq) bool unknownAfterMerge=scopes.length>1||!continued&&!((sc){ auto bs=cast(BlockScope)sc; return bs&&bs.isDoWhileExit; })(scopes[0]); // (the merged versions do not depend on each other: the merge of several branches, and of one branch after branches that diverge, unless the code after the conditional continues it, see below; but the versions at the exit of a `do`-`while` loop do, e.g., `u` on `x` after `do { x:=H(x); u:=X(dup(x)); c+=1; } while c<3;`)
 		else bool unknownAfterMerge=scopes.length>1;
 		SetX!Id keptLost; // (kept values whose own dependency a branch lost, as a value that it depends on was consumed there)
 		bool keptContinuation(NestedScope sc,Declaration sym,ref Dependencies deps){ // (the merged version has the value of the version from before the conditional, as all branches keep it, see `BlockScope.keptValues`, e.g., `a` for `if k { if l { x:=(a,true); assert(false); } }`: the values that depend on the versions of the branches depend on it, unless the uncomputations of the values that depend on it report a consumption, see `keptLost`)
@@ -3548,7 +3610,7 @@ abstract class Scope{
 		}
 		auto unreachableMerge=inUnreachableCode(); // (the branches do not need to forget their variables)
 		auto keys=new MergeKeys(this,scopes);
-		auto numErrors=handler.nerrors;
+		auto numErrors=handler.errorsHere;
 		SetX!Declaration goneConstLocals; // (the types of the merged variables do not mention them)
 		SetX!Declaration goneLocals; // (the other classical locals of the branches that the merge does not keep, which unions keep in the types of the merged variables, as the `const` ones, see `packs`)
 		static Declaration originOf(Declaration d){
@@ -3588,6 +3650,15 @@ abstract class Scope{
 				}else if(scopes.all!((t){ auto td=t.rnsymtab.get(d.getId,null); return td&&!cast(DeadDecl)td; })) return; // (merged, as for `goneLocals`)
 				for(auto x=d;x;x=x.splitFrom) goneConstLocals.insert(x);
 			});
+		}
+		auto oldNames=symtab;
+		bool declaredBefore(Id name){ // (before the statement whose paths this merge joins, see `DeadMerge.declaredBefore`)
+			if(scopes.any!(sc=>sc.consumedOuter.any!(d=>d.name&&d.name.id==name))) return true;
+			for(Scope s=this;s&&!cast(TopScope)s;s=s.parentScope()) if(auto d=s is this?oldNames.get(name,null):s.symtab.get(name,null)){
+				auto dm=cast(DeadMerge)d;
+				return !dm||dm.declaredBefore; // (or by an earlier statement on some path, or in an earlier iteration of the analysis of a loop)
+			}
+			return false;
 		}
 		symtab=scopes[0].symtab.dup;
 		auto log=rnsymtab.changeLog,logged=logSinceNesting&&rnsymtab.isLogging&&scopes[0].logSinceNesting;
@@ -3634,6 +3705,7 @@ abstract class Scope{
 			dm.scope_=this;
 			dm.quantumControl=quantumControl;
 			dm.numBranches=scopes.length;
+			dm.declaredBefore=declaredBefore(sym.name.id);
 			dm.loc=sym.loc;
 			dm.setSemCompleted();
 			deadMerges[sym.name.id]=dm;
@@ -3982,7 +4054,7 @@ abstract class Scope{
 			auto vd=cast(VarDecl)sym;
 			if(vd&&vd.vtype&&vd.scope_ is this) vd.vtype=vd.vtype.substitute(mergeTypeSubst);
 		}
-		static if(language==silq) if(scopes.length==1&&!continued){ // (versions merged after branches that diverge do not depend on each other, as for merges of several branches: the backend uncomputes a value right after its last use, here its merge, which comes after the splits of the others, e.g., of `x` for `o:=dup(x)` in `if c { y:=x&o; forget(y); assert(false); } forget(o);`; not the versions that the code generator does not split, see `passesThrough`)
+		static if(language==silq) if(scopes.length==1&&unknownAfterMerge){ // (versions merged after branches that diverge do not depend on each other, as for merges of several branches: the backend uncomputes a value right after its last use, here its merge, which comes after the splits of the others, e.g., of `x` for `o:=dup(x)` in `if c { y:=x&o; forget(y); assert(false); } forget(o);`; not the versions that the code generator does not split, see `passesThrough`)
 			auto bs0=cast(BlockScope)scopes[0];
 			auto merged=producedOuter[numProducedOuter..$].filter!(m=>!(bs0&&passesThrough(bs0)&&m.getId in bs0.keptValues)).array;
 			foreach(m;merged) if(dependencyTracked(m)){
@@ -3997,7 +4069,7 @@ abstract class Scope{
 		}
 		SetX!Declaration forgotten; // (or not consumed, after an error)
 		DeadDecl[] consumedBeforeSplit;
-		if(handler.nerrors!=numErrors) keys.all=true;
+		if(handler.errorsHere!=numErrors) keys.all=true;
 		for(bool changed=true;changed;){ // (consumed in a branch when merging the dependencies of another variable, after it was merged, or when forgetting another variable)
 			changed=false;
 			keys.forEach(rnsymtab.dup,(Declaration sym){
@@ -4042,7 +4114,7 @@ abstract class Scope{
 				});
 			}
 		}
-		if(handler.nerrors!=numErrors) keys.all=true;
+		if(handler.errorsHere!=numErrors) keys.all=true;
 		if(!keys.all) foreach(id;deadMergeIds(keys,scopes,deadMerges)) keys.add([id]);
 		foreach(sc;scopes){
 			keys.forEach(sc.rnsymtab.dup,(Declaration sym){
@@ -4945,13 +5017,13 @@ abstract class Scope{
 		foreach(ref outer;loopScope.consumedOuter){
 			if(outer.isSemError()) continue;
 			assert(outer.scope_ is this);
+			if(outer.splitInto.any!(s=>s.isSemError())) continue; // (after an error, it can also be split into the scope of an earlier branch, which consumes it lazily)
 			assert(outer.splitInto.length==2,text(outer," ",outer.splitInto," ",outer.loc," ",outer.splitInto.map!(x=>x.loc)));
 			auto nonZeroIters=outer.splitInto[1];
 			auto zeroIters=outer.splitInto[0];
 			assert(nonZeroIters&&zeroIters);
 			assert(nonZeroIters.splitFrom is outer);
 			assert(zeroIters.splitFrom is outer);
-			if(nonZeroIters.isSemError()||zeroIters.isSemError()) continue;
 			assert(!nonZeroIters.scope_||nonZeroIters.scope_ is loopScope);
 			assert(!zeroIters.scope_||zeroIters.scope_ is forgetScope);
 			Declaration newOuter=null;
@@ -5202,7 +5274,7 @@ class NestedScope: Scope{
 		Dependency splitDependency(NestedScope sc,bool divergingPath=false){ // (without a known dependency in the enclosing scope, a branch keeps the one it has there: a sibling consumed something it depends on, see `checkBranchOrder`; a branch that already ended keeps the one it has at its end, as the enclosing scope continues another branch while merging; `divergingPath`: also another sibling, where the consumptions are on a path that does not reach the end of this scope, e.g., the path that skips a loop body that aborts or returns on every path, see `BlockScope.completesNoIteration`)
 			auto old=oldVersion(sc);
 			if(merged(sc)&&sc.dependencyTracked(old)) return sc.getDependency(old).dup;
-			if(!pdep.isTop||!LastUse.interleavable(sc)&&!divergingPath||!sc.dependencyTracked(old)) return pdep.dup;
+			if(!pdep.isTop||!LastUse.interleavable(sc)&&!divergingPath&&!sc.forking||!sc.dependencyTracked(old)) return pdep.dup;
 			auto own=sc.getDependency(old);
 			return own.isTop?pdep.dup:own.dup;
 		}
@@ -5212,18 +5284,22 @@ class NestedScope: Scope{
 			if(type){
 				auto old=oldVersion(this);
 				symtabRemove(odecl);
-				if(dependencyTracked(old)&&!splitForDivergingSibling&&!(splitForSibling&&getDependency(old).isTop)){
+				if(dependencyTracked(old)&&!forking&&!splitForDivergingSibling&&!(splitForSibling&&getDependency(old).isTop)){
 					// if(odecl !is ndecl) dependencies.replace(odecl,ndecl); // reverse-inherit dependencies through split
 					auto prevConsumingUse=consumingUse;
 					consumingUse=use;
 					scope(exit) consumingUse=prevConsumingUse;
-					pushDependencies(old,true,splitting?null:use,false,onDivergingPath,onDivergingPath); // (on a path that diverges in a nested scope, only the versions that it makes unavailable there: the split keeps the dependencies on its version, as for `splitForDivergingSibling`)
+					pushDependencies(old,true,use,false,onDivergingPath,onDivergingPath); // (on a path that diverges in a nested scope, only the versions that it makes unavailable there: the split keeps the dependencies on its version, as for `splitForDivergingSibling`)
 				}
 				// TODO: backtrace forgets and last usages
 				if(auto added=addVariable(ndecl,type,true)){
 					if(ndecl.isSemError()) added.setSemForceError();
 					result=added;
-					assert(ndecl.scope_ is parent&&result.scope_ is this,text(ndecl));
+					assert(result.scope_ is this,text(ndecl));
+					if(ndecl.scope_ !is parent){ // (error recovery: the enclosing scope does not have it any more, e.g., `t` in the body of a `with` statement whose transformation reads it, after a branch consumed it)
+						assert(handler.nerrors||handler.failed,text(ndecl));
+						result.setSemForceError();
+					}
 					splitVar(ndecl,result);
 					static if(language==silq) splitControlDependency(result);
 					retypeDeclaration(result,(Declaration m)=>getSplit(m));
@@ -5320,7 +5396,7 @@ class NestedScope: Scope{
 			auto old=oldVersion(this);
 			symtabRemove(odecl);
 			if(dependencyTracked(old))
-				pushDependencies(old,true,splitting?null:use,false,onDivergingPath);
+				pushDependencies(old,true,use,false,onDivergingPath);
 			if(old !is result)
 				replaceDecl(old,result);
 			return result;

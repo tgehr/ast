@@ -32,7 +32,13 @@ abstract class ErrorHandler{
 	//string code;
 	int nerrors=0;
 	int suppress=0; // TODO: can we avoid this?
-	int nsuppressed=0; // (the errors that `suppress` did not report)
+	private int[] nerrorsAt; // (the errors at each level of `suppress`)
+	final int errorsHere(){ return suppress<nerrorsAt.length?nerrorsAt[suppress]:0; } // (at the current level of `suppress`, to detect new ones: not those of attempts within the current one)
+	final bool failed(){ return suppress?!!errorsHere():!!nerrors; } // (at the current level of `suppress`)
+	final void attempt(){ // (the errors until the corresponding `suppress--;` are not reported)
+		suppress++;
+		if(suppress<nerrorsAt.length) nerrorsAt[suppress]=0;
+	}
 	private int tabsize=8;
 
 	void report(ErrorType ty, lazy string msg, Location loc) {
@@ -43,7 +49,8 @@ abstract class ErrorHandler{
 	}
 
 	final void error(lazy string msg, Location loc) {
-		if(suppress) nsuppressed++;
+		if(nerrorsAt.length<=suppress) nerrorsAt.length=suppress+1;
+		nerrorsAt[suppress]++;
 		return report(ErrorType.error, msg, loc);
 	}
 	final void run_error(lazy string msg, Location loc) {

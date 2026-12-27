@@ -202,6 +202,7 @@ final class LastUse{
 		consumption,
 		capture,
 		marker, // (of a nesting in the list of the last uses, see `LastUses.Batch`)
+		temporary, // (the uncomputation of an expression in a `const` position, `parent`, see `LastUses.temporary`)
 	}
 	Kind kind; // TODO: sum type?
 	bool discarded=false; // (from an analysis that was discarded, see `restoreSnapshot`)
@@ -436,6 +437,12 @@ final class LastUse{
 		auto c=x.canonicalSource;
 		return c !is x&&x.mergedFrom.all!(m=>m.canonicalSource is c);
 	}
+	private static bool leavesDoWhile(Declaration x){ // (the version after a `do`-`while` loop, which has the value of the one at the end of the last iteration)
+		static if(language==silq){
+			auto bs=x.mergedFrom.length==1?cast(BlockScope)x.mergedFrom[0].scope_:null;
+			return bs&&bs.isDoWhileExit;
+		}else return false;
+	}
 	private static Declaration sourceVersion(Declaration x,bool continued){ // (`continued`: also the version of the branch that the code after a nested conditional whose other branch returns continues, and a version of a branch of a nested conditional whose branches all keep it, see `continuedMerge`)
 		return x.splitFrom?x.splitFrom:continued&&continuedMerge(x)?x.mergedFrom[0]:null;
 	}
@@ -638,7 +645,7 @@ final class LastUse{
 	static bool readsSplitAtDefinition(Scope scope_,Declaration decl,Declaration d,ref Dependency forgetDep,bool continued=false,scope bool delegate(Declaration) inContinuation=null){ // (whether the definition of `d` in `scope_` reads a version of `decl` in it, and depends on it only that way; `continued`: see `outerVersion`; `inContinuation`: also the versions of the code after the conditional that continues `scope_`)
 		bool version_(Declaration x,Declaration y){
 			static bool derived(Declaration x,Declaration y,bool continued){
-				for(;x;x=sourceVersion(x,continued)) if(x is y) return true;
+				for(;x;x=sourceVersion(x,continued||leavesDoWhile(x))) if(x is y) return true;
 				return false;
 			}
 			return derived(x,y,continued)||derived(y,x,continued);
@@ -931,6 +938,7 @@ final class LastUse{
 				}
 			}
 			if(lu is this||lu.discarded||before(lu)||goneBefore(lu)) continue;
+			if(lu.kind==Kind.temporary&&lu.time<consumption.consumedAt) continue; // (uncomputed before the consumption, e.g., in a loop body that consumes the variable afterwards)
 			if(splitFrom&&!fromBranch&&lu.kind==Kind.synthesizedForget&&lu.time<consumption.consumedAt) continue; // (forgotten before the consumption, e.g., in a block whose lazy splits come before it: the walk starts at them)
 			if(lu.walkMark!=mark){
 				root.walkUndo~=q(lu,lu.walkMark);
@@ -974,6 +982,7 @@ final class LastUse{
 				else lu.dep.replace(decl,ccont);
 				lu.scope_.lastUses.noteMentions(lu,lu.dep);
 				if(lu.dep.isTop&&lu.prevImplicitDup&&lu.use) cancelAtMerge(lu,prior);
+				if(lu.dep.isTop&&lu.kind==Kind.temporary) lu.reportUncomputable();
 			}
 			//imported!"util.io".writeln("REPLACED: ",lu," ",decl," ",cdep);
 			if(lu.kind.among(Kind.consumption,Kind.synthesizedForget)||lu.use&&lu.use.implicitDup){
@@ -1034,6 +1043,13 @@ final class LastUse{
 		static if(language==silq) if(outOfScope.length&&isBranch(scope_)) continueAfterBranches(outOfScope);
 	}
 
+	private void reportUncomputable(){ // (a temporary whose dependency is unknown)
+		if(scope_.inUnreachableCode()||dep.lostByError()) return;
+		foreach(e;parent.subexpressions) if(e.isSemError()) return; // (reported, e.g., for `X(s)` in `X(s)&c`)
+		import ast.semantic_:nonLiftedError;
+		nonLiftedError(parent,scope_,dep);
+	}
+
 	private void reportUnforgettable(){ // (a forget whose dependency is unknown)
 		if(scope_&&scope_.inUnreachableCode()) return; // (it does not run, see `Scope.inUnreachableCode`)
 		if(dep.lostByError()){
@@ -1076,6 +1092,9 @@ final class LastUse{
 		if(nconstBlock) scope_.noteDependencyResolved(dep);
 		static if(language==silq)
 			if(nconstBlock&&consumedComponent&&(use&&use.scope_&&use.scope_.isNestedIn(scope_)?use.scope_:scope_).componentConstBlocksAllow(decl,consumedComponent,use.loc)) // (where the component is consumed, as in `Scope.consume`)
+				nconstBlock=null;
+		static if(language==silq)
+			if(nconstBlock&&!consumedComponent&&use&&use.loopArgument&&(use.scope_&&use.scope_.isNestedIn(scope_)?use.scope_:scope_).componentConstBlocksOnly(decl)) // (as in `Scope.checkConsumable`, e.g., `m` for `while j<2 { j+=1; m[1]:=X(m[1]); p[1]:=X(p[1]); }` within `if m[0] { … }`, when the consumption of `p` updates the last uses)
 				nconstBlock=null;
 		if(nconstBlock&&dep.isTop){
 			if(!use){
@@ -1243,6 +1262,12 @@ final class LastUse{
 		return true;
 	}
 
+	private bool dropsClassicalVersion(){ // (a classical version in a branch that merges with a quantum version: it needs no uncomputation, and the branch can drop it at its end, e.g., `d` for `if c { d=dup(a); } else { t:=dup(d); }` after `d:=0:!𝔹;`)
+		import ast.semantic_:typeForDecl;
+		if(!cast(BlockScope)scope_||decl.scope_ !is scope_||!decl.mergedInto) return false;
+		auto type=typeForDecl(decl),merged=typeForDecl(decl.mergedInto);
+		return type&&type.isClassical()&&merged&&!merged.isClassical();
+	}
 	Forgettability getForgettability(bool forceConsumed,ReturnExp earlyReturn=null,bool enclosing=false){
 		import ast.semantic_:typeConstBlocked;
 		if(typeConstBlocked(decl,scope_)) return Forgettability.none;
@@ -1253,7 +1278,8 @@ final class LastUse{
 		final switch(kind)with(Kind){
 			case definition:
 				goto case constUse;
-			case constPinned:
+			case constPinned: // (e.g., by the capture of a local function)
+				static if(language==silq) if(dropsClassicalVersion()) return Forgettability.forgettable;
 				return Forgettability.none;
 			case lazySplitSink:
 				return Forgettability.none;
@@ -1298,12 +1324,13 @@ final class LastUse{
 					return Forgettability.forgettable;
 				}
 				if(parent&&!parent.type&&parent.isSemError()&&!decl.isSemError()) return Forgettability.forgettable; // (error recovery: an erroneous expression that ends the `const` block, e.g., the condition `tqx(w)`, see `forget`)
+				static if(language==silq) if(dropsClassicalVersion()) return Forgettability.forgettable;
 				return Forgettability.none;
 			case consumption:
 				return Forgettability.none;
 			case capture:
 				return Forgettability.none; // TODO
-			case marker:
+			case marker,temporary:
 				assert(0);
 		}
 	}
@@ -1326,7 +1353,7 @@ final class LastUse{
 				return false; // (not handled by `forget`)
 			case capture:
 				return false; // TODO?
-			case marker:
+			case marker,temporary:
 				assert(0);
 		}
 	}
@@ -1351,7 +1378,7 @@ final class LastUse{
 				return true;
 			case capture:
 				return false;
-			case marker:
+			case marker,temporary:
 				assert(0);
 		}
 	}
@@ -1372,7 +1399,8 @@ final class LastUse{
 			case definition:
 				goto case constUse;
 			case constPinned:
-				assert(0);
+				assert(dropsClassicalVersion());
+				goto case constUse;
 			case lazySplitSink:
 				assert(0); // always forwarded
 			case lazySplit:
@@ -1420,7 +1448,7 @@ final class LastUse{
 					auto cdecl=versionIn(decl,nestedScopes[i]);
 					//imported!"util.io".writeln("MERGED FROM: ",nsc.lastUses.here(cdecl)," ",decl.mergedFrom," ",nsc.lastUses.lastUses," ",nsc.lastUses.here(decl));
 					auto forgettable=nsc.lastUses.canForget(cdecl,false,false);
-					assert(forgettable||nsc.handler.nerrors||scope_.inUnreachableCode()); // (error recovery: the versions of a merge of branches with errors, e.g., one whose implicit `dup` in a branch the consumption of the merged version cancels, see `consume`, after the branch failed to consume another variable; also a merge in code that never runs, whose branches need not forget their variables, see `Scope.merge`)
+					assert(forgettable||nsc.handler.failed||scope_.inUnreachableCode()); // (error recovery: the versions of a merge of branches with errors, e.g., one whose implicit `dup` in a branch the consumption of the merged version cancels, see `consume`, after the branch failed to consume another variable; also a merge in code that never runs, whose branches need not forget their variables, see `Scope.merge`)
 					auto declBefore=decl;
 					if(!use){
 						if(auto lu=nsc.lastUses.get(cdecl,true))
@@ -1453,6 +1481,12 @@ final class LastUse{
 					isForget=true;
 					break;
 				}
+				static if(language==silq) if((kind==Kind.constPinned||!canAddForget(parent))&&dropsClassicalVersion()){
+					(cast(BlockScope)scope_).forgottenVars~=decl;
+					use=null;
+					isForget=true;
+					break;
+				}
 				assert(canAddForget(parent));
 				use=addForget(parent,decl,scope_);
 				assert(!!use);
@@ -1464,7 +1498,7 @@ final class LastUse{
 			case capture:
 				assert(0); // TODO
 				break;
-			case marker:
+			case marker,temporary:
 				assert(0);
 		}
 		consume(isForget);
@@ -1489,7 +1523,7 @@ final class LastUse{
 		if(splitFrom) return false;
 		if(dropped()) return false;
 		final switch(kind)with(Kind){
-			case definition,lazySplitSink,lazySplit,marker:
+			case definition,lazySplitSink,lazySplit,marker,temporary:
 				return false;
 			case lazyMerge:
 				return canCancelImplicitDupMerge(decl,nestedScopes);
@@ -1509,6 +1543,11 @@ final class LastUse{
 				return false; // TODO
 		}
 		return true;
+	}
+	bool cancelsInMerge(){ // (of a `const` use after a conditional in the same expression: whether a branch consumed the variable with an implicit `dup`, or it cannot be forgotten after the expression, e.g., not for `t` in `s:=!(a&&t);` after `y:=X(t);`, which is forgotten after that statement)
+		if(!constConsume||!constConsume.canCancelImplicitDup()) return false;
+		if(constConsume.kind!=Kind.lazyMerge||canCancelImplicitDupMerge(constConsume.decl,constConsume.nestedScopes,false)) return true;
+		return !((prevImplicitDup||isConstLocal(decl))&&canForget(false));
 	}
 	bool dropped(){ // (the last use of a version that a scope that diverges drops at its end, e.g., at an abort, so that no forget follows it on its path: the dependency is not needed there, e.g., `e` in `x:=(a,e)` for `v0:=dup(a); e:=v0; if k { if l { x:=(a,e); assert(false); } } return (a,e);`, see `Scope.closeUnreachable`)
 		if(forwardTo||!decl||!decl.scope_) return false;
@@ -1547,7 +1586,7 @@ final class LastUse{
 		if(splitFrom) return false;
 		if(auto merge=mergedLazily()) return merge.cancelImplicitDup(); // (consumed after the merge, e.g., when the walk of a later consumption loses its dependency: the merge is cancelled, so that the other branches forget their versions; also the merges of enclosing conditionals)
 		final switch(kind)with(Kind){
-			case definition,lazySplitSink,lazySplit,marker:
+			case definition,lazySplitSink,lazySplit,marker,temporary:
 				return assert(0);
 			case lazyMerge:
 				bool ok=true;
@@ -1605,7 +1644,7 @@ final class LastUse{
 				if(isBranchSplit()) updateDependenciesOnConsumption(); // (as for a consumption recorded in this branch)
 				return ok;
 			case constUse:
-				if(constConsume&&constConsume.canCancelImplicitDup()){
+				if(cancelsInMerge()){
 					constConsume.cancelImplicitDup();
 					markConsumed(use,false);
 					return true;
@@ -1625,6 +1664,7 @@ final class LastUse{
 	void replaceDecl(Declaration splitFrom,Declaration splitInto){
 		//imported!"util.io".writeln("REPLACING: ",this," ",splitFrom," ",splitInto);
 		if(forwardTo) forwardTo.replaceDecl(splitFrom,splitInto);
+		if(constConsume) constConsume.replaceDecl(splitFrom,splitInto); // (the merge before a `const` use, which is not in the table, e.g., of `v` for `with { } do { if v { t:=v; forget(t=v); } } return x;` after `v:=dup(x);`, see `cancelImplicitDup`)
 		if(decl is splitFrom) decl=splitInto;
 		if(splitFrom in dep.dependencies) dep.replace(splitFrom,splitInto);
 		if(splitFrom in depAtSplit.dependencies) depAtSplit.replace(splitFrom,splitInto);
@@ -1735,7 +1775,7 @@ struct LastUses{
 	}
 	private static bool deferNesting(Scope sc){ // (the variables that a nesting does not use have no observable last uses in it, only those of the nestings of blocks of functions that analyze without errors, see `prepareNesting`)
 		static if(language==silq) if(sc.getWithTransTrial()) return false;
-		return cast(BlockScope)sc&&!sc.handler.nerrors&&sc.restrictsToChanges();
+		return cast(BlockScope)sc&&!sc.handler.failed&&sc.restrictsToChanges();
 	}
 	@property size_t numEntries(){ return lastUses.length; }
 	@property MapX!(Declaration,LastUse) entries(){ return lastUses; } // (those that exist, see `here`)
@@ -1806,6 +1846,29 @@ struct LastUses{
 			if(at.next) at.next.prev=lu;
 			at.next=lu;
 			if(lastLastUse is at) lastLastUse=lu;
+		}
+	}
+	private LastUse[] temporaries; // (those that depend on variables that may still be forgotten before them, see `temporary`)
+	private size_t numTemporariesAtPrune;
+	void temporary(Expression expr,Dependency dep,Scope sc)in{
+		assert(!dep.isTop);
+	}do{ // (an expression in a `const` position is uncomputed here, at the end of its statement, e.g., `X(s)` for `q⊕=X(s);`: a variable that is forgotten before is replaced by what it depends on, which has to be available here, e.g., not if `s:=dup(t);` follows `t:=q⊕1;` and neither `s` nor `t` is used after the statement)
+		if(!dep.dependencies.length) return;
+		auto lu=new LastUse(LastUse.Kind.temporary,sc,null,null,expr);
+		lu.time=lu.consumedAt=tick();
+		lu.index=numAdded++;
+		lu.dep=dep.dup;
+		noteMentions(lu,lu.dep);
+		if(lastLastUse) lastLastUse.append(lu);
+		lastLastUse=lu;
+		temporaries~=lu;
+		if(temporaries.length>2*numTemporariesAtPrune+16){
+			bool forgettable(LastUse x){
+				foreach(d;x.dep.dependencies) if(auto last=target(get(d,false))) if(!last.isConsumption()&&last.time<x.time) return true;
+				return false;
+			}
+			temporaries=temporaries.filter!(x=>!x.discarded&&forgettable(x)).array;
+			numTemporariesAtPrune=temporaries.length;
 		}
 	}
 	LastUse nestingPoint;
@@ -1945,6 +2008,7 @@ struct LastUses{
 			if(!lu) return; // TODO: ok?
 			while(lu.forwardTo) lu=lu.forwardTo;
 			if(lu.kind==LastUse.Kind.consumption) return;
+			if((r.parent.handler.nerrors||r.parent.handler.failed)&&!hasSplitSource(d,r.parent)) return; // (error recovery: e.g., after the error for a use of `t` that the transformation of a `with` statement consumed)
 			//imported!"util.io".writeln("SPLITTING: ",d," ",d.mergedFrom," ",d.splitInto);
 			r.lastUses.lazySplit(d,r,b);
 		}
@@ -2122,6 +2186,11 @@ struct LastUses{
 		if(auto p=lu.forwardTo) while(p.forwardTo&&p.forwardTo.kind==LastUse.Kind.constPinned&&p.forwardTo.forwardTo) // (behind the pinned one, the pinned sinks before it stand for the same last use, e.g., where a condition reads a `const` variable)
 			p.forwardTo=p.forwardTo.forwardTo;
 		add(lu,null,batch,deferred);
+	}
+	private bool hasSplitSource(Declaration decl,Scope parent){ // (see `LastUse.getSplitFrom`)
+		auto source=parent.getSplit(decl);
+		while(source.splitFrom&&source.splitFrom.scope_.isNestedIn(parent)) source=source.splitFrom;
+		return !!here(source);
 	}
 	private void lazySplit(Declaration decl,NestedScope sc,Batch batch,bool deferred=false,LastUse from=null)in{
 		assert(decl.scope_&&sc);
@@ -2351,6 +2420,7 @@ struct LastUses{
 		foreach(d,lus;src.retired)
 			if(auto nd=mapDecl(d)) foreach(lu;lus) if(auto r=remap(lu)) retired[nd]~=r;
 		lastLastUse=remap(src.lastLastUse);
+		temporaries=src.temporaries.map!remap.array;
 		numAdded=src.numAdded;
 		clock=src.clock;
 	}
@@ -2418,7 +2488,7 @@ struct LastUses{
 	}
 	bool cancelImplicitDup(Declaration decl){
 		if(auto lastUse=here(decl))
-			return lastUse.cancelImplicitDup();
+			return !lastUse.isConsumption()&&lastUse.cancelImplicitDup(); // (consumed already, e.g., `t` in `g(X(t),a)` for `if X(t) { a:=g(X(t),a); }` after `t:=dup(a);`, where the condition consumes it: reported)
 		return false;
 	}
 	bool unusedSplitOfImplicitDup(Declaration decl){ // (a version that the branch does not use, whose value an implicit `dup` before the split keeps, e.g., `b` for `t:=measure(b); if c { } else { return a; }`)
@@ -2447,6 +2517,7 @@ struct LastUses{
 		foreach(lus;retired)
 			foreach(lu;lus)
 				lu.replaceDecl(splitFrom,splitInto);
+		foreach(lu;temporaries) lu.replaceDecl(splitFrom,splitInto);
 	}
 
 	void merge(bool isLoop,Scope parent,scope NestedScope[] nestedScopes,Declaration[] candidates=null,bool all=true){ // (`candidates`: unless `all`, the variables of `parent` whose merges may not be trivial, in the order of its table)
@@ -2479,6 +2550,7 @@ struct LastUses{
 		foreach(_,lus;retired)
 			foreach(lu;lus)
 				if(lu) substitute(lu);
+		foreach(lu;temporaries) substitute(lu);
 	}
 	MapX!(Declaration,LastUse) getSnapshot(Scope sc){
 		MapX!(Declaration,LastUse) nlastUses;

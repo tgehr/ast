@@ -2743,6 +2743,15 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 			if(!args.preserveSemantic&&!args.preserveMeanings&&isSemEvaluated()&&type==ℕt(true)) return new NSubExp(e1.copy(args),e2.copy(args)); // (in a type, e.g., `𝔹^(n-1)` in the branch of `if n≠0` for the parameter of the function of a loop there, which does not know the facts that make the difference a natural number)
 			return new BinaryExp!op(e1.copy(args),e2.copy(args));
 		}
+		else static if(language==silq&&op==Tok!"-←") override Expression copyImpl(CopyArgs args){
+			bool natural(){ // (e.g., `k` after `k-=1` in `while k>0 { k-=1; … }`, also for a copy where the facts that show it are not known, e.g., in the reversal of the loop)
+				if(replacements.length!=1) return false;
+				auto vd=cast(VarDecl)replacements[0].new_;
+				return vd&&vd.vtype&&vd.vtype==ℕt(true);
+			}
+			if(!args.preserveSemantic&&!args.preserveMeanings&&isSemCompleted()&&natural()) return new NSubAssignExp(e1.copy(args),e2.copy(args));
+			return new BinaryExp!op(e1.copy(args),e2.copy(args));
+		}
 		else override BinaryExp!op copyImpl(CopyArgs args){
 			auto r=new BinaryExp!op(e1.copy(args),e2.copy(args));
 			static if(op==Tok!":="||op==Tok!"←"){
@@ -3133,7 +3142,9 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	}
 
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
-		auto be=cast(BinaryExp!op)rhs;
+		static if(language==silq&&(op==Tok!"-←"||op==Tok!"sub←")) // (a copy of `r-=1` can be `r sub=1`, see `copyImpl`, e.g., in the type `𝔹^(let{ r:=n+1; r-=1; } in r)` of a parameter of the function of a loop)
+			auto be=cast(BinaryExp!(Tok!"-←"))rhs?cast(ABinaryExp)rhs:cast(BinaryExp!(Tok!"sub←"))rhs?cast(ABinaryExp)rhs:null;
+		else auto be=cast(BinaryExp!op)rhs;
 		return be && isEqual(e1,be.e1,&ctx)&&isEqual(e2,be.e2,&ctx);
 	}
 	// semantic information
@@ -4899,10 +4910,12 @@ class ForgetExp: Expression{
 		auto v=val;
 		if(convertedValue&&!args.preserveSemantic) if(auto tae=cast(TypeAnnotationExp)v) v=tae.e; // (the analysis of the copy converts the value again, to the type of the variable that it forgets there, whose witnesses can differ, see `ast.semantic_.expressionSemanticImpl`)
 		auto r=new ForgetExp(var.copy(args),v?v.copy(args):null);
+		static if(language==silq) r.failures=failures;
 		r.written=written;
 		if(args.preserveSemantic) r.convertedValue=convertedValue;
 		return r;
 	}
+	static if(language==silq) Q!(Id,string,Location)[] failures; // (of the variables of a forget without a value whose values the reversal cannot recompute: the reasons and where they are, see `ast.reverse.ForgetResolution`)
 	override string toString(){ return _brk("forget("~var.toString()~(val?"="~val.toString():"")~")"); }
 
 	override Expression evalImpl(){

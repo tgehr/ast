@@ -700,6 +700,8 @@ class FunctionDef: FixedPointDeclaration{
 	static if(language==silq) bool separateInputs=false; // (of a function that the reversal at run time defines: each input is a parameter of its own, which the type of the last parameter mentions, see `ast.reverse.reverseFunction`)
 	static if(language==silq) bool[] reversedInputs; // (of a function in `reversedFor`: the parameters of the original function that it takes as inputs)
 	FunctionDef classicalSlice=null; // (see `ast.reverse.classicalSlice`; the function itself if there is none)
+	static if(language==silq) FunctionDef componentParameters=null; // (the version of a function whose single parameter is a tuple which takes its components as parameters, for reversed calls that know it as such a function, see `ast.reverse.constForReversedCall`; the function itself if there is none)
+	static if(language==silq) FunctionDef separatedParameters=null; // (see `ast.reverse.SeparatedParameters`; the function itself if there is none)
 	bool isMain=false;
 }
 
@@ -886,6 +888,7 @@ abstract class DeadDecl: Declaration{
 	bool reportUndefinedIdentifier(Identifier id,Scope sc){ return false; }
 	bool reportRedefinition(Declaration decl,Scope sc){ return false; }
 	bool consumedByError(){ return false; } // (by an erroneous use, after which the uses of the variable are erroneous, see `ConsumedDecl.reportUndefinedIdentifier`)
+	bool wasAvailable(){ return true; } // (on every path, before something consumed it, see `ast.semantic_.undefinedIdentifierError`)
 	abstract void explain(string kind,Scope sc);
 }
 
@@ -1068,7 +1071,34 @@ class IllegalConsumedDecl: ConsumedDecl{
 class DeadMerge: DeadDecl{
 	bool quantumControl;
 	size_t numBranches=2;
+	bool declaredBefore=true; // (before the statement whose paths are merged)
 	Declaration goneMention; // (a `const` local of a branch that the type mentions)
+	private Declaration localDeclaration(out string where){ // (of a variable that only the statement declares, on some path or in a loop, whose name is `where`, e.g., `x` for `for i in 0..3 { x:=i; }`, or `null`)
+		import ast.scope_:BlockScope;
+		if(declaredBefore||!mergedFrom.length) return null;
+		foreach(d;mergedFrom) if(auto dm=cast(DeadMerge)d) if(auto r=dm.localDeclaration(where)) if(where) return r; // (e.g., of an earlier iteration)
+		Declaration decl=mergedFrom[0];
+		if(cast(LoopForgottenDecl)decl) return null; // (it explains itself)
+		if(auto cd=cast(ConsumedDecl)decl) if(cd.use.meaning) decl=cd.use.meaning;
+		while(decl.splitFrom) decl=decl.splitFrom;
+		for(auto s=decl.scope_;s&&s !is scope_;s=s.parentScope()) if(auto bs=cast(BlockScope)s){
+			if(bs.isLoopBody) where="loop";
+			else static if(language==silq) if(bs.isWithTransformation) where="transformation of a `with` statement";
+		}
+		return where||mergedFrom.length<numBranches?decl:null;
+	}
+	override bool wasAvailable(){
+		string where;
+		return declaredBefore||!localDeclaration(where)&&mergedFrom.all!(d=>!!cast(DeadDecl)d);
+	}
+	private bool explainLocal(Scope sc){
+		import std.format:format;
+		string where;
+		auto decl=localDeclaration(where);
+		if(!decl||!where&&mergedFrom.length!=1) return false;
+		sc.note(where?format("`%s` is declared within the %s, so it is not available after it",decl.getName,where):"declared on only one path",decl.loc);
+		return true;
+	}
 	this(Identifier name){
 		super(name);
 	}
@@ -1114,6 +1144,7 @@ class DeadMerge: DeadDecl{
 		import std.format:format;
 		import ast.semantic_:typeForDecl;
 		assert(mergedFrom.length!=0);
+		if(explainLocal(sc)) return;
 		auto deadDecls=mergedFrom.map!(d=>cast(DeadDecl)d).filter!(d=>!!d).array;
 		if(deadDecls.length){
 			DeadDecl[] explained;

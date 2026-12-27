@@ -754,6 +754,13 @@ Expression splitLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 							info.consumed.insert(n);
 						});
 					}
+					static if(language==silq) foreach(r;ae.replacements) if(r.new_&&r.new_.name) // (as for an assignment to a single variable, the previous version is needed also if it is classical, e.g., of `x` for `x=0; (x,y)=(dup(a),dup(b));`)
+						visitStm(ae.e1,(Expression y){
+							auto id=cast(Identifier)y;
+							if(!id||id.constLookup||varName(id)!=r.new_.name.id) return;
+							info.uses.insert(vname(id));
+							info.nonConst.insert(vname(id));
+						});
 				}
 			}else if(auto ce=cast(CallExp)x){
 				if(auto ft=cast(FunTy)ce.e.type)
@@ -2930,6 +2937,7 @@ private final class SliceNode{
 	// the atom, the condition, the loop header or the `with` transformation reads `uses` and `cuses`, defines `defs` and
 	// `cdefs` (`strong` and `cstrong`: without reading them), and consumes `consumed` (`pconsumed`: partially)
 	SetX!Id uses,defs,strong,consumed,pconsumed; // (quantum values and functions: they are recomputed)
+	static if(language==silq) SetX!Id replacedOnly; // (those among `uses` whose values an assignment only forgets, e.g., `t` for `t=dup(b);`)
 	SetX!Id cuses,cdefs,cstrong,cfresh; // (other classical values: they are logged; `cfresh`: defined by `:=`)
 	SetX!Id released; // (variables among `cuses` that the atom consumes: the loop defines them again after it, e.g., `k` for `xs~=[k];` before `k:=0;`)
 	SetX!Id writtenBack; // (classical values that the inverse of a `with` transformation writes back, e.g., `k` for `with { c:=k; } do { c:=X(c); }`, which are among `cdefs`)
@@ -3070,7 +3078,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			classExits[c]~=decl.name.id;
 		}
 		if(!liftedNames.length&&!exitLifted.length) return null;
-		if(redefinedExits.length&&!liftedNames.length){ // (the lowering of the loop computes the other ones again after the loop as well, see `liftedExitDefinitions`, e.g., `x` for `x:=vector(n,0:𝔹); def g()qfree⇒dup(x);` after `n:=k+m;`, which loop slicing would compute again after the loop instead)
+		if(!liftedNames.length){ // (the lowering of the loop computes them again after the loop, see `liftedExitDefinitions`, with the dependencies that they have in the body, e.g., `t` and `u` for `do{ t:=dup(b); a⊕=1; u:=a==t; k+=1; }while k<2; b⊕=u;`, or `x` for `x:=vector(n,0:𝔹); def g()qfree⇒dup(x);` after `n:=k+m;`)
 			bool allReplayed=true;
 			foreach(v;exitLifted) if(v !in replayed) allReplayed=false;
 			if(allReplayed) return null;
@@ -3187,6 +3195,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	}
 	foreach(x;loop.bdy.subexpressions) if(auto ite=cast(IteExp)x) foreach(b;[ite.then,ite.othw]) if(b&&b.blscope_) foreach(m;b.blscope_.mergedVars)
 		if(auto type=m.mergedInto?typeForDecl(m.mergedInto):null) if(!type.isClassical()) promote(m);
+	foreach(x;loop.bdy.subexpressions) if(auto id=cast(Identifier)x) for(auto d=id.meaning;d;d=d.promotedFrom?d.promotedFrom:d.splitFrom) if(d.promotedFrom) promote(d.promotedFrom); // (also those that a replacement of a component makes quantum, e.g., of `w` in `w:=[1,0]:!𝔹^2; w[q]:=X(w[q]);`)
 	bool isPromoted(Declaration d){ return d&&(d in promoted||d.canonicalSource in promoted); }
 	bool recomputedAs(Identifier id,Expression type){ // (quantum values, functions and types are recomputed, other classical values are logged)
 		if(cast(FunctionDef)id.meaning||!type) return true;
@@ -3316,6 +3325,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			return rec(id.meaning);
 		}
 		foreach(id;assigned) if(isVar(id)&&newlyLogged(id)) fresh.insert(varName(id));
+		static if(language==silq) SetX!Id read; // (names among `n.uses` whose values the statement reads)
 		static if(language==silq) SetX!Identifier inferred; // (the witnesses in inferred arguments, which the copies infer again, see `mentionsUnions`)
 		visitStmSkip(s,(Expression x){
 			if(x in extSet){
@@ -3355,6 +3365,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					return true;
 				}
 				n.uses.insert(name);
+				static if(language==silq) read.insert(name);
 				if(id.type&&!id.type.isClassical()&&!cast(FunctionDef)id.meaning) if(name !in invariantDecl) invariantDecl[name]=id.meaning;
 				if(id in partial) n.defs.insert(name);
 				else if(consumes(id)){
@@ -3382,6 +3393,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			return true;
 		});
+		static if(language==silq) if(cast(AssignExp)s) foreach(u;n.uses) if(u in n.strong&&u !in read) n.replacedOnly.insert(u);
 		visitStm(s,(Expression x){ // (the components of an annotation are the analyzed type, but copies refer to the type variables that it mentions)
 			if(auto tae=cast(TypeAnnotationExp)x) if(tae.t&&tae.t !is tae.type) visitStm(tae.t,(Expression y){
 				if(auto id=cast(Identifier)y) if(isVar(id)&&!hiddenAtLoop(id)&&id.type&&(isTypeTy(id.type)||isQNumeric(id.type))) n.uses.insert(varName(id));
@@ -3601,6 +3613,12 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		analyze(cnode,loop.cond);
 		if(cnode.consumed.length||cnode.pconsumed.length) return null; // (the recomputation does not evaluate the condition)
 	}
+	bool definesCarried(SliceNode n,Id d){ // (a carried classical variable that an assignment defines without reading it, e.g., `k` for `(x,k):=p;`: the recomputation defines another variable instead, as it reads the values of `k` from the logs)
+		auto de=cast(DefineExp)n.e;
+		if(!de||de.isSwap||n.comps.length||d !in carriedNames||d !in n.cfresh||d in n.cuses) return false;
+		auto tpl=cast(TupleExp)de.e1;
+		return tpl&&tpl.e.any!((x){ auto id=cast(Identifier)x; return id&&varName(id)==d; });
+	}
 	// classical values that the recomputation can read directly (the others are logged or, in quantum regions, recomputed)
 	bool available(Id u){
 		static if(is(T==ForExp)) if(u==mainVar) return true;
@@ -3691,6 +3709,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		bool[] evaluated; // (conditions that the recomputation evaluates again, see `evaluatesAgain`)
 		SetX!Id[] liveBefore; // (the recomputed values that it needs before the conditionals)
 		SetX!Id[] availAfter; // (the values that the recomputation has after the conditionals, see `planMergedReads`)
+		static if(language==silq) SetX!Id[] redefined; // (variables that assignments change whose previous values the recomputation has forgotten before, where it omits an earlier assignment, e.g., `x` at `x=1` for `x=0; x=1;`)
 	}
 	Slice S;
 	bool fwdFailed=false;
@@ -3731,7 +3750,10 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				auto r=dupL(live);
 				foreach(d;n.strong) r.q.remove(d);
 				foreach(d;n.cstrong) r.c.remove(d);
-				foreach(u;n.uses) r.q.insert(u);
+				foreach(u;n.uses){
+					static if(language==silq) if(u in n.replacedOnly) continue; // (an earlier assignment only has to forget the value before it, see `fwdNode`)
+					r.q.insert(u);
+				}
 				if(n.inR) foreach(u;n.cuses) if(!available(u)) r.c.insert(u);
 				return r;
 			}
@@ -3872,6 +3894,19 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					return avail;
 				}
 				dispose(n.xconsumed);
+				static if(language==silq){ if(auto ae=cast(AssignExp)n.e){
+					foreach(d;n.strong) if(d !in avail) S.redefined[n.id].insert(d);
+					auto tpl=cast(TupleExp)ae.e1;
+					if(S.redefined[n.id].length&&!cast(Identifier)ae.e1&&!(tpl&&tpl.e.all!(x=>!!cast(Identifier)x))) fwdFailed=true;
+				}else{ // (together with components, e.g., `t` for `t=0; (x[1],t)=(dup(b),dup(a));`, see `withSeparateAssignments`)
+					SetX!Id defined,assigned;
+					visitStm(n.e,(Expression x){
+						auto de=cast(DefineExp)x;
+						if(auto ae=de?null:cast(AssignExp)x) visitStm(ae.e1,(Expression y){ if(auto id=cast(Identifier)y) if(!id.constLookup) assigned.insert(varName(id)); });
+						else if(de) visitStm(de.e1,(Expression y){ if(auto id=cast(Identifier)y) if(!id.constLookup) defined.insert(varName(id)); });
+					});
+					foreach(d;assigned) if(d in n.strong&&d !in defined&&d !in avail) fwdFailed=true;
+				} }
 				foreach(u;n.consumed) avail.remove(u);
 				foreach(d;n.defs) if(d !in n.consumed||d in n.strong) avail.insert(d);
 				return avail;
@@ -3950,6 +3985,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		fwdFailed=false;
 		S=Slice(cls,new bool[](nodes.length),new SetX!Id[](nodes.length),new SetX!Id[](nodes.length),new SetX!Id[](nodes.length),new bool[][](nodes.length),new bool[](nodes.length));
 		S.availAfter=new SetX!Id[](nodes.length);
+		static if(language==silq) S.redefined=new SetX!Id[](nodes.length);
 		S.evaluated=new bool[](nodes.length);
 		S.liveBefore=new SetX!Id[](nodes.length);
 		Live le;
@@ -3977,7 +4013,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						if(c.nonQfree) return false;
 						if(n.inR){
 							foreach(d;c.cdefs) if(d !in regionLocal[n.region.id]) return false;
-						}else foreach(d;c.cdefs) if((d !in c.cuses||available(d))&&(d in carriedNames||d !in c.cfresh)) return false; // (values read from the logs can be changed)
+						}else foreach(d;c.cdefs) if((d !in c.cuses||available(d))&&(d in carriedNames||d !in c.cfresh)&&!definesCarried(n,d)) return false; // (values read from the logs can be changed)
 					}
 					break;
 				case K.ite:
@@ -5057,6 +5093,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				final switch(n.kind){
 					case K.atom:{
 						auto nnames=names;
+						if(!n.inR) foreach(d;n.cdefs) if(definesCarried(n,d)) nnames[d]=freshName();
 						CallExp[] calls;
 						Id[] temps;
 						auto parts=keptParts(n,S);
@@ -5071,6 +5108,21 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						if(parts.length==n.comps.length||!n.comps.length){
 							static if(language==silq) r~=coerceRecomputed(n,[n.e],nnames,loopDefined);
 							auto copy=cpX(n.e,calls,temps,nnames);
+							static if(language==silq) if(S.redefined[n.id].length){ // (these are defined, the others are assigned)
+								auto from=cast(AssignExp)n.e,ae=cast(AssignExp)copy;
+								if(auto tpl=cast(TupleExp)ae.e1){
+									auto values=tpl.e.map!(x=>freshName()).array;
+									r~=define(setLoc(new TupleExp(values.map!(t=>cast(Expression)mkId(t)).array)),ae.e2);
+									foreach(j,x;(cast(TupleExp)from.e1).e){
+										if(varName(cast(Identifier)x) in S.redefined[n.id]) r~=define(tpl.e[j],mkId(values[j]));
+										else r~=setLoc(new AssignExp(tpl.e[j],mkId(values[j])));
+									}
+									foreach(w;n.witnesses) declaredWitnesses.insert(w);
+									break;
+								}
+								copy=define(ae.e1,ae.e2);
+								copy.loc=n.e.loc;
+							}
 							static if(language==silq) if(auto de=cast(DefineExp)copy) if(de.decay) if(auto t=nnames.getPtr(de.decayOf)) de.decayOf=*t; // (a decay for an update of a variable whose value the recomputation reads from the log: for the copy of that value, which the decay eliminates from the types, see `ExitDefinitions`)
 							r~=copy;
 							foreach(w;n.witnesses) declaredWitnesses.insert(w);
@@ -6016,6 +6068,236 @@ private Expression borrowAccessedComponents(T)(T loop,FixedPointIterState state,
 	if(result.isSemError()) sc.note("loop not yet supported by loop lowering pass",result.loc);
 	return result;
 }
+static if(language==silq)
+// (a loop that takes components of lifted variables only for the transformations of `with` statements, whose inverses give
+// them back, e.g., `x[1]` for `x:=[dup(z),dup(w)]; for i in 0..3 { with{ t:=x[1]; }do{ if t { y:=H(y); } } }`, is lowered with
+// copies of these components, here `with{ t:=dup(x[1]); }do{ … }`: as the loop does not change such a variable, the code after
+// it can still forget it)
+private Expression copyBorrowedComponents(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags){
+	import ast.reverse:borrowsComponents,flatten;
+	if(loopContainsReturn(loop)) return null;
+	IdMapSX!(WithExp,WithExp) borrows;
+	visitStm(loop.bdy,(Expression x){ if(auto we=cast(WithExp)x) if(auto inner=borrowsComponents(we)) borrows[we]=inner; });
+	if(!borrows.length) return null;
+	auto carried=state.prevStateSnapshot.loopParams(loop.bdy.blscope_,null,false,null);
+	SetX!Declaration loopState;
+	foreach(p;carried[0]~carried[1]) loopState.insert(p[1]);
+	SetX!Id lifted; // (as for `sliceLoop`)
+	foreach(p;carried[0]){
+		auto dep=state.prevStateSnapshot.dependencyOf(p[1]);
+		if(!dep.isTop&&!dependsTransitivelyOnLoopState(state,sc,loopState,p[1],dep)) lifted.insert(p[1].name.id);
+	}
+	static Identifier aggregate(Expression e){
+		e=unwrap(e);
+		if(auto idx=cast(IndexExp)e) return aggregate(idx.e);
+		if(auto sl=cast(SliceExp)e) return aggregate(sl.e);
+		return cast(Identifier)e;
+	}
+	static Expression read(Expression e){ // (of the component `e`, not analyzed)
+		e=unwrap(e);
+		Expression r=null;
+		if(auto idx=cast(IndexExp)e) r=new IndexExp(read(idx.e),idx.a.copy());
+		else if(auto sl=cast(SliceExp)e) r=new SliceExp(read(sl.e),sl.l.copy(),sl.r.copy());
+		else r=new Identifier(varName(cast(Identifier)e));
+		r.loc=e.loc;
+		return r;
+	}
+	bool copied(WithExp we){
+		return we in borrows&&we.trans.s.all!((s){
+			auto de=cast(DefineExp)s;
+			auto component=de&&cast(Identifier)de.e1?aggregate(de.e2):null;
+			return component&&varName(component) in lifted;
+		});
+	}
+	bool found=false;
+	foreach(we,_;borrows) found|=copied(we);
+	if(!found) return null;
+	auto loc=loop.loc;
+	Expression.CopyArgs cargs;
+	cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
+		auto we=cast(WithExp)e;
+		if(!we||!copied(we)) return null;
+		auto inner=borrows[we];
+		Expression[] r;
+		foreach(s;flatten(we.bdy.s)){
+			if(s !is inner){ r~=s.copy(args); continue; }
+			Expression.CopyArgs targs;
+			targs.mapExp=(Expression x,ref Expression.CopyArgs _){
+				auto id=cast(Identifier)x;
+				if(!id) return null;
+				foreach(d;we.trans.s){
+					auto de=cast(DefineExp)d;
+					if(varName(id)!=varName(cast(Identifier)de.e1)) continue;
+					Expression c=mk!CallExp(id.loc,getDup(id.loc,sc),read(de.e2),false,false);
+					return c;
+				}
+				return null;
+			};
+			r~=mk!WithExp(inner.loc,cast(CompoundExp)inner.trans.copy(targs),cast(CompoundExp)inner.bdy.copy(args));
+		}
+		return cast(Expression)mk!CompoundExp(we.loc,r);
+	};
+	auto lowered=mk!CompoundExp(loc,[cast(Expression)loop.copy(cargs)]);
+	restoreShadowedMeanings(lowered,loop,state,sc);
+	auto before=sc.rnsymtab.dup;
+	scope(success) linkLoweredVariables(sc,before);
+	restoreBeforeLoop(loop,state,sc);
+	static if(__traits(hasMember,astopt,"dumpLoops")) if(astopt.dumpLoops){
+		import util.io:stderr;
+		stderr.writeln(loop);
+		stderr.writeln("-component-copies→");
+		stderr.writeln(lowered);
+	}
+	sc.loopContinuation.passOn(loop,lowered.s[0]);
+	return statementSemantic(lowered,sc,flags);
+}
+static if(language==silq){
+private bool usesAfterLoop(Expression loop,Scope sc,ref SetX!Id names){ // (`names`: those that the code after the loop mentions, if it is known; the loop does not have to provide the other variables of its body)
+	void mention(Expression s){ walkIdentifiers(s,(Identifier id){ names.insert(id.id); }); }
+	if(sc.loopContinuation.offersEnding(loop)){ // (the rest of a block that returns)
+		foreach(s;sc.loopContinuation.stms) mention(s);
+		return true;
+	}
+	if(!sc.returnInBodyBlocks()) return false;
+	for(Scope s=sc;s&&!cast(FunctionScope)s;s=s.parentScope()){
+		if(auto bs=cast(BlockScope)s) if(bs.isLoopBody||bs.isLoopReset) return false;
+		foreach(p;s.positions) foreach(x;p[0].s[p[1]+1..$]) mention(x);
+	}
+	return true;
+}
+// (a `do`-`while` loop whose body forgets the closures that the code after the loop does not use, after their last uses:
+// neither the function of the lowered loop nor its slices can return closures that capture quantum values)
+private Expression withForgottenClosures(DoWhileExp loop,FixedPointIterState state,Scope sc,ref StmFlags flags){
+	if(!loop.exitScope) return null;
+	bool mentions(Expression e,Id v){ bool r=false; if(e) walkIdentifiers(e,(Identifier id){ r|=id.id==v; }); return r; }
+	bool existsBefore(Id v){ // (e.g., `g` for `g:=λ(const x:𝔹)lifted⇒dup(x); do{ g=λ(const x:𝔹)lifted⇒x⊕a; … }while …`)
+		auto d=state.origStateSnapshot.entry(v,false);
+		if(!d) if(auto psc=sc.parentScope()) d=psc.lookup(mk!Identifier(loop.loc,v),false,true,Lookup.probing,null);
+		return d&&!cast(DeadDecl)d;
+	}
+	Id[] unused;
+	foreach(d;loop.exitScope.mergedVars){
+		auto decl=d.mergedInto;
+		if(!decl||!decl.name||existsBefore(decl.name.id)) continue;
+		auto type=typeForDecl(decl);
+		if(!type||type.isClassical()||!sc.canSplit(decl)||!sc.dependencyTracked(decl)||sc.getDependency(decl).isTop) continue;
+		if(cast(FunTy)unfoldTypeVariables(type)) unused~=decl.name.id;
+	}
+	if(!unused.length) return null;
+	SetX!Id usedAfter;
+	if(!usesAfterLoop(loop,sc,usedAfter)) return null;
+	unused=unused.filter!(v=>v !in usedAfter).array;
+	bool found=false;
+	void forget(DoWhileExp loop,Id v){
+		if(mentions(loop.cond,v)||mentions(loop.reset,v)) return;
+		auto s=flattenStatementBlocks(loop.bdy.s);
+		auto uses=iota(s.length).filter!(i=>mentions(s[i],v)).array;
+		if(!uses.length||cast(ForgetExp)s[uses[$-1]]) return;
+		if(uses.length==1) if(auto inner=cast(DoWhileExp)s[uses[0]]) return forget(inner,v); // (defined by its body)
+		auto loc=s[uses[$-1]].loc;
+		loop.bdy.s=s[0..uses[$-1]+1]~mk!ForgetExp(loc,mk!Identifier(loc,v),null)~s[uses[$-1]+1..$];
+		found=true;
+	}
+	auto copy=loop.copy();
+	foreach(v;unused) forget(copy,v);
+	if(!found) return null;
+	auto lowered=mk!CompoundExp(loop.loc,[cast(Expression)copy]);
+	restoreShadowedMeanings(lowered,loop,state,sc);
+	auto before=sc.rnsymtab.dup;
+	scope(success) linkLoweredVariables(sc,before);
+	restoreBeforeLoop(loop,state,sc);
+	static if(__traits(hasMember,astopt,"dumpLoops")) if(astopt.dumpLoops){
+		import util.io:stderr;
+		stderr.writeln(loop);
+		stderr.writeln("-forgotten-closures→");
+		stderr.writeln(lowered);
+	}
+	sc.loopContinuation.passOn(loop,copy);
+	return statementSemantic(lowered,sc,flags);
+}
+}
+static if(language==silq){
+bool assignsSeparately(AssignExp ae){ // (an analyzed assignment to quantum and classical variables, which `separateAssignments` splits up)
+	auto tpl=cast(TupleExp)unwrap(ae.e1);
+	if(!tpl||ae.loopExit||!tpl.e.all!(x=>!!cast(Identifier)unwrap(x))) return false;
+	SetX!int kinds; // (whether the versions of a variable before and after the assignment are classical)
+	foreach(r;ae.replacements) if(r.new_){
+		static bool isClassical(Declaration d){ auto type=d?typeForDecl(d):null; return !type||type.isClassical(); }
+		kinds.insert(2*isClassical(r.previous)+isClassical(r.new_));
+	}
+	return kinds.length>1||2 in kinds&&tpl.e.length>1; // (e.g., a quantum variable can also become classical, as `y` for `(y,k)=(0,k+1);`, or classical ones quantum)
+}
+private bool assignsSeveral(AssignExp ae){ // (an analyzed assignment to several quantum variables or to components of them)
+	auto tpl=cast(TupleExp)unwrap(ae.e1);
+	if(!tpl||ae.loopExit||!tpl.e.all!(x=>!!cast(Identifier)unwrap(x))) return false;
+	return ae.replacements.count!((r){ auto type=r.new_?typeForDecl(r.new_):null; return type&&!type.isClassical(); })>1;
+}
+Expression[] separateAssignments(AssignExp ae,Expression[] targets,Expression value){ // (e.g., `(t,u):=(dup(x),k+1); y=t; k=u;` for `(y,k)=(dup(x),k+1);`, with copies of its parts)
+	auto values=targets.map!(x=>freshName()).array;
+	Identifier moved(Id n){ auto id=mk!Identifier(ae.loc,n); id.moved=true; return id; } // (the temporaries are not available after a `do`-`while` loop)
+	if(auto id=cast(Identifier)unwrap(value)) if(auto from=cast(Identifier)unwrap(ae.e2)) if(from.type&&!from.implicitDup) id.moved=true;
+	auto r=[cast(Expression)mk!DefineExp(ae.loc,mk!TupleExp(ae.loc,values.map!(delegate Expression(n)=>mk!Identifier(ae.loc,n)).array),value)];
+	foreach(i,x;targets) r~=mk!AssignExp(ae.loc,x,moved(values[i]));
+	return r;
+}
+// (the loop with separate assignments to its quantum and classical variables: the quantum ones do not depend on the classical ones;
+// `all`: also to its quantum variables, for the loops that recompute some of them)
+private Expression withSeparateAssignments(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags flags,bool all=false){
+	bool separates(AssignExp ae){ return assignsSeparately(ae)||all&&assignsSeveral(ae); }
+	bool found=false;
+	visitStm(loop,(Expression x){ if(auto ae=cast(AssignExp)x) found|=separates(ae); });
+	if(!found) return null;
+	Expression.CopyArgs cargs;
+	SetX!Expression separated;
+	cargs.mapExp=(Expression e,ref Expression.CopyArgs args){
+		auto ae=cast(AssignExp)e;
+		if(!ae||!separates(ae)) return null;
+		auto targets=(cast(TupleExp)unwrap(ae.e1)).e.map!(x=>x.copy(args)).array;
+		auto r=cast(Expression)mk!CompoundExp(ae.loc,separateAssignments(ae,targets,ae.e2.copy(args)));
+		separated.insert(r);
+		return r;
+	};
+	auto lowered=mk!CompoundExp(loop.loc,[cast(Expression)loop.copy(cargs)]);
+	Expression[] unnested(Expression x){ // (the other variables that are assigned together with components follow the replacement of those, e.g., `k` for `(x[0],k)=(dup(y),k+1);`)
+		if(x in separated) return (cast(CompoundExp)x).s;
+		if(auto ce=cast(CompoundExp)x) if(ce.s.length==1){
+			auto parts=unnested(ce.s[0]);
+			return parts.length==1?[x]:parts;
+		}
+		auto we=cast(WithExp)x;
+		if(!we||!we.isIndices||we.bdy.s.length!=1) return [x];
+		auto parts=unnested(we.bdy.s[0]);
+		auto values=parts.length>1?cast(DefineExp)parts[0]:null;
+		if(!values||!cast(Identifier)unwrap(values.e2)) return [x];
+		SetX!Id components;
+		foreach(st;we.trans.s) if(auto de=cast(DefineExp)st) if(auto id=cast(Identifier)unwrap(de.e1)) components.insert(id.id);
+		Expression[] inside,after;
+		foreach(y;parts[1..$]){
+			auto ae=cast(AssignExp)y;
+			auto id=ae?cast(Identifier)unwrap(ae.e1):null;
+			if(id&&id.id in components) inside~=y;
+			else after~=y;
+		}
+		we.bdy.s=inside;
+		return [cast(Expression)values,we]~after;
+	}
+	CompoundExp[] blocks;
+	visitStm(lowered,(Expression x){ if(auto ce=cast(CompoundExp)x) if(x !in separated) blocks~=ce; });
+	foreach(b;blocks) b.s=b.s.map!unnested.join;
+	restoreShadowedMeanings(lowered,loop,state,sc);
+	auto before=sc.rnsymtab.dup;
+	scope(success) linkLoweredVariables(sc,before);
+	restoreBeforeLoop(loop,state,sc);
+	static if(__traits(hasMember,astopt,"dumpLoops")) if(astopt.dumpLoops){
+		import util.io:stderr;
+		stderr.writeln(loop);
+		stderr.writeln("-separate-assignments→");
+		stderr.writeln(lowered);
+	}
+	sc.loopContinuation.passOn(loop,lowered.s[0]);
+	return statementSemantic(lowered,sc,flags);
+}
+}
 private bool isLetBody(Scope sc){ // (the statements of a `let` expression, whose value follows them)
 	auto bs=cast(BlockScope)sc;
 	return bs&&bs.isLetBody;
@@ -6136,9 +6418,13 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 	if(!keepLifted){
 		static if(language==silq) if(auto r=borrowAccessedComponents(loop,state,sc,flags)) return r;
 		if(!singleIteration){
+			static if(language==silq) if(auto r=copyBorrowedComponents(loop,state,sc,flags)) return r;
+			static if(isDoWhile) if(auto r=withForgottenClosures(loop,state,sc,flags)) return r;
+			static if(language==silq) if(auto r=withSeparateAssignments(loop,state,sc,flags)) return r;
 			bool lowersPrecisely;
 			if(auto r=sliceLoop(loop,state,sc,flags,lowersPrecisely)) return r;
 			static if(!isDoWhile) if(!lowersPrecisely) if(auto r=splitLoop(loop,state,sc,flags)) return r;
+			static if(language==silq) if(!lowersPrecisely&&state.liftedUnsliced.length) if(auto r=withSeparateAssignments(loop,state,sc,flags,true)) return r; // (the slices of a variable can then omit the assignments to others)
 		}
 	}
 	enum returnOnlyMoved=false; // (experimental)
@@ -6367,9 +6653,15 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				foreach(r;replays) if(r[0] in movedNames) replayedParams.insert(r[0]);
 				if(replayedParams.length) returnTpl.e=returnTpl.e.filter!(e=>!(cast(Identifier)e&&(cast(Identifier)e).id in replayedParams)).array;
 			}
+			static if(language==silq){
+				SetX!Id usedAfter;
+				auto usesKnown=state.liftedUnsliced.length&&usesAfterLoop(loop,sc,usedAfter);
+				if(usesKnown) foreach(r;replays) if(r[1]) walkIdentifiers(r[1],(Identifier id){ usedAfter.insert(varName(id)); }); // (computed again after the loop)
+			}
 			foreach(d;xsc.mergedVars){
 				auto name=d.mergedInto.name;
 				if(!name||name.id in paramNames||replays.canFind!(r=>r[0]==name.id)) continue;
+				static if(language==silq) if(usesKnown&&name.id in state.liftedUnsliced&&name.id !in usedAfter) continue; // (the function forgets it, instead of returning it without its dependencies, see below)
 				if(!d.derivedSequence.all!(x=>!x.scope_||x.scope_.isNestedIn(loop.bdy.blscope_))) continue; // (a variable from before the loop that the loop does not change, e.g., split into the body only to be forgotten by an early return)
 				static if(language==silq) if(auto vd=cast(VarDecl)d.mergedInto) if(vd.isTemporary&&!isUnionWitness(vd)&&vd.vtype&&vd.vtype.isClassical()&&!xsc.mergedVars.any!((o){ auto t=typeForDecl(o.mergedInto); return t&&t.freeIdentifiers.any!(x=>x.meaning is vd); })&&!replays.any!(r=>r[1]&&r[1].freeIdentifiers.any!(x=>x.id==name.id))) continue; // (a classical temporary of a statement of the body, which the code after the loop does not mention, and which the copy of the body in the function declares under another name, e.g., the value of `(if c then j else j)` that `(if c then j else j)+=1` writes back)
 				auto id=mk!Identifier(d.loc,name.id);
@@ -7607,7 +7899,7 @@ void restartForContinuation(Expression loop,Scope sc){
 		s=bs.parentScope();
 	}
 	if(!fd||fd.erpStage==1||fd.erpStage==2&&!fd.erpOrigBody_) return;
-	if(fd.errorsBeforeBody<0||sc.handler.nerrors!=fd.errorsBeforeBody) return;
+	if(fd.errorsBeforeBody<0||sc.handler.errorsHere!=fd.errorsBeforeBody) return;
 	continuationLoops.insert(key);
 	throw new ContinuationRestart(fd);
 }
@@ -8202,6 +8494,62 @@ Q!(Id,Expression,DefineExp)[] liftedExitDefinitions(DoWhileExp loop,Scope sc,ref
 			}
 		}
 	}
+	static if(language==silq) if(!recomputed&&top.exitDecls.length){ // (the other quantum values with known dependencies, by the parts of the last iteration that compute them, e.g., `t` for `if a { t:=!b; } else { t:=dup(b); }` in the body or within a `with` statement of it)
+		import ast.reverse:valueAfter,definedFunctions,flattened=flatten;
+		auto body_=flattened(loop.bdy.s);
+		SetX!Id changedByCondition;
+		ExitDefinitions.writes(loop.cond,changedByCondition);
+		Id copyOf(Expression st,Id v,Expression type){ // (see `ExitDefinitions.snapshot`, e.g., of `c` for `u` in `if c==0 { u:=!q; } else { u:=dup(q); } c+=1;`)
+			if(!top.keepsSnapshots||cast(FunTy)type||isTypeTy(type)||isQNumeric(type)||type.freeIdentifiers.any!(x=>true)) return Id.init;
+			foreach(x;top.snapshots) if(x.stm is st&&!x.after&&x.var==v) return x.name;
+			auto x=ExitSnapshot(st,false,v,freshName(),type);
+			top.snapshots~=x;
+			return x.name;
+		}
+		bool available(Identifier x,Id name){
+			if(x.meaning&&x.meaning.isToplevelDeclaration()) return true;
+			auto v=varName(x);
+			if(v==name||v in changedByCondition) return false;
+			if(v in paramNames||v in top.exitDecls) return true;
+			return v !in changed&&!(x.meaning&&!(x.meaning.scope_&&!x.meaning.scope_.isNestedIn(loop.bdy.blscope_)));
+		}
+		Id[] others;
+		MapSX!(Id,Expression) values;
+		MapX!(Id,size_t) definedAt; // (the last statement of the body that changes the variable)
+		foreach(name,decl;top.exitDecls){
+			if(name in paramNames||name in changedByCondition||r.canFind!(x=>x[0]==name)) continue;
+			auto type=typeForDecl(decl);
+			if(!type||type.isClassical()||isTypeTy(type)||isQNumeric(type)||!sc.dependencyTracked(decl)||sc.getDependency(decl).isTop) continue; // (also closures that capture quantum values)
+			if(type.freeIdentifiers.any!(x=>!x.meaning||!x.meaning.isToplevelDeclaration())) continue;
+			bool inCondition=false;
+			visitStm(loop.cond,(Expression x){ if(auto cid=cast(Identifier)x) if(varName(cid)==name) inCondition=true; });
+			if(inCondition) continue;
+			auto value=valueAfter(name,type,body_,decl.loc,&copyOf);
+			if(!value||!value.freeIdentifiers.all!(x=>available(x,name))) continue;
+			others~=name;
+			values[name]=value;
+			foreach(i,st;top.stms){
+				SetX!Id written;
+				ExitDefinitions.writes(st,written);
+				if(name in written||definedFunctions(st).canFind(name)) definedAt[name]=i;
+			}
+		}
+		foreach(name;others){ // (in the order of the statements that define them, and for the same statement, after the definitions that they read)
+			auto at=definedAt.get(name,top.stms.length);
+			size_t k=0;
+			foreach(i,p;positions) if(p<=at) k=i+1;
+			r=r[0..k]~q(name,values[name],DefineExp.init)~r[k..$];
+			positions=positions[0..k]~at~positions[k..$];
+			nested=nested[0..k]~true~nested[k..$];
+		}
+		bool reads(size_t i,size_t j){ return r[i][1].freeIdentifiers.any!(x=>varName(x)==r[j][0]); }
+		if(others.length) for(size_t i=0,n=0;i<r.length;i++,n=0) for(size_t j=i+1;j<r.length&&positions[j]==positions[i];j++) if(n<r.length&&reads(i,j)){ // (before the one that reads it)
+			r=r[0..i]~r[j]~r[i..j]~r[j+1..$];
+			nested=nested[0..i]~nested[j]~nested[i..j]~nested[j+1..$];
+			n++;
+			j=i;
+		}
+	}
 	static if(language==silq) if(r.length) foreach_reverse(j,st;top.stms){ // (the decays of the values that are computed again, after their definitions, see `ExitDefinitions.reopened`)
 		auto k=positions.countUntil!(p=>p>j);
 		if(k<0) k=positions.length;
@@ -8337,10 +8685,14 @@ struct LoopContinuation{
 		target=e;
 		returning=returns;
 		used=false;
-		absorbedBy=null;
+		absorbedBy=passedOn=null;
 		this.restriction=restriction;
 		this.resetConst=resetConst;
 		return true;
+	}
+	Expression passedOn; // (the loop that took the place of `target`)
+	void passOn(Expression loop,Expression newLoop){ // (a pass of the lowering replaced `loop` by a block that ends with `newLoop`)
+		if(target is loop) target=passedOn=newLoop;
 	}
 	// take the continuation offered to `loop` (if any; with `returning`, only one that ends in a `return`)
 	Expression[] take(Expression loop,bool returning=false){
@@ -8360,7 +8712,7 @@ struct LoopContinuation{
 	}
 	// after analyzing the loop statement `original`: whether the continuation was absorbed
 	bool finish(Expression original){
-		bool r=used||absorbedBy is original;
+		bool r=used||absorbedBy&&(absorbedBy is original||absorbedBy is passedOn);
 		this=LoopContinuation.init;
 		return r;
 	}
