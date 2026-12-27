@@ -1011,7 +1011,7 @@ class EarlyForgottenDecl: DeadDecl{
 		if(reportVia) return reportVia.reportUndefinedIdentifier(id,sc);
 		if(isSemError()) return true;
 		setSemForceError();
-		sc.error(format("cannot %s `const` %s `%s`",action,consumed.kind,use),use.loc);
+		sc.error(format("cannot %s `const` %s `%s`",action,consumed.kind,use.displayName),use.loc);
 		sc.note(format("`%s` cannot be consumed because the %s of live %s `%s` depends on it",consumed.name,typeDependency(decl,consumed),decl.kind,decl.getName),decl.loc);
 		return true;
 	}

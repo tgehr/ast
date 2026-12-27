@@ -3273,6 +3273,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		foreach(ce;ext) extSet.insert(ce);
 		SetX!Identifier targets,partial,assigned,indexed;
 		static if(language==silq) SetX!Identifier replacesQuantum; // (assigned variables whose previous versions are quantum: the assignment consumes them, as a definition from their values would, e.g., `sound:=0:int[32];` before `sound=n+1;`)
+		IdMapX!(Identifier,Declaration) assignedVersions; // (the versions that assignments define, also those that `isPromoted`)
 		IdMapX!(Identifier,Expression) assignedTypes; // (of the versions that assignments define, e.g., `!𝔹` for `t` in `t:=y[i]; t=true;` for `y[i]=true`, see `lowerIndexReplacement`)
 		void lhs(Expression e,bool strong,bool fresh,AssignExp ae=null){
 			if(auto id=cast(Identifier)e){
@@ -3281,7 +3282,10 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				else if(fresh) targets.insert(id);
 				else{
 					assigned.insert(id);
-					if(ae) foreach(r;ae.replacements) if(r.new_&&r.new_.name&&r.new_.name.id==varName(id)) if(auto t=typeForDecl(r.new_)) assignedTypes[id]=t;
+					if(ae) foreach(r;ae.replacements) if(r.new_&&r.new_.name&&r.new_.name.id==varName(id)) {
+						assignedVersions[id]=r.new_;
+						if(auto t=typeForDecl(r.new_)) assignedTypes[id]=t;
+					}
 					static if(language==silq) if(ae) foreach(r;ae.replacements) if(r.previous&&r.previous.name&&r.previous.name.id==varName(id)) if(auto t=typeForDecl(r.previous)) if(!t.isClassical()) replacesQuantum.insert(id);
 				}
 			}else if(cast(IndexExp)e||cast(SliceExp)e){
@@ -3302,7 +3306,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				if(auto id=cast(Identifier)componentRoot(x)) indexed.insert(id);
 			}
 		});
-		bool definesRecomputed(Identifier id){ return recomputedAs(id,assignedTypes.get(id,id.type)); }
+		bool definesRecomputed(Identifier id){ return recomputedAs(id,assignedTypes.get(id,id.type))||isPromoted(assignedVersions.get(id,null)); } // (also a classical version that a conditional merges into a quantum one, e.g., of `s` in `s:=0:𝔹; if c { s=1; }`: the meaning of `id` is the previous version)
 		bool newlyLogged(Identifier id){ return id in assigned&&recomputed(id)&&!definesRecomputed(id); } // (a classical version of a variable whose previous version is recomputed: defined within the statement, as by a definition)
 		SetX!Id fresh;
 		foreach(id;targets) if(isVar(id)&&!recomputed(id)) fresh.insert(varName(id));

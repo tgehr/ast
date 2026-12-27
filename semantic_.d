@@ -2504,6 +2504,23 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 		if(continued&&imported!"ast.lastuse".LastUse.interleavable(continued.blscope_)) if(auto nsc=cast(NestedScope)sc) nsc.addContinuedBranch(continued.blscope_);
 	}
 	static if(language==silq) Identifier[] condForgetUses;
+	static if(language==silq) if(quantumControl&&!diverges&&!ite.isSemError()&&insideLoopBody(sc)&&sc.componentConstBlockRedefined(condConstContext)&&sc.componentConstBlockConsumedDuringBorrow(condConstContext)){ // (the branches may change what the condition reads, so it is not evaluated again after them, but the analysis of the function of the loop of `--remove-loops`, which can know more about the indices, may evaluate it again: its classical variables stay available until then)
+		SetX!Declaration seen;
+		foreach(id;ite.cond.freeIdentifiers){
+			auto meaning=id.meaning&&!id.meaning.isToplevelDeclaration()?sc.peekSymtab(id.meaning.getId,true):null;
+			if(!meaning||meaning in seen||cast(DeadDecl)meaning||meaning.isSemError()||meaning.canonicalSource !is id.meaning.canonicalSource) continue;
+			auto type=typeForDecl(meaning);
+			if(!type||!type.isClassical()) continue;
+			seen.insert(meaning);
+			auto nid=mk!Identifier(id.loc,id.name);
+			nid.meaning=meaning;
+			nid.type=nid.typeFromMeaning;
+			nid.scope_=sc;
+			nid.constLookup=true;
+			nid.setSemCompleted();
+			condForgetUses~=nid;
+		}
+	}
 	static if(language==silq) // TODO: can we avoid doing this?
 	if(quantumControl&&!diverges&&!ite.isSemError()&&sc.componentConstBlockRedefined(condConstContext)&&!sc.componentConstBlockConsumedDuringBorrow(condConstContext)){
 		Expression[] nondeterministic;
@@ -4782,6 +4799,7 @@ private Expression factAtom(Expression e,bool raw=false){ // (the side of a fact
 	if(e.subexpressions.any!(x=>!!cast(FieldExp)x)) e=e.eval(); // (with the lengths that the types give, e.g., `n₍₁₎` for `w.length` with `w:𝔹^n₍₁₎` after a merge)
 	else e=withoutLets(e);
 	if(!e.isDeterministic()||hasBinders(e)) return null;
+	if(e.freeIdentifiers.any!(id=>id.meaning&&id.meaning.isToplevelDeclaration()&&cast(VarDecl)id.meaning&&id.getInitializer())) e=e.eval(); // (with the values of the constants of the program, e.g., `2+k` for `START+k` after `START:=2;`)
 	auto k=unwrapValue(raw?e:knownForm(e,null));
 	if(k.isSemError()) return null;
 	if(k.isSemCompleted()&&!k.isSemEvaluated()) foreach(x;k.subexpressions) if(cast(CallExp)x){ k=unwrapValue(k.eval()); break; } // (with the values of the calls of simple value aliases, e.g., `i₍₀₎` for `tag[τs][i₍₀₎](x)` after `def tag[τs:*[]][i:!ℕ](const x:τs[i])⇒i;`, see `ast.expression.valueAliasBody`)
@@ -16178,7 +16196,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		fd.captureTypesChanged=false;
 		if(captureTypesChanged) fd.unsealed=true;
 		auto readsCaptures=!captureTypesChanged&&!fd.isSemError()&&onlyReadsCaptures(fd,numCapturesBefore);
-		if(readsCaptures) fd.unsealed=false; // (no analysis has used the type that it had before)
+		if(readsCaptures||fd.unsealed&&!captureTypesChanged&&!fd.isSemError()&&!fd.tainted&&fd.numRecaptured==size_t.max&&!fd.dependents.length&&!fd.numUpdatesPending&&!fd.capturedDecls[numCapturesBefore..$].any!(d=>fd.isConsumedCapture(d))) fd.unsealed=false; // (no analysis has used the type that it had before, nor does it depend on one that is not final; not a function that consumes captures, whose next analysis consumes them from the start)
 	}else enum captureTypesChanged=false;
 	if(fd.unsealed||fd.numUpdatesPending!=0){
 		fd.sealed=false;
