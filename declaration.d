@@ -330,12 +330,27 @@ Parameter openedParameter(Declaration d){ // (the `moved` parameter whose openin
 	foreach(p;fd.params) if(!p.isConst&&p.witnessNames.length&&p.name&&p.name.id==vd.name.id&&p.loc.rep is vd.loc.rep) return p;
 	return null;
 }
+string displayName(Declaration d){ // (for messages, e.g., `x[0]` for the temporary that holds the component during an assignment to it)
+	auto vd=cast(VarDecl)d.canonicalSource;
+	if(vd&&vd.isTemporary&&vd.initializer&&vd.name){
+		auto id=new Identifier(vd.name.id);
+		id.meaning=vd;
+		if(auto initializer=id.temporaryInitializer()) return initializer;
+	}
+	return d.getName;
+}
+string describe(Declaration d,string kind="variable"){ // (for messages: "variable `x`", or, for a temporary, "component `x[0]`" or "value `move(t)`")
+	import std.format:format;
+	auto name=displayName(d);
+	if(name!=d.getName) if(auto vd=cast(VarDecl)d.canonicalSource) if(vd.isTemporary&&vd.initializer) kind=cast(IndexExp)vd.initializer||cast(SliceExp)vd.initializer?"component":"value";
+	return format("%s `%s`",kind,name);
+}
 string notConsumedMessage(Declaration d){ // (a parameter could also be `const`)
 	import std.format:format;
 	auto p=cast(Parameter)d;
 	static if(language==silq) if(!p) p=openedParameter(d);
 	if(p) return format("%s `%s` is not consumed (perhaps return it or annotate it `const`)",p.kind,p.getName);
-	return format("%s `%s` is not consumed (perhaps return it)",d.kind,d.getName);
+	return describe(d,d.kind)~" is not consumed (perhaps return it)";
 }
 
 static if(language==silq)

@@ -7617,7 +7617,7 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 	foreach(e;with_.trans.subexpressions) origSubexps~=e;
 	foreach(e;trans.subexpressions) trialSubexps~=e;
 	assert(origSubexps.length==trialSubexps.length);
-	auto trial=new WithTransTrial;
+	auto trial=new WithTransTrial(sc);
 	{ // mark the scope chain as belonging to the trial analysis (trial effects on scopes not belonging to the trial are rolled back)
 		foreach(s;chain) s.withTransTrial=trial;
 		scope(exit){
@@ -7872,13 +7872,19 @@ Expression lowerIndexReplacement(CompoundExp[] prologues,CompoundExp[] epilogues
 				}
 			}
 			if(!found){
-				if(cast(SliceExp)ir) sc.error(format("bounds of borrowed slice `%s` may change within `with` body",ir.loc.rep),ir.loc);
-				else sc.error(format("index of borrowed component `%s` may change within `with` body",ir.loc.rep),ir.loc);
+				if(cast(WithExp)r){
+					if(cast(SliceExp)ir) sc.error(format("bounds of borrowed slice `%s` may change within `with` body",ir.loc.rep),ir.loc);
+					else sc.error(format("index of borrowed component `%s` may change within `with` body",ir.loc.rep),ir.loc);
+				}else if(cast(SliceExp)ir) sc.error(format("bounds of slice `%s` may change within the statement that replaces it",ir.loc.rep),ir.loc);
+				else sc.error(format("index of component `%s` may change within the statement that replaces it",ir.loc.rep),ir.loc);
+				SetX!string noted;
 				foreach(id;indexIdentifiers(ir)){
-					if(!id.meaning) continue;
+					if(!id.meaning||id.name in noted) continue;
 					if(auto p=curIdx.get(id.name,null))
-						if(p !is id.meaning)
+						if(p !is id.meaning){
+							noted.insert(id.name);
 							sc.note(format("`%s` is modified here",id.name),p.loc);
+						}
 				}
 				r.setSemForceError();
 			}
@@ -9369,7 +9375,8 @@ bool checkAssignable(Declaration meaning,Location loc,Scope sc,bool isReversible
 	}
 	static if(language==silq){
 		if(!isReversible&&!type.isClassical()&&!sc.canRecompute(meaning)){
-			sc.error(format("cannot assign to quantum variable `%s`",meaning.name), loc);
+			sc.error(format("cannot assign to quantum variable `%s`, as its previous value cannot be uncomputed",meaning.name), loc);
+			sc.explainUnforgettable(meaning);
 			return false;
 		}
 	}
@@ -10294,6 +10301,12 @@ Expression assignExpSemantic(AssignExp ae,Scope sc,ref StmFlags flags){
 	}else{
 		abandonIndexReplacements(sc,!lhsError&&ae.e2.isSemError());
 		epilogues=[]; // (avoids error messages)
+		foreach(prologue;prologues) foreach(s;prologue.s) if(auto de=cast(DefineExp)s) if(auto id=cast(Identifier)unwrap(de.e1)){ // (the components, which are not put back, e.g., of `x[0]=X(a);` where `x[0]` cannot be uncomputed)
+			auto d=sc.peekSymtab(id.id,false);
+			if(!d||cast(DeadDecl)d) continue;
+			d.setSemForceError();
+			if(sc.rnsymtab.get(d.getId,null) is d) sc.symtabRemove(d);
+		}
 		// TODO: clean up other temporaries
 	}
 	ae.setSemCompleted();
@@ -16042,6 +16055,17 @@ private bool capturesRequireAnalysis(FunctionDef fd,size_t numBefore){ // (wheth
 		return !type||!type.isClassical()||fd.isConsumedCapture(d);
 	});
 }
+static if(language==silq)
+private bool onlyReadsCaptures(FunctionDef fd,size_t numBefore){ // (whether the function is not recursive and only reads the variables `fd.capturedDecls[numBefore..$]`, among them quantum ones, which its analysis found: another analysis would not change its type, on which nothing depends yet. Otherwise, a function in `n` functions that read such variables would be analyzed 2ⁿ times)
+	if(fd.capturedDecls.length==numBefore||fd.numRecaptured!=size_t.max||fd.dependents.length||fd.numUpdatesPending) return false;
+	bool quantum=false;
+	foreach(d;fd.capturedDecls[numBefore..$]){
+		auto type=typeForDecl(d);
+		if(!type||fd.isConsumedCapture(d)) return false;
+		if(!type.isClassical()) quantum=true;
+	}
+	return quantum;
+}
 FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 	//scope(exit) imported!"util.io".writeln("RETURNED: ",fd);
 	if(fd.isSemCompleted()||fd.isSemError()) return fd;
@@ -16153,6 +16177,8 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		auto captureTypesChanged=fd.captureTypesChanged&&!fd.isSemError(); // (a recursive call captured a changed variable, or one of another type, see `captureChanged`)
 		fd.captureTypesChanged=false;
 		if(captureTypesChanged) fd.unsealed=true;
+		auto readsCaptures=!captureTypesChanged&&!fd.isSemError()&&onlyReadsCaptures(fd,numCapturesBefore);
+		if(readsCaptures) fd.unsealed=false; // (no analysis has used the type that it had before)
 	}else enum captureTypesChanged=false;
 	if(fd.unsealed||fd.numUpdatesPending!=0){
 		fd.sealed=false;
@@ -16200,7 +16226,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		return functionDefSemantic(fd,sc);
 	}
 	if(fd.ftypeFinal&&!captureTypesChanged) fd.setSemCompleted();
-	static if(language==silq) auto capturesChanged=captureTypesChanged||capturesRequireAnalysis(fd,numCapturesBefore);
+	static if(language==silq) auto capturesChanged=captureTypesChanged||!readsCaptures&&capturesRequireAnalysis(fd,numCapturesBefore);
 	else auto capturesChanged=numCapturesAfter!=numCapturesBefore;
 	if(!fd.isSemError()&&(fd.ftype!=ftypeBefore&&(ftypeBefore||dependents.length)||capturesChanged)){
 		//imported!"util.io".writeln("NOTIFYING: ",fd," ",ftypeBefore," ⇒ ",fd.ftype," ",numCapturesBefore," ⇒ ",numCapturesAfter);

@@ -1098,12 +1098,12 @@ final class LastUse{
 				nconstBlock=null;
 		if(nconstBlock&&dep.isTop){
 			if(!use){
-				scope_.error(format("variable `%s` is not consumed",decl.getName),decl.loc);
+				scope_.error(describe(decl)~" is not consumed",decl.loc);
 				// TODO: needs a note indicating the end of scope
 			}else if(use.erroneousUse){
 				// (error recovery: whether the erroneous call consumes it is not known, see `argSemanticWithoutFunction`)
 			}else if(nconstBlock !is use){
-				scope_.error(format("cannot consume `const` %s `%s`",decl.kind,use), use.loc);
+				scope_.error(format("cannot consume `const` %s `%s`",decl.kind,use.displayName), use.loc);
 				scope_.note(format("%s was made `const` here", decl.kind), nconstBlock.loc);
 			}else{
 				import ast.semantic_:nonLiftedError;
@@ -1518,8 +1518,13 @@ final class LastUse{
 		}
 		return true;
 	}
+	static if(language==silq) private bool precedesTrial(){ // (in the code before a `with` statement whose transformation is analyzed on trial, which does not change that code)
+		auto trial=scope_.getWithTransTrial();
+		return trial&&(scope_ is trial.scope_||!scope_.isNestedIn(trial.scope_));
+	}
 	bool canCancelImplicitDup(){
 		if(forwardTo) return forwardTo.canCancelImplicitDup();
+		static if(language==silq) if(precedesTrial()) return false;
 		if(splitFrom) return false;
 		if(dropped()) return false;
 		final switch(kind)with(Kind){
@@ -1582,6 +1587,7 @@ final class LastUse{
 	bool cancelImplicitDup(bool explained=false){ // (`explained`: the reason recorded for the variable also explains the cancellations in the branches of a merge, see `Scope.cancelDup`)
 		//imported!"util.io".writeln("CANCELING: ",use.loc," ",dep);
 		if(forwardTo) return forwardTo.cancelImplicitDup();
+		static if(language==silq) if(precedesTrial()) return false;
 		if(consuming) return false; // (the walks of its consumption reach it again, e.g., through the implicit `dup` of a variable that depends on it: it is consumed already)
 		if(splitFrom) return false;
 		if(auto merge=mergedLazily()) return merge.cancelImplicitDup(); // (consumed after the merge, e.g., when the walk of a later consumption loses its dependency: the merge is cancelled, so that the other branches forget their versions; also the merges of enclosing conditionals)
@@ -1621,7 +1627,7 @@ final class LastUse{
 					}else{
 						ok=false;
 						if(!nsc.lastUses.betterUnforgettableError(cdecl,nsc)&&!nsc.dependencyLostByError(cdecl)){
-							nsc.error(format("variable `%s` is not consumed",decl.getName),decl.loc);
+							nsc.error(describe(decl)~" is not consumed",decl.loc);
 							nsc.explainUnforgettable(cdecl);
 						}
 					}

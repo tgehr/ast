@@ -2221,7 +2221,7 @@ abstract class Scope{
 				}
 			}
 			if(!meaning.isSemError()){
-				error(format("cannot consume `const` %s `%s`",meaning.kind,id), id.loc);
+				error(format("cannot consume `const` %s `%s`",meaning.kind,id.displayName), id.loc);
 				meaning.setSemForceError();
 			}
 			typeConstBlockNote(meaning,this);
@@ -2232,7 +2232,7 @@ abstract class Scope{
 		else enum forgetsWitness=false;
 		if(meaning.isConst&&!forgetsWitness){
 			if(!meaning.isSemError()){
-				error(format("cannot consume `const` %s `%s`",meaning.kind,id), id.loc);
+				error(format("cannot consume `const` %s `%s`",meaning.kind,id.displayName), id.loc);
 				note("declared `const` here", meaning.loc);
 				meaning.setSemForceError();
 			}
@@ -2251,7 +2251,7 @@ abstract class Scope{
 					return true; // (as in `consume`: the function of the loop only changes the components that the analysis of the loop allowed, e.g., `a` for `a[2]` in `if a[0] { a[1]:=X(a[1]); repeat 2 { a[2]:=Z(a[2]); } }`)
 			if(!meaning.isSemError()){
 				if(read !is id){
-					error(format("cannot consume `const` %s `%s`",meaning.kind,id), id.loc);
+					error(format("cannot consume `const` %s `%s`",meaning.kind,id.displayName), id.loc);
 					note(format("%s was made `const` here", meaning.kind), read.loc);
 				}else{
 					import ast.semantic_:nonLiftedError;
@@ -3338,7 +3338,7 @@ abstract class Scope{
 			if(explainChangedCapture(decl,this)) return;
 		}
 		if(!dep.isTop||!dep.lostVar||!dep.lostAt||dep.lostVar.getId==decl.getId) return;
-		note(format("`%s` depends on `%s`, which is consumed here",decl.getName,dep.lostVar.getName),dep.lostAt.loc);
+		note(format("`%s` depends on `%s`, which is consumed here",displayName(decl),displayName(dep.lostVar)),dep.lostAt.loc);
 		if(dep.lostAt.sstate==SemState.started) dep.lostAt.setSemError(); // (being looked up: no additional note that the lookup caused the error)
 	}
 	final bool dependencyLostByError(Declaration decl){ // (error recovery: e.g., of `v` after `v:=dup(q); w:=dup(tqx(q));`, as for `explainUnforgettable`)
@@ -3906,7 +3906,7 @@ abstract class Scope{
 				if(!osym||cast(DeadDecl)osym){
 					splitSym();
 					if(!scopes[0].canForgetAppend(sym)&&!consumedByError(sym.getId)&&!scopes[0].dependencyLostByError(sym)&&!unreachableMerge){
-						error(format("variable `%s` is not consumed", sym.getName), sym.loc);
+						error(describe(sym)~" is not consumed", sym.loc);
 						scopes[0].explainUnforgettable(sym);
 						errors=true;
 					}
@@ -3954,7 +3954,7 @@ abstract class Scope{
 								if(sym.isSemCompleted()&&osym.isSemCompleted()){
 									auto symOk=scopes[0].canForgetAppend(sym)||scopes[0].dependencyLostByError(sym),osymOk=sc.canForgetAppend(osym)||sc.dependencyLostByError(osym);
 									if((!symOk||!osymOk)&&!unreachableMerge){
-										error(format("variable `%s` is not consumed", sym.getName), sym.loc);
+										error(describe(sym)~" is not consumed", sym.loc);
 										if(!nt) note(format("declared with incompatible types `%s` and `%s` in different branches",ot,st), osym.loc);
 										else if(!symOk) scopes[0].explainUnforgettable(sym);
 										else sc.explainUnforgettable(osym);
@@ -3977,7 +3977,7 @@ abstract class Scope{
 				if(auto gone=goneMention(type)) if(!visibleType(type)){ // (not merged, as for incompatible types on different paths)
 					splitSym();
 					if(!scopes[0].canForgetAppend(sym)&&!consumedByError(sym.getId)&&!scopes[0].dependencyLostByError(sym)&&!unreachableMerge){
-						error(format("variable `%s` is not consumed", sym.getName), sym.loc);
+						error(describe(sym)~" is not consumed", sym.loc);
 						scopes[0].explainUnforgettable(sym);
 						note(format("its type `%s` mentions `const` variable `%s`, which is not visible after its block",type,gone.getName),gone.loc);
 						errors=true;
@@ -4104,7 +4104,7 @@ abstract class Scope{
 					sym=sc.split(sym,null);
 					forgotten.insert(sym);
 					if(!sc.canForgetAppend(sym)&&!consumedByError(sym.getId)&&!sc.dependencyLostByError(sym)&&!unreachableMerge){
-						error(format("variable `%s` is not consumed", sym.getName), sym.loc);
+						error(describe(sym)~" is not consumed", sym.loc);
 						sc.explainUnforgettable(sym);
 						errors=true;
 					}
@@ -5193,7 +5193,9 @@ private:
 }
 
 class WithTransTrial{ // silq: token identifying one activation of the trial analysis of a `with` transformation (whose effects on scopes not belonging to the trial are rolled back)
+	Scope scope_; // (of the `with` statement)
 	bool active=true;
+	this(Scope scope_){ this.scope_=scope_; }
 	SetX!Declaration accessedAggregates; // variables accessed as a whole (not only through components) in the transformation (see `accessRoot`)
 	Expression[] accessedComponents; // components accessed as a whole in the transformation (e.g., `x[1]` in `dup(x[1])`, but not in `x[1][0]`; also slices)
 	SetX!Id liftedComponents; // replacement candidates for consumed components of lifted aggregates (which could be duplicated)
@@ -5644,7 +5646,7 @@ class CapturingScope(T): NestedScope{
 			parent.tryUncomputeTypeDependents(meaning,id); // (an update of the variable: its dependents that do not decay before the statement are forgotten early, as for an update there, see `ast.semantic_.closureUpdates` and `checkConsumable`)
 		static if(language==silq&&is(T==FunctionDef)) if(kind!=Lookup.constant&&!id.isSemError()&&(meaning.isLinear()||id.byRef||id.moved||meaning.name&&meaning.name.id in decl.consumingCaptures)){
 			if(auto mention=signatureMention(decl,meaning)){ // (the type of the function would mention the consumed variable, e.g., `t` for `λ(x:!𝔹^t){ t=3; return t; }`)
-				origin.error(format("cannot consume `const` %s `%s`",meaning.kind,id),id.loc);
+				origin.error(format("cannot consume `const` %s `%s`",meaning.kind,id.displayName),id.loc);
 				import ast.semantic_:typeDependency;
 				if(auto p=cast(Parameter)mention) origin.note(format("`%s` cannot be consumed because the %s of parameter `%s` depends on it",meaning.name,typeDependency(p,meaning),p.getName),p.loc);
 				else origin.note(format("`%s` cannot be consumed because the return type `%s` depends on it",meaning.name,decl.rret),decl.rret.loc);

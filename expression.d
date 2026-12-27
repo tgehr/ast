@@ -1490,6 +1490,11 @@ class Identifier: Expression{
 		static if(language==silq) return _brk((moved?"move(":"")~(classical?"!":"")~name~(moved?")":""));
 		else return _brk(name);
 	}
+	@property string displayName(){ // (for messages: without the `move` around it, e.g., `t` for the variable in `move(t)`)
+		if(auto initializer=temporaryInitializer()) return initializer;
+		static if(language==silq) return (classical?"!":"")~name;
+		else return name;
+	}
 	string temporaryInitializer(){
 		auto vd=meaning?cast(VarDecl)meaning.canonicalSource:null;
 		if(!vd||!vd.isTemporary||!vd.initializer) return null;
