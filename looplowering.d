@@ -9314,12 +9314,17 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 			else if(auto we=cast(WhileExp)st) definedFirst(we.bdy.s,consumed,later,loops);
 		}
 	}
-	static bool returningBranch(Expression e){ // (a conditional with a branch that returns on every path, while the other one does not return: the code after it continues the other branch, see `guard`)
+	static bool returningBranch(Expression e){ // (a conditional with a branch that returns on every path, while the other one does not: the code after it continues the other branch, see `guard`)
 		auto ite=cast(IteExp)e;
 		if(!ite) return false;
 		bool r1=endsWithReturn(ite.then),r2=ite.othw&&endsWithReturn(ite.othw);
-		bool c1=containsReturn(ite.then),c2=ite.othw&&containsReturn(ite.othw);
-		return r1&&!c2||r2&&!c1;
+		return r1!=r2;
+	}
+	static CompoundExp partialBranch(Expression e){ // (the other branch if it returns on some paths)
+		if(!returningBranch(e)) return null;
+		auto ite=cast(IteExp)e;
+		auto other=endsWithReturn(ite.then)?ite.othw:ite.then;
+		return other&&containsReturn(other)?other:null;
 	}
 	// (`prefix`: the variables that the code before `stms` mentions; the variables after the loop that it does not mention
 	// may be forgotten when the loop body starts, e.g., if it only defines them again; `reached`: the code that the paths
@@ -9343,15 +9348,21 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 			foreach(n;carried) usedLater.insert(n);
 			SetX!Id consumedBefore;
 			definedFirst([st],consumedBefore,usedLater,false);
+			auto partial=partialBranch(st); // (`rest` is checked as the rest of this branch, see below)
+			Expression returning=st;
+			if(partial){
+				auto ite=cast(IteExp)st;
+				returning=partial is ite.then?ite.othw:ite.then;
+			}
 			auto used=names(returningBranch(st)?cont:rest~cont),inStm=names([st]);
-			visitStm(st,(Expression x){
+			visitStm(returning,(Expression x){
 				if(auto ret=cast(ReturnExp)x) if(auto consumed=erpConsumedBeforeReturn.getPtr(erpKey(ret)))
 					foreach(n;*consumed) if(n in inStm&&n in used) ok=false;
 			});
 			// (as do the variables that a return in `st` makes unforgettable: the rewritten loop keeps them on the path that returns,
 			// e.g., `o` in `o:=dup(x); if c { if d { return measure(x); } } b:=measure(o);`)
 			auto kept=names(returningBranch(st)?reached:rest~reached);
-			visitStm(st,(Expression x){
+			visitStm(returning,(Expression x){
 				if(auto ret=cast(ReturnExp)x) if(auto info=erpReturns.getPtr(erpKey(ret)))
 					foreach(n;info.unforgettable) if(n in kept) ok=false;
 			});
@@ -9372,6 +9383,11 @@ Expression[] erpLoopExplicit(Expression loop,FunctionDef fd){
 			if(auto ite=cast(IteExp)st){
 				foreach(n;names([ite.cond])) before.insert(n);
 				auto r=returningBranch(st)?reached:rest~reached;
+				if(partial){
+					checkGuards((cast(CompoundExp)returning).s,rest~cont,before,r);
+					checkGuards(partial.s~rest,cont,before,reached);
+					break;
+				}
 				checkGuards(ite.then.s,rest~cont,before,r);
 				if(ite.othw) checkGuards(ite.othw.s,rest~cont,before,r);
 			}else if(auto ce=cast(CompoundExp)st) checkGuards(ce.s,rest~cont,before,rest~reached);

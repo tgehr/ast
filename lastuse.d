@@ -1221,8 +1221,12 @@ final class LastUse{
 					nested.symtabRemove(copy);
 					if(copy is result||nested.dependencyTracked(copy))
 						nested.pushDependencies(copy,false);
-					if(use&&!use.constLookup&&!use.implicitDup)
-						nested.recordConsumption(copy,use);
+					if(use?!use.constLookup&&!use.implicitDup:!!explanationUse){
+						auto earlyReturn=copy.forgottenBeforeEarlyReturn;
+						if(!earlyReturn) copy.forgottenBeforeEarlyReturn=result.forgottenBeforeEarlyReturn;
+						nested.recordConsumption(copy,use?use:explanationUse);
+						copy.forgottenBeforeEarlyReturn=earlyReturn;
+					}
 					if(auto lu=nested.lastUses.get(copy,true))
 						lu.markConsumed(use,isForget&&!lu.dep.isTop,false,null,true);
 				}
@@ -1473,9 +1477,7 @@ final class LastUse{
 				if(earlyReturn&&enclosing&&before.forgottenBeforeEarlyReturn is earlyReturn){ // (a nested branch returns where it cannot forget it: forgotten on entry of this branch instead of before its split, so a later use in this branch is explained as for a version forgotten before the conditional)
 					before.forgottenBeforeEarlyReturn=null;
 					forgotten.forgottenBeforeEarlyReturn=earlyReturn;
-					explanationUse=new Identifier(forgotten.getId);
-					explanationUse.loc=forgotten.loc;
-					explanationUse.meaning=forgotten;
+					explanationUse=useAtDeclaration(forgotten);
 				}
 				if(isBranch(scope_)){
 					atSplit=true;
@@ -1485,6 +1487,7 @@ final class LastUse{
 				break;
 			case lazyMerge:
 				useFromMergedScopes();
+				if(!use&&!explanationUse&&decl.forgottenBeforeEarlyReturn) explanationUse=useAtDeclaration(decl);
 				consume(false);
 				foreach(i,nsc;nestedScopes){
 					auto cdecl=versionIn(decl,nestedScopes[i]);
@@ -1624,12 +1627,19 @@ final class LastUse{
 		}
 		foreach(nsc;nestedScopes){
 			if(auto lu=nsc.lastUses.get(versionIn(decl,nsc),true)){
-				if(lu.use){
-					explanationUse=lu.use;
+				if(!lu.use&&lu.kind==Kind.lazyMerge) lu.useFromMergedScopes(); // (nested conditionals)
+				if(lu.use||lu.explanationUse){
+					explanationUse=lu.use?lu.use:lu.explanationUse;
 					return;
 				}
 			}
 		}
+	}
+	private static Identifier useAtDeclaration(Declaration decl){
+		auto r=new Identifier(decl.getId);
+		r.loc=decl.loc;
+		r.meaning=decl;
+		return r;
 	}
 	private LastUse mergedLazily(){ // (the lazy merge in the enclosing scope of the version of `decl` in the branch of this last use, if this is its last use there)
 		auto nsc=cast(NestedScope)scope_;
@@ -3167,7 +3177,7 @@ void checkBranchOrder(Scope sc,BlockScope[] branches){ // (the code generator sp
 	foreach(k;numVars..events.length){
 		auto e=events[k];
 		if(!e.need||!e.active||reported(e.lu.decl)) continue;
-		if(!reaches(e.var,k)){
+		if(!fixed||!reaches(e.var,k)){
 			interleave=true;
 			continue;
 		}

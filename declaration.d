@@ -1064,6 +1064,7 @@ class EarlyReturnForgottenDecl: ConsumedDecl{
 		import std.format:format;
 		if(isSemError()) return true; // (report only once)
 		setSemForceError();
+		static if(language==silq) imported!"ast.semantic_".refreshAfterChange(decl,sc);
 		sc.error(notConsumedMessage(decl),decl.loc);
 		sc.note("at function return",ret.loc);
 		sc.note(format("`%s` cannot be forgotten before the conditional, as it is used again here",decl.getName),id.loc);

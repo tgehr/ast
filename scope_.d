@@ -2531,6 +2531,27 @@ abstract class Scope{
 	void note(lazy string err, Location loc){handler.note(sourceNames(err),loc);}
 	void message(lazy string msg, Location loc){handler.message(sourceNames(msg),loc);}
 
+	static if(language==silq)
+	private Declaration[] unavailableFirst(Declaration[] decls){ // (those that depend on something that is not available any more come first, each after the ones that it depends on: they are forgotten where it was available, after the variables that depend on them, e.g., first `v`, then `w` for `v:=!y; w:=!v; …; y:=X(y); if c{ return y; }`)
+		SetX!Declaration checked,unavailable;
+		Declaration[] first;
+		bool check(Declaration d){
+			if(d in checked||cast(DeadDecl)d||!dependencyTracked(d)) return d in unavailable;
+			checked.insert(d);
+			auto dep=getDependency(d);
+			bool r=dep.isTop;
+			foreach(e;dep.dependencies) if(check(e)) r=true;
+			if(!r) return false;
+			unavailable.insert(d);
+			first~=d;
+			return true;
+		}
+		foreach(d;decls) check(d);
+		if(!first.length) return decls;
+		SetX!Declaration all;
+		foreach(d;decls) all.insert(d);
+		return first.filter!(d=>d in all).array~decls.filter!(d=>d !in unavailable).array;
+	}
 	final bool close(T)(T loc)if(is(T==Scope)||is(T==ReturnExp)){
 		import ast.semantic_: unrealizable,typeConstBlocked;
 		bool errors=false;
@@ -2550,6 +2571,7 @@ abstract class Scope{
 			static bool dropped(Declaration d){ return false; }
 			pending=rnsymtab.liveValues();
 		}
+		static if(language==silq) pending=unavailableFirst(pending);
 		SetX!Declaration blockedAtStart; // (forgotten after the live variables whose types mention them, e.g., `n` after `y:=vector(n,0:!𝔹)`)
 		Declaration[] blockedList;
 		foreach(d;pending) if(!cast(DeadDecl)d&&!d.isSemError()&&!dropped(d)&&typeConstBlocked(d,this)){ blockedAtStart.insert(d); blockedList~=d; }

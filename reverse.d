@@ -1204,8 +1204,8 @@ private void reportForget(ForgetExp fe,Scope sc){ // (reports that the reversal 
 }
 static if(language==silq) private bool withinTransformation=false; // (within the transformation of a `with` statement, whose inverse is also compiled)
 static if(language==silq)
-private Expression lowerClosureDefine(FunctionDef fd,Expression value,Location loc,Scope sc){ // (the reversal of a function that returns a closure takes it apart, e.g., `x:=__captures[𝔹,φ](f);` for `f:=λ(z:𝔹)⇒(x,z);`, where `φ` is the type of `f`; the values that the closure only copies are uncomputed, e.g., `y` for `λ()⇒(x,dup(y))`; `null` if a type is not known)
-	import ast.semantic_:contextDecls,typeForDecl;
+private Expression lowerClosureDefine(FunctionDef fd,Expression value,Location loc,Scope sc){ // (the reversal of a function that returns a closure takes it apart, e.g., `x:=__captures[𝔹,φ](f);` for `f:=λ(z:𝔹)⇒(x,z);`, where `φ` is the type of `f`; the values that the closure only copies are uncomputed, e.g., `y` for `λ()⇒(x,dup(y))`, and its classical ones are checked; `null` if a type is not known)
+	import ast.semantic_:contextDecls,typeForDecl,cmpType;
 	Expression[] targets,types,forgets;
 	Expression identifier(Id name){ auto id=mk!Identifier(loc,name); return id; }
 	if(!fd.ftype) return null;
@@ -1217,7 +1217,7 @@ private Expression lowerClosureDefine(FunctionDef fd,Expression value,Location l
 		if(!comp&&!type.isClassical()&&fd.isConsumedCapture(d)){ targets~=identifier(d.name.id); continue; }
 		auto name=freshName();
 		targets~=identifier(name);
-		if(!type.isClassical()) forgets~=mk!ForgetExp(loc,identifier(name),comp?comp.access.copy():identifier(d.name.id));
+		if(!type.isClassical()||cmpType!true(type,type)) forgets~=mk!ForgetExp(loc,identifier(name),comp?comp.access.copy():identifier(d.name.id));
 	}
 	if(!targets.length) return null;
 	Expression tuple(Expression[] es){
@@ -1228,7 +1228,7 @@ private Expression lowerClosureDefine(FunctionDef fd,Expression value,Location l
 	Expression result=types.length==1?types[0]:tupleTy(types);
 	auto args=mk!TupleExp(loc,[result.copy(),fd.ftype.copy()]);
 	auto fun=mk!CallExp(loc,getPreludeSymbol("__captures",loc,sc),args,true,false);
-	auto call=mk!CallExp(loc,fun,value,false,false);
+	auto call=mk!CallExp(fd.loc,fun,value,false,false); // (the location tells the simulator which function creates the closure)
 	auto def=mk!DefineExp(loc,tuple(targets),call);
 	auto r=mk!CompoundExp(loc,[cast(Expression)def]~forgets);
 	return r;

@@ -2702,14 +2702,73 @@ private Expression quotient(Expression e,Expression factor){ // (`q` where `e` h
 	auto c=me.e1.asIntegerConstant(true),d=factor.asIntegerConstant(true);
 	return c&&d&&d.get!=0&&c.get%d.get==0?product(c.get/d.get,me.e2):null;
 }
+private Expression logarithm(Expression e,ℤ base)in{ // (the natural number `x` where `e` has the form `base^x`, e.g., `10` for `1024` and `2`, `k+1` for `2·2^k` and `2`, or `k` for `2^(2·k)` and `4`, or `null`)
+	assert(base>1);
+}do{
+	import ast.type:ℕt;
+	if(auto c=e.asIntegerConstant(true)){
+		ℤ n=c.get,x=0;
+		if(n<1) return null;
+		for(;n%base==0;n/=base) x+=1;
+		return n==1?LiteralExp.makeInteger(x):null;
+	}
+	if(auto me=cast(MulExp)e){
+		auto x1=logarithm(me.e1,base),x2=x1?logarithm(me.e2,base):null;
+		if(!x2) return null;
+		ℤ constant=0;
+		Expression[] rest;
+		foreach(x;[x1,x2]) foreach(y;summands(x)){
+			if(auto c=y.asIntegerConstant(true)) constant+=c.get;
+			else rest~=y;
+		}
+		return sum(rest,constant,ℕt(true),e.loc);
+	}
+	auto pe=cast(PowExp)e;
+	if(!pe||!pe.e2.type||!isSubtype(pe.e2.type,ℕt(true))) return null;
+	if(auto x=logarithm(pe.e1,base)){
+		if(auto c=x.asIntegerConstant(true)) return c.get==0?x:product(c.get,pe.e2);
+		auto r=new MulExp(x,pe.e2);
+		r.loc=e.loc;
+		r.type=ℕt(true);
+		r.setSemCompleted();
+		return r.eval();
+	}
+	if(auto c=pe.e1.asIntegerConstant(true)) if(c.get>1) if(auto x=logarithm(LiteralExp.makeInteger(base),c.get)) return quotient(pe.e2,x);
+	return null;
+}
+private Expression root(ℤ n,ℤ degree){ // (as a literal, or `null`)
+	auto r=integerRoot(n,degree);
+	return r<0?null:LiteralExp.makeInteger(r);
+}
+ℤ integerRoot(ℤ n,ℤ degree){ // (the natural number whose power with the exponent `degree` is `n`, or `-1`)
+	if(n<0||degree<1) return ℤ(-1);
+	ℤ low=0,high=n+1; // (`low^degree<=n` and `high^degree>n`)
+	bool exceeds(ℤ x){
+		if(x<=1) return x>n;
+		ℤ power=1;
+		for(ℤ i=0;i<degree;i+=1) if((power*=x)>n) return true;
+		return false;
+	}
+	while(high-low>1){
+		auto middle=(low+high)/2;
+		if(exceeds(middle)) high=middle;
+		else low=middle;
+	}
+	if(low>1){
+		ℤ power=1;
+		for(ℤ i=0;i<degree;i+=1) power*=low;
+		if(power!=n) return ℤ(-1);
+	}else if(low!=n) return ℤ(-1);
+	return low;
+}
 private bool isUndetermined(Expression e,ref MapSX!(Id,Expression.UnificationResult) subst,size_t variables=1){ // (`e` mentions `variables` or more of the variables that the unification has not determined yet)
 	import ast.type:freeIdentifiers;
 	Id[] ids;
 	foreach(id;e.freeIdentifiers) if(auto p=subst.getPtr(id.id)) if(!p.lowerBound&&!p.upperBound&&!ids.canFind(id.id)) ids~=id.id;
 	return ids.length>=variables;
 }
-bool hasUndeterminedSum(Expression type,ref MapSX!(Id,Expression.UnificationResult) subst){ // (a sum or a product of variables that other types can determine, which the unification matches first, e.g., `𝔹^(m+n)` in `𝔹^(m+n) × 𝔹^n`)
-	return type.subexpressions.any!(x=>(cast(AddExp)x||cast(MulExp)x)&&isUndetermined(x,subst,2));
+bool hasUndeterminedSum(Expression type,ref MapSX!(Id,Expression.UnificationResult) subst){ // (a sum, a product or a power of variables that other types can determine, which the unification matches first, e.g., `𝔹^(m+n)` in `𝔹^(m+n) × 𝔹^n`)
+	return type.subexpressions.any!(x=>(cast(AddExp)x||cast(MulExp)x||cast(PowExp)x)&&isUndetermined(x,subst,2));
 }
 private bool isLogicToken(TokenType op){ return op==Tok!"&&"||op==Tok!"||"; }
 template BinaryExpParent(TokenType op)if(isLogicToken(op)){ alias BinaryExpParent = ALogicExp; }
@@ -2902,7 +2961,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		auto be=cast(typeof(this))rhs;
-		static if(util.among(op,Tok!"+",Tok!"-",Tok!"sub",Tok!"·")){
+		static if(util.among(op,Tok!"+",Tok!"-",Tok!"sub",Tok!"·",Tok!"^")){
 			bool operands(Expression r1,Expression r2){ return attempt(subst,(ref nsubst)=>e1.unify(r1,nsubst,meet)&&e2.unify(r2,nsubst,meet)); }
 			if(be&&operands(be.e1,be.e2)) return true;
 		}else if(be) return e1.unify(be.e1,subst,meet)&&e2.unify(be.e2,subst,meet);
@@ -2911,7 +2970,13 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 			bool open(Expression e){ return e.freeIdentifiers.any!(x=>!!(x.id in subst)); }
 			auto factor=open(e1)?e2:e1,rest=open(e1)?e1:e2;
 			if(!open(factor)&&open(rest)) if(auto q=.quotient(rhs,factor)) return rest.unify(q,subst,meet);
+			if(open(factor)&&isUndetermined(e1,subst)!=isUndetermined(e2,subst)){ // (e.g., `3` for `n` in `2^n·m` and `24` if `m` is `3`)
+				auto first=isUndetermined(e1,subst);
+				if(auto q=.quotient(rhs,known(first?e2:e1,subst))) if(attempt(subst,(ref nsubst)=>(first?e1:e2).unify(q,nsubst,meet))) return true;
+			}
+			if(isUndetermined(e1,subst)&&e1==e2&&unifyRoot(e1,ℤ(2),rhs,subst,meet)) return true;
 		}
+		static if(op==Tok!"^") if(unifyPower(rhs,subst,meet)) return true;
 		static if(op==Tok!"+") return unifyArithmetic(rhs,subst,meet)||attempt(subst,(ref nsubst)=>unifySum(rhs,nsubst,meet))||attempt(subst,(ref nsubst)=>unifySum(rhs,nsubst,meet,true))||unifyLinear(rhs,subst,meet);
 		else static if(op==Tok!"·") return unifyArithmetic(rhs,subst,meet)||unifyLinear(rhs,subst,meet);
 		else static if(util.among(op,Tok!"-",Tok!"sub")){
@@ -2932,6 +2997,27 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		sum.type=type;
 		sum.setSemCompleted();
 		return id.unify(sum.eval(),subst,meet);
+	}
+	static if(op==Tok!"·"||op==Tok!"^")
+	private static bool unifyRoot(Expression base,ℤ degree,Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){ // (natural numbers, e.g., `3` for `n` in `n^2` and `9`)
+		import ast.type:ℕt;
+		auto n=rhs.asIntegerConstant(true);
+		if(!n||!base.type||!isSubtype(base.type,ℕt(true))) return false;
+		auto r=.root(n.get,degree);
+		return r&&base.unify(r,subst,meet);
+	}
+	static if(op==Tok!"^")
+	private bool unifyPower(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){ // (natural numbers, where the exponent for a known base or the base for a known exponent is unique, e.g., `10` for `n` in `2^n` and `1024`)
+		import ast.type:ℕt;
+		if(!e1.type||!isSubtype(e1.type,ℕt(true))||!e2.type||!isSubtype(e2.type,ℕt(true))||!rhs.type||!isSubtype(rhs.type,ℕt(true))) return false;
+		if(auto base=known(e1,subst).asIntegerConstant(true)){
+			if(base.get<2) return false;
+			auto x=.logarithm(rhs,base.get);
+			if(!x) x=imported!"ast.semantic_".exponentByArithmetic(rhs,base.get);
+			return x&&e2.unify(x,subst,meet);
+		}
+		auto exponent=known(e2,subst).asIntegerConstant(true);
+		return exponent&&unifyRoot(e1,exponent.get,rhs,subst,meet);
 	}
 	private static Expression known(Expression x,ref MapSX!(Id,UnificationResult) subst){ // (with the values of the variables that the unification has determined)
 		import ast.type:freeIdentifiers;
@@ -4941,10 +5027,13 @@ final class ComponentRefresh{ // (a variable that a definition computes from com
 	// (what the value reads)
 	SetX!Id variables;
 	MapX!(Id,Expression[]) components; // (of variables that are read in no other way; unanalyzed)
+	SetX!Id sources_; // (what the definitions of these variables read except for components, and so on)
 	// (the current analysis, between the definition and `statement`)
 	Q!(Declaration,Declaration)[] sources; // (the versions of `variables` and of the variable itself at the definition and those with the same values that such statements define, and what they stand for, see `Declaration.canonicalSource`)
 	MapX!(Id,Expression[]) analyzed; // (`components`)
-	Scope[] changed; // (where something else than other components changed)
+	Q!(Scope,const(char)*)[] changed; // (where something else than other components changed: the scopes and the locations of the innermost statements)
+	Q!(Scope,const(char)*)[] sourcesChanged; // (where `sources_` changed, after which the variables that the value reads cannot be uncomputed)
+	const(char)*[] otherChanges; // (the locations in `sourcesChanged` before `statement`)
 	bool active,verified;
 	const(char)* loopEnd; // (the location of a loop that `--remove-loops` lowers and after whose analysis the value is still the same)
 }

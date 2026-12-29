@@ -347,7 +347,7 @@ class Checker {
 		visExpr(e.e);
 		kept = kept.filter!(k => !*vars.getPtr(k.id)).array;
 		foreach(k; kept) *vars.getPtr(k.id) = k.decl;
-		expectConvertible(e.e, fd.ret, ast_exp.TypeAnnotationType.annotation);
+		expectConvertible(e.e, fd.ret, ast_exp.TypeAnnotationType.annotation, nscope);
 		foreach(k; kept) *vars.getPtr(k.id) = null;
 		// TODO: check that quantum-controlled ReturnExp does not return a classical value
 		foreach(decl; e.forgottenVars) {
@@ -1563,13 +1563,15 @@ class Checker {
 		assert(0, format("ERROR: Expected moved %s on %s: << %s >>", why, e.loc, e));
 	}
 
-	void expectConvertible(ast_exp.Expression e, ast_exp.Expression ty, ast_ty.TypeAnnotationType annotationType) {
-		expectConvertible(e, e.type, ty, annotationType);
+	void expectConvertible(ast_exp.Expression e, ast_exp.Expression ty, ast_ty.TypeAnnotationType annotationType, ast_scope.Scope facts = null) {
+		expectConvertible(e, e.type, ty, annotationType, facts);
 	}
 
-	void expectConvertible(ast_exp.Expression e, ast_exp.Expression from, ast_exp.Expression to, ast_ty.TypeAnnotationType annotationType) {
+	void expectConvertible(ast_exp.Expression e, ast_exp.Expression from, ast_exp.Expression to, ast_ty.TypeAnnotationType annotationType, ast_scope.Scope facts = null) { // (`facts`: the scope whose facts the conversion may need, e.g., the branch of `if n=0` for a value of type `𝔹^1` that a function with the result type `𝔹^(n+1)` returns)
 		import ast.conversion;
-		auto conv = typeExplicitConversion!true(from, to, annotationType, from is e.type ? ast_ty.statedType(e) : null); // (with the type that the program states for `e`, as the analysis)
+		auto stated = from is e.type ? ast_ty.statedType(e) : null; // (the type that the program states for `e`, as the analysis)
+		auto conv = typeExplicitConversion!true(from, to, annotationType, stated);
+		if(!conv && facts) conv = typeExplicitConversion!true(from, ast_sem.rescope(to, facts), annotationType, stated);
 		// check witness generation
 		assert(conv, format("ERROR: Expected %s of type %s to be convertible to type %s", e, from, to));
 		visConv(conv);

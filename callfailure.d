@@ -941,6 +941,29 @@ bool getSizes(Expression from,Expression to,out Expression fromSize,out Expressi
 	return false;
 }
 
+/// (as `getSizes`, for residues)
+bool getModuli(Expression from,Expression to,out Expression fromSize,out Expression toSize,out string what){
+	auto fm=isℤmodTy(from), tm=isℤmodTy(to);
+	if(!fm||!tm||fm.isStar!=tm.isStar||!fm.isClassical&&tm.isClassical) return false;
+	fromSize=fm.N, toSize=tm.N, what="modulus";
+	return true;
+}
+
+/// whether unification finds the only value of the variable in `size` for which `size` is a given constant, if there is one,
+/// e.g., for `2^(n+1)`
+bool hasUniqueSolution(Expression size){
+	if(cast(Identifier)size) return true;
+	auto be=cast(ABinaryExp)size;
+	if(!be) return false;
+	auto c1=be.e1.asIntegerConstant(true), c2=be.e2.asIntegerConstant(true);
+	if(!!c1==!!c2) return false;
+	auto rest=c1?be.e2:be.e1, c=c1?c1.get:c2.get;
+	if(cast(PowExp)be){ if(c1?c<2:c<1) return false; }
+	else if(cast(MulExp)be){ if(c==0) return false; }
+	else if(!cast(AddExp)be&&!cast(SubExp)be&&!cast(NSubExp)be) return false;
+	return hasUniqueSolution(rest);
+}
+
 /// whether integer `v` is in the range of fixed-size integer type `fit` (if the range is known)
 bool fitsInto(ℤ v,FixedIntTy fit,out ℤ lo,out ℤ hi){
 	auto b=fit.bits.eval().asIntegerConstant();
@@ -1203,12 +1226,15 @@ bool explainInferenceFailure(CallExp ce,ProductTy ft,ProductTy cod,Scope sc,stri
 		}
 		Expression asize,psize;
 		string what;
-		if(getSizes(aty,pty,asize,psize,what)&&psize.hasAnyFreeVar(names)){ // (unification only solves simple equations)
+		if((getSizes(aty,pty,asize,psize,what)||getModuli(aty,pty,asize,psize,what))&&psize.hasAnyFreeVar(names)){ // (unification only solves simple equations)
 			auto unknowns=iota(names.length).filter!(k=>psize.hasFreeVar(names[k])).map!(k=>format("`%s`",displayName(k))).join(", ");
-			sc.note(format("cannot determine %s such that %s `%s` equals `%s`",unknowns,what,display(psize),display(asize)),argLoc(i));
+			auto unsolvable=asize.asIntegerConstant(true)&&hasUniqueSolution(psize);
+			sc.note(format(unsolvable?"there is no %s such that %s `%s` equals `%s`":"cannot determine %s such that %s `%s` equals `%s`",unknowns,what,display(psize),display(asize)),argLoc(i));
+			if(unsolvable) goto Ldeclared;
 			auto callee=calleeText(ce);
 			sc.note(format("square-bracket arguments can be provided explicitly: `%s[…](…)`",callee?callee:operandText(ce.e)),ce.loc);
 		}else explainMismatch(sc,aexps[i],aty,pty,argLoc(i),!pty.hasAnyFreeVar(names));
+	Ldeclared:
 		if(showDecls(roundDecls)) sc.note(format("%s declared here",describeParam(cod,roundDecls,i)),roundDecls[i].loc);
 		return true;
 	}
