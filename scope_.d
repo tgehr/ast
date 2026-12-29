@@ -1870,10 +1870,20 @@ abstract class Scope{
 			return source.scope_&&!source.scope_.isNestedIn(this);
 		}
 		if(auto cur=rnsymtab.get(id,null)) return !cast(DeadDecl)cur&&keeps(cur);
+		bool leaves(Scope s){ // (in a branch that returns, see `BlockScope.leavesByReturn`, e.g., the first one of `if c { x:=X(x); return x; } else if d { return x; }`)
+			static if(language==silq)
+				for(auto nsc=cast(NestedScope)s;nsc&&nsc !is this&&nsc.isNestedIn(this);nsc=cast(NestedScope)nsc.parent)
+					if(auto bs=cast(BlockScope)nsc) if(bs.leavesByReturn) return true;
+			return false;
+		}
 		bool found=false;
 		foreach(p;pendingConsumptions) if(p[0].getId==id){
-			if(!keeps(p[0])||!p[1].scope_||!p[1].scope_.isNestedIn(path)) return false;
+			if(!keeps(p[0])||!p[1].scope_||!p[1].scope_.isNestedIn(path)&&!leaves(p[1].scope_)) return false;
 			found=true;
+		}
+		if(auto nsc=cast(NestedScope)this){ // (a variable that is forgotten where a branch returns, e.g., `t` for `if c { x:=X(x); return (x,u); }` after `t:=!x; u:=y⊕t;`)
+			if(id in nsc.forgottenOtherwise) return false;
+			if(id in nsc.forgottenByReturns) return true;
 		}
 		return found;
 	}
@@ -2083,6 +2093,7 @@ abstract class Scope{
 		decl.scope_=this;
 	}
 	Declaration[] consumedOuter;
+	SetX!Id forgottenByReturns,forgottenOtherwise; // (the names of those that are forgotten without a use, in nested branches that return, see `BlockScope.leavesByReturn`, or in other code)
 	Declaration[] splitVars;
 	final void splitVar(Declaration splitFrom,Declaration splitInto){
 		if(splitFrom.isSemError())
@@ -2183,12 +2194,13 @@ abstract class Scope{
 	}
 
 	protected bool consumedOnDivergingPath=false; // (by a nested scope, on a path that does not reach the end of a branch, see `NestedScope.consumeImpl`)
+	protected bool consumedOnReturningPath=false; // (such a path in a branch that returns on some path, see `BlockScope.leavesByReturn`)
 	protected Declaration consumeImpl(Declaration odecl,Declaration ndecl,ref Expression type,bool remove,Identifier use,Expression consumedComponent=null,bool splitting=false)in{
 		assert(odecl is ndecl||!remove);
 	}do{
 		assert(odecl.scope_ is this&&ndecl.scope_ is this);
 		auto onDivergingPath=consumedOnDivergingPath; // (by a nested scope, see `NestedScope.consumeImpl`)
-		consumedOnDivergingPath=false;
+		consumedOnDivergingPath=consumedOnReturningPath=false;
 		lastUses.prepareChange(odecl);
 		if(rnsymtab.get(odecl.getId,null) !is odecl) return null;
 		if(remove){
@@ -2527,7 +2539,10 @@ abstract class Scope{
 			return msg;
 		}
 	}else private static string sourceNames(string msg){ return msg; }
-	void error(lazy string err, Location loc){handler.error(sourceNames(err),loc);}
+	void error(lazy string err, Location loc){
+		static if(language==silq) imported!"ast.semantic_".postponeReturns(this);
+		handler.error(sourceNames(err),loc);
+	}
 	void note(lazy string err, Location loc){handler.note(sourceNames(err),loc);}
 	void message(lazy string msg, Location loc){handler.message(sourceNames(msg),loc);}
 
@@ -3847,7 +3862,7 @@ abstract class Scope{
 		}
 		foreach(sc;scopes) if(auto bs=cast(BlockScope)sc){ bs.eagerMerges=null; bs.readsMerged=false; bs.keptValues=SetX!Id.init; bs.keptAfterAbort=false; bs.mergeWitnesses=null; } // (of an earlier analysis)
 		foreach(sc;mergingScopes) if(auto bs=cast(BlockScope)sc) bs.keptContinued=false;
-		static if(language==silq) if(!isLoop&&scopes.all!(s=>LastUse.isBranch(s))){ // (see `BlockScope.keptValues`)
+		static if(language==silq) if(isLoop&&scopes.length==2||scopes.all!(s=>LastUse.isBranch(s))){ // (see `BlockScope.keptValues`; also the start and the body of a loop that returns on some path)
 			SetX!Id keptValues;
 			keys.forEach(scopes[0].rnsymtab,(Declaration d0){
 				Declaration source=null;
@@ -4896,6 +4911,27 @@ abstract class Scope{
 				}
 				r[isConstParamDecl?0:1]~=q(id,decl,typeCopy(type),mayChange);
 			}
+			bool dependsOnMoved(Declaration decl){ // (also through other variables, e.g., `v1` on `a` for `v0:=dup(a); v1:=dup(v0);`)
+				SetX!Declaration seen;
+				bool visit(Declaration x){
+					if(x in seen||!dependencies.tracked(x)) return false;
+					seen.insert(x);
+					auto dep=dependencies.get(x);
+					return dep.isTop?x is decl:dep.dependencies.any!(d=>r[1].any!(m=>m[1] is d)||visit(d));
+				}
+				return visit(decl);
+			}
+			if(unchangedConst) for(bool changed=true;changed;){ // (a variable that the call would forget after it, but whose dependency the call consumes, is consumed as well, e.g., `t` for `t:=!a; for i in 0..3{ c⊕=t; if i=k{ forget(t=!a); return (c,a); } }`)
+				changed=false;
+				foreach(i,ref v;r[0]){
+					if(v[0] !in *unchangedConst||v[2].isClassical()||!dependsOnMoved(v[1])) continue;
+					(*unchangedConst).remove(v[0]);
+					r[1]~=v;
+					r[0]=r[0][0..i]~r[0][i+1..$];
+					changed=true;
+					break;
+				}
+			}
 			foreach(i;0..2) sort!"a[0].str<b[0].str"(r[i]);
 			return r;
 		}
@@ -5420,8 +5456,8 @@ class NestedScope: Scope{
 		assert(odecl is ndecl||!remove);
 	}do{
 		if(this is odecl.scope_) return super.consumeImpl(odecl,ndecl,type,remove,use,consumedComponent,splitting);
-		auto onDivergingPath=consumedOnDivergingPath; // (not for the consumptions that its analysis triggers)
-		consumedOnDivergingPath=false;
+		auto onDivergingPath=consumedOnDivergingPath,onReturningPath=consumedOnReturningPath; // (not for the consumptions that its analysis triggers)
+		consumedOnDivergingPath=consumedOnReturningPath=false;
 		if(rnsymtab.get(odecl.getId,null) !is odecl) return null;
 		lastUses.prepareChange(odecl);
 		import ast.semantic_: typeForDecl;
@@ -5497,17 +5533,21 @@ class NestedScope: Scope{
 				}
 			}
 			auto bs=cast(BlockScope)this;
-			auto divergingPath=(diverges||bs&&bs.completesNoIteration||LastUse.isBranch(this)&&(bs&&(bs.abortsOnEveryPath||bs.returnsBeforeContinuation)||onDivergingPath))&&(!quantumControlled||diverges&&continuedAfterDivergence(this)||passesThrough(this)); // (the consumption is on a path that does not reach the end of this branch, also in a nested conditional, e.g., `x:=(a,true)` in `if l { if m { x:=(a,true); assert(false); } }`)
+			auto divergingPath=(diverges||bs&&bs.completesNoIteration||LastUse.isBranch(this)&&(bs&&(bs.abortsOnEveryPath||bs.returnsBeforeContinuation)||onDivergingPath)||bs&&bs.isLoopBody&&onReturningPath)&&(!quantumControlled||diverges&&continuedAfterDivergence(this)||passesThrough(this)); // (the consumption is on a path that does not reach the end of this branch, also in a nested conditional, e.g., `x:=(a,true)` in `if l { if m { x:=(a,true); assert(false); } }`, nor of this iteration of a loop if the path is in a branch that returns)
+			auto returningPath=divergingPath&&(onReturningPath||bs&&bs.leavesByReturn);
 			Declaration consumeInParent(){
 				auto prev=parent.consumedOnDivergingPath;
+				auto prevReturning=parent.consumedOnReturningPath;
 				parent.consumedOnDivergingPath=divergingPath;
-				scope(exit) parent.consumedOnDivergingPath=prev;
+				parent.consumedOnReturningPath=returningPath;
+				scope(exit){ parent.consumedOnDivergingPath=prev; parent.consumedOnReturningPath=prevReturning; }
 				return parent.consumeImpl(odecl,ndecl,type,true,use,consumedComponent,splitting);
 			}
 			if(auto nndecl=consumeInParent()){
 				pdep=parent.getDependency(nndecl,true);
 				ndecl=nndecl;
 				consumedOuter~=ndecl;
+				if(!use) (onReturningPath?forgottenByReturns:forgottenOtherwise).insert(odecl.getId);
 				auto siblings=getSiblingScopes();
 				if(!siblings.length) processCurrent(); // TODO: get rid of this
 				foreach(sc;siblings){
@@ -5561,7 +5601,10 @@ class NestedScope: Scope{
 				replaceDecl(old,result);
 			return result;
 		}
-		return remove?consume(result,use,consumedComponent,splitting):result;
+		if(!remove) return result;
+		if(onReturningPath) consumedOnDivergingPath=consumedOnReturningPath=true; // (also for the split in this scope, e.g., of a parameter)
+		scope(exit) consumedOnDivergingPath=consumedOnReturningPath=false;
+		return consume(result,use,consumedComponent,splitting);
 	}
 
 	override Declaration lookupImpl(Identifier ident,bool rnsym,bool lookupImports,Lookup kind,Scope origin,DeadDecl[]* failures){
@@ -6054,6 +6097,7 @@ class BlockScope: NestedScope{
 	bool returningConditional=false; // (in a loop body, a branch of the conditional returns on some path, and the code after the conditional does not continue the other branch: a `return` does not end the branch, see `dropsClassicalAtReturn`)
 	bool loweredReturns=false; // (`returningConditional`, but not in the body of a `do`-`while` loop: `--remove-loops` lowers the returns to assignments of the result, of a flag and of dummy values for what they consume, so that the branches reach the merge, see `erpLoopExplicit`)
 	bool returnsOnSomePath=false; // (no eager merges, see `eagerIds` in `Scope.merge`)
+	@property bool leavesByReturn(){ return isBranch&&returnsBeforeContinuation&&returnsOnSomePath; } // (it never reaches its end, and returns on some path, as decided before its analysis: in a loop, its consumptions do not come before the later iterations nor the code after the loop; not for a branch that only aborts, as `--remove-loops` keeps it in the function of the loop, see `ast.looplowering.erpCanPostpone`)
 	bool abortsOnEveryPath=false; // (by `assert(false)`, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`, or under quantum control, where the code generator does not split what only it consumes, see `Scope.passesThrough`: its consumptions of variables from outside do not change the dependencies in the other branch, as at its abort, see `splitForDivergingSibling`)
 	bool returnsBeforeContinuation=false; // (on every path, under classical control, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`: as for `abortsOnEveryPath`, its consumptions of variables from outside do not change the dependencies in the other branch)
 	bool completesNoIteration=false; // (a loop body that aborts or returns on every path, decided before its analysis, not of a `do`-`while` loop, see `ast.semantic_.FixedPointIterState.makeScopes`: the loop runs it at most once, as the conditional for the first iteration that `--remove-loops` lowers it to; as for `abortsOnEveryPath`, its consumptions of variables from outside do not change the dependencies for the code after the loop, which only runs where the loop does not run its body, and a return in it forgets the variables from outside on entry of the body, as in a branch, see `LastUse.forgettableAtSplit`)

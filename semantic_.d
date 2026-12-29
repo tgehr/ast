@@ -2448,6 +2448,10 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	ite.then.blscope_.conditional=ite.othw.blscope_.conditional=ite;
 	foreach(i,b;[ite.then,ite.othw]) b.blscope_.facts=quantumControl?null:branchFacts(ite,!i,sc); // (see `BlockScope.facts`)
 	auto continued=insideDoWhileBody(sc)?null:continuedBranch(ite); // (also in a loop body, where `--remove-loops` puts the code after the conditional into the other branch, see `guard` in `erpLoopExplicit`, or lowers the loop to a function whose body continues it; not yet in the body of a `do`-`while` loop, where the versions that the code after the conditional continues reach the merge after the condition, which does not keep their dependencies, e.g., `t` for `do { t:=dup(x); if k==0 { return x; } c+=1; } while c<3;`, TODO)
+	static if(language==silq) if(!continued&&!quantumControl&&!sc.quantumControlled&&insideLoopBody(sc)&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks()) foreach(i,b;[ite.then,ite.othw]){ // (as if the branch returned, e.g., for `if k { assert(false); } else { if l { return x; } }`: `--remove-loops` puts the code after the conditional into the other branch, see `returningBranch` in `erpLoopExplicit`)
+		auto o=i?ite.then:ite.othw;
+		if(containsReturn(o)&&!containsReturn(b)&&definitelyReturns(b)&&returnsOnEveryPath(b,true)&&!definitelyReturns(o)){ continued=o; break; }
+	}
 	auto bothReturn=only(ite.then,ite.othw).all!(b=>definitelyReturns(b)&&returnsOnEveryPath(b)); // (the code generator interleaves their statements as for branches that do not return, and merges their results; in a loop body, `--remove-loops` rewrites the returns, see `erpLoopExplicit`, and the branches do not return)
 	ite.then.blscope_.returningConditional=ite.othw.blscope_.returningConditional=insideLoopBody(sc)&&!continued&&!bothReturn&&(containsReturn(ite.then)||containsReturn(ite.othw)); // (in a loop body, `--remove-loops` rewrites the returns, and guards the code after the conditional by another conditional, see `erpLoopExplicit`, unless it continues the other branch)
 	ite.then.blscope_.loweredReturns=ite.othw.blscope_.loweredReturns=ite.then.blscope_.returningConditional&&!insideDoWhileBody(sc); // (`erpLoopExplicit` does not rewrite `do`-`while` loops whose body returns)
@@ -3334,7 +3338,29 @@ struct FixedPointIterState{
 		sc.fixLoopSplitMergeGraph(loopScope,forgetScope,origStateSnapshot,prevStateSnapshot);
 	}
 }
+static if(language==silq)
+private void forgetBeforeReturningLoop(Expression loop,Scope sc){ // (the variables that neither a loop with returns nor the code after it mentions are forgotten at their last uses, not at the returns, as the loop can change what they depend on, e.g., `t` for `t:=!a; while k<3{ if k=n{ return a; } a:=H(a); k+=1; }`)
+	import ast.looplowering:containsReturn;
+	if(!containsReturn(loop)) return;
+	Declaration[] unused;
+	foreach(d;sc.rnsymtab.liveValues()){
+		if(!cast(VarDecl)d||!d.name||d.isSemError()||!d.scope_||d.scope_.getFunction() !is sc.getFunction()) continue;
+		auto type=typeForDecl(d);
+		if(!type||type.isClassical()||!sc.canSplit(d)||sc.isConst(d)||typeConstBlocked(d,sc)||!sc.dependencyTracked(d)||sc.getDependency(d).isTop) continue;
+		if(!mentionedAfter(d,sc,false)) unused~=d;
+	}
+	for(bool changed=true;changed;){ // (those that depend on others first)
+		changed=false;
+		foreach(ref d;unused) if(d&&sc.rnsymtab.get(d.getId,null) is d&&!unused.any!(e=>e&&e !is d&&sc.dependencyTracked(e)&&d in sc.getDependency(e).dependencies)&&sc.lastUses.canForget(d,false,false)){
+			sc.lastUses.forget(d,false);
+			sc.clearConsumed();
+			d=null;
+			changed=true;
+		}
+	}
+}
 FixedPointIterState startFixedPointIteration(Expression loop,Scope sc,ref StmFlags flags){
+	static if(language==silq) forgetBeforeReturningLoop(loop,sc);
 	auto restoreable=shouldLowerLoop(loop,sc);
 	auto origStateSnapshot=sc.getStateSnapshot(restoreable);
 	auto r=FixedPointIterState(origStateSnapshot,flags,origStateSnapshot,flags,origStateSnapshot,flags);
@@ -4609,8 +4635,10 @@ private struct RefreshPlacement{ // (of the statements that compute a variable a
 		foreach(c;e.components) if(changes(c,r)) return true;
 		return false;
 	}
-	bool changesBefore(Expression e,CompoundExp target,size_t at,ComponentRefresh r,ref bool reached){ // (as `changes`, on the paths to the end of `target.s[at]` if `e` contains it; `reached`: whether it does)
+	bool changesBefore(Expression e,CompoundExp target,ptrdiff_t at,ComponentRefresh r,ref bool reached){ // (as `changes`, on the paths to the end of `target.s[at]`, or to the start of `target`, if `e` contains it; `reached`: whether it does)
 		if(!e.subexpressions.any!(x=>x is target)) return changes(e,r);
+		if(e is target&&at<0) reached=true;
+		if(reached) return false;
 		if(auto ce=cast(CompoundExp)e){
 			foreach(i,s;ce.s){
 				if(changesBefore(s,target,at,r,reached)) return true;
@@ -4655,11 +4683,8 @@ private struct RefreshPlacement{ // (of the statements that compute a variable a
 		if(auto ite=cast(IteExp)e) foreach(b;continuingBranches(ite)) if(place(b,0,null,true)) added=true;
 		return added;
 	}
-	bool insert(CompoundExp target,size_t change){
-		const(char)* after=target.s[change].loc.rep.ptr;
-		static bool returnsFromLoop(Expression[] later,CompoundExp target){ // (`target` returns from a loop in `later`, the code after a definition: there, the values of variables from outside the loop cannot be uncomputed, also not by the code that `--remove-loops` generates)
-			return definitelyReturns(target)&&later.any!(s=>s.subexpressions.any!(x=>isLoopStatement(x)&&x.subexpressions.any!(y=>y is target)));
-		}
+	bool insert(CompoundExp target,ptrdiff_t change){ // (after `target.s[change]`, or at the start of `target`)
+		const(char)* after=(change>=0?target.s[change]:target).loc.rep.ptr;
 		static bool reads(ComponentRefresh a,ComponentRefresh b){ return b.name in a.variables||b.name in a.components; }
 		bool affected(size_t i){
 			bool reached=false;
@@ -4669,7 +4694,6 @@ private struct RefreshPlacement{ // (of the statements that compute a variable a
 			}
 			return iota(chain.length).any!(j=>reads(chain[i][0],chain[j][0])&&affected(j));
 		}
-		if(iota(chain.length).any!(i=>returnsFromLoop(chain[i][2],target)&&affected(i))) return false;
 		bool added=false;
 		foreach(k,x;chain){
 			auto r=x[0];
@@ -4730,6 +4754,8 @@ bool refreshAfterChange(Declaration decl,Scope sc){ // (`decl` cannot be uncompu
 	if(refreshPending||sc.handler.suppress||!decl||!decl.name||decl.isSemError()||!cast(VarDecl)decl) return false;
 	auto type=typeForDecl(decl);
 	if(!type||type.isClassical()) return false;
+	postponeReturns(sc);
+	if(refreshPending) return true;
 	foreach(d;decl.derivedSequence) if(!d.splitFrom&&!d.mergedFrom.length) if(refreshDefinition(d,sc)) return true; // (also a definition in an earlier iteration of a loop)
 	return false;
 }
@@ -4772,9 +4798,13 @@ private bool refreshDefinition(Declaration source,Scope sc){ // (`source`: the v
 			else if(auto ite=cast(IteExp)s){
 				add(ite.then);
 				add(ite.othw);
-			}
+			}else if(auto fe=cast(ForExp)s) add(fe.bdy); // (for a `return` in the body)
+			else if(auto we=cast(WhileExp)s) add(we.bdy);
+			else if(auto re=cast(RepeatExp)s) add(re.bdy);
 		}
 		if(end) branches(end);
+		if(end&&inner.length&&definitelyReturns(inner[0][0])&&isLoopStatement(end)) // (a `return` in a loop, whose earlier iterations can also have changed components, e.g., in `for i in 0..3{ if i=k{ return w; } w[1]⊕=t; }`)
+			if(placement.place(inner[0][0],0,inner[0][1],ifUsed)||placement.insert(inner[0][0],-1)) return true;
 		return placement.placeInBranches(inner.length?inner[0][1]:end) // (e.g., where the analysis merges the branches of a conditional)
 			||inner.any!(b=>placement.place(b[0],0,b[1],ifUsed))||placement.place(placement.block,placement.start,end,ifUsed);
 	}
@@ -4792,6 +4822,23 @@ private bool refreshDefinition(Declaration source,Scope sc){ // (`source`: the v
 	refreshPending=fd;
 	sc.handler.suppress++;
 	return true;
+}
+private bool postponeMore(FunctionDef fd){ // (whether `--remove-loops` has rewritten the loops with returns of `fd`, and can still rewrite them in another way when `fd` is analyzed again, see `ast.looplowering.erpPostponing`)
+	import ast.looplowering:erpPostponing,hasReturningLoop;
+	if(fd.erpStage!=2||!fd.erpOrigBody_) return false;
+	auto key=fd.loc.rep.ptr;
+	auto attempt=key?erpPostponing.get(key,0):2;
+	if(attempt>1||!hasReturningLoop(fd.erpOrigBody_)) return false;
+	erpPostponing[key]=attempt+1;
+	return true;
+}
+void postponeReturns(Scope sc){ // (an error in a function whose loops with returns `--remove-loops` has rewritten, while the analysis before that had none: the function is analyzed again, with returns that run after the loops, see `postponeMore`; the errors of the current statement are then suppressed)
+	if(refreshPending||sc.handler.suppress) return;
+	auto fd=sc.getFunction();
+	while(fd&&fd.erpStage!=2) fd=fd.scope_?fd.scope_.getFunction():null; // (e.g., for the function of a lowered loop)
+	if(!fd||fd.errorsBeforeAnalysis<0||sc.handler.errorsHere!=fd.errorsBeforeAnalysis||!postponeMore(fd)) return;
+	refreshPending=fd;
+	sc.handler.suppress++;
 }
 bool refreshOperands(Expression e,Scope sc){ // (for a temporary that cannot be uncomputed)
 	foreach(x;e.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&!id.meaning.isToplevelDeclaration()&&!id.constLookup) if(refreshAfterChange(id.meaning,sc)) return true;
@@ -4873,15 +4920,15 @@ private bool reachesFrom(Scope csc,Scope sc){ // (whether a path leads from `csc
 	}
 	return !Scope.divergesWithin(csc,common);
 }
+private bool sameSource(ComponentRefresh r,Declaration d,int depth=0){ // (whether `d` has the value that its variable had at the definition, see `ComponentRefresh.sources`)
+	if(r.sources.any!(s=>s[0].name.id==d.name.id&&(d is s[0]||d.canonicalSource is s[1]))) return true;
+	return d.mergedFrom.length&&depth<16&&d.mergedFrom.all!(m=>m.name&&sameSource(r,m,depth+1));
+}
 private bool sameValue(ComponentRefresh r,Scope sc){ // (whether the value is still the same)
 	if(!r.active||r.changed.any!(x=>reachesFrom(x[0],sc))) return false;
-	bool same(Declaration d,int depth=0){
-		if(r.sources.any!(s=>s[0].name.id==d.name.id&&(d is s[0]||d.canonicalSource is s[1]))) return true;
-		return d.mergedFrom.length&&depth<16&&d.mergedFrom.all!(m=>m.name&&same(m,depth+1));
-	}
 	foreach(s;r.sources){
 		auto d=currentVersion(s[0].name.id,r.statement.loc,sc);
-		if(!d||!same(d)) return false;
+		if(!d||!sameSource(r,d)) return false;
 	}
 	foreach(n,_;r.analyzed) if(!currentVersion(n,r.statement.loc,sc)) return false;
 	return true;
@@ -4914,11 +4961,17 @@ private Expression refreshSemantic(ForgetExp fe,Scope sc,ref StmFlags flags,bool
 			x=statementSemantic(x,sc,flags,resetConst);
 			if(x.isSemError()){ ok=false; break; }
 		}
-		if(ok&&previous) if(auto current=currentVersion(r.name,fe.loc,sc)) // (the others that read the variable or compute it again later)
-			foreach(x;activeRefreshes) if(x.sources.any!(y=>y[0].name.id==r.name&&(y[0] is previous||y[1] is previous.canonicalSource)))
+		if(ok&&previous) if(auto current=currentVersion(r.name,fe.loc,sc)){ // (the others that read the variable or compute it again later)
+			foreach(x;activeRefreshes) if(x.sources.any!(y=>y[0].name.id==r.name)&&sameSource(x,previous))
 				x.sources~=q(current,current.canonicalSource);
+			if(r.active&&insideLoopBody(sc)){ // (the next iteration of the loop computes it again, unless the code after this statement changes what it reads)
+				r.sources~=q(current,current.canonicalSource);
+				activeRefreshes~=r;
+			}
+		}
 	}
 	if(!ok){ // (the function is analyzed as before, which reports the error)
+		if(postponeMore(r.fd)) throw new RefreshRestart(r.fd);
 		auto others=before(r.changed);
 		if(!others.length&&currentVersion(r.name,fe.loc,sc)&&!r.changed.any!(x=>!x[1]&&reachesFrom(x[0],sc))) others~=r.after;
 		if(others.length) otherChanges[r.definition]=otherChanges.get(r.definition,null)~others;
@@ -5010,6 +5063,7 @@ CompoundExp compoundExpSemantic(CompoundExp ce, Scope sc, ref StmFlags flags, An
 			analyzedPositions~=q(ce,i);
 			scope(exit) analyzedPositions=analyzedPositions[0..$-1];
 		}
+		static if(language==silq) erpBeforeStatement(ce,i,bsc);
 		e=statementSemantic(e,bsc,flags,resetConst:resetConst);
 		static if(language==silq){
 			restartForRefresh(bsc);
@@ -5512,7 +5566,12 @@ private CompoundExp skipNeverTaken(IteExp ite,Scope sc,ref SetX!Id written,ref S
 	CompoundExp skipped=null; // (the result, `null` if the branch returns or aborts anyway; `written` and `forgotten`: the variables that this branch defines and forgets, as written)
 	auto skips=skipsNeverTaken(sc);
 	if(!skips&&!insideLoopBody(sc)) return null;
+	import ast.looplowering:erpKey,erpRecording,erpNeverTaken;
+	auto key=erpRecording(sc)?erpKey(ite):0;
+	auto previous=key?erpNeverTaken.get(key,0):0;
+	if(previous) erpNeverTaken.remove(key);
 	foreach(i,b;[ite.then,ite.othw]){
+		if(previous==i+1&&b&&b.s.length&&isFalseAssert(b.s[0])) erpNeverTaken[key]=previous; // (an analysis of the same copy)
 		if(!b||!b.s.length||isFalseAssert(b.s[0])||!conditionFacts(ite.cond,!i).any!isContradiction) continue;
 		auto other=i?ite.then:ite.othw;
 		if(other&&endsAsWritten(other,sc)) continue; // (otherwise, no path would reach the code after the conditional, which may use variables that this branch defines)
@@ -5520,6 +5579,7 @@ private CompoundExp skipNeverTaken(IteExp ite,Scope sc,ref SetX!Id written,ref S
 			skipped=b;
 			definesAsWritten(b,sc,written,forgotten);
 		}
+		if(key) erpNeverTaken[key]=cast(int)i+1;
 		auto no=LiteralExp.makeBoolean(false);
 		no.loc=b.loc;
 		auto abort=mk!AssertExp(b.loc,no);
