@@ -747,7 +747,7 @@ class ℤstarToℤmodConversion: Conversion{
 		auto zmod1=isℤmodTy(from),zmod2=isℤmodTy(to);
 		assert(zmod1&&zmod2);
 		assert(zmod1.isStar&&!zmod2.isStar);
-		assert(zmod1.N==zmod2.N);
+		assert(isEqual(zmod1.N,zmod2.N,null));
 		assert(zmod1.isClassical==zmod2.isClassical);
 	}do{
 		super(from,to);
@@ -760,7 +760,7 @@ class ℤmodToℤstarCoercion: Conversion{
 		auto zmod1=isℤmodTy(from),zmod2=isℤmodTy(to);
 		assert(zmod1&&zmod2);
 		assert(!zmod1.isStar&&zmod2.isStar);
-		assert(zmod1.N==zmod2.N);
+		assert(isEqual(zmod1.N,zmod2.N,null));
 		assert(!checkUnit||zmod1.isClassical);
 		assert(zmod1.isClassical==zmod2.isClassical);
 	}do{
@@ -773,7 +773,7 @@ class ℤmodToℤstarCoercion: Conversion{
 Ret!witness zmodVsUint(bool witness)(Expression from,Expression to,TypeAnnotationType annotationType){
 	if(auto zmodFrom=isℤmodTy(from)){
 		if(auto zmodTo=isℤmodTy(to)){
-			if(zmodFrom.isStar&&!zmodTo.isStar&&zmodFrom.N==zmodTo.N){
+			if(zmodFrom.isStar&&!zmodTo.isStar&&isEqual(zmodFrom.N,zmodTo.N,null)){
 				if(zmodFrom.isClassical||!zmodTo.isClassical){
 					static if(witness){
 						if(zmodFrom.isClassical){
@@ -783,6 +783,37 @@ Ret!witness zmodVsUint(bool witness)(Expression from,Expression to,TypeAnnotatio
 					}else return true;
 				}
 			}
+		}
+	}
+	if(annotationType==TypeAnnotationType.conversion){ // (the residues modulo `2^k` are the values of `uint[k]`, with the same representation)
+		static bool sameValues(FixedIntTy uint_,Expression N){
+			if(uint_.isSigned) return false;
+			auto two=LiteralExp.makeInteger(2);
+			two.loc=N.loc;
+			auto power=new PowExp(two,uint_.bits);
+			power.loc=N.loc;
+			power.type=ℕt(true);
+			power.setSemCompleted();
+			return isEqual(power.eval(),N,null); // (also with known values, e.g., for `ℤmod[n]` after `n:=2^k`)
+		}
+		auto uintFrom=isFixedIntTy(from),uintTo=isFixedIntTy(to);
+		auto zmodFrom=isℤmodTy(from),zmodTo=isℤmodTy(to);
+		if(uintFrom&&zmodTo&&!zmodTo.isStar&&(uintFrom.isClassical||!zmodTo.isClassical)&&sameValues(uintFrom,zmodTo.N)){
+			static if(witness){
+				if(!uintFrom.isClassical) return new UintToℤmodCoercion(from,to,false);
+				auto tocl=to.getClassical();
+				return trans(new UintToℤmodCoercion(from,tocl,false),typeExplicitConversion!witness(tocl,to,TypeAnnotationType.annotation));
+			}else return true;
+		}
+		if(zmodFrom&&uintTo&&(zmodFrom.isClassical||!uintTo.isClassical)&&sameValues(uintTo,zmodFrom.N)){
+			import ast.semantic_:getℤmodTy,preludeTyScope;
+			auto nstar=zmodFrom.isStar?getℤmodTy(zmodFrom.N,false,zmodFrom.isClassical,to.loc,preludeTyScope(from)):from; // (as for a coercion)
+			static if(witness){
+				auto tocl=zmodFrom.isClassical?to.getClassical():to;
+				Conversion r=new ℤmodToUintCoercion(nstar,tocl,false);
+				if(zmodFrom.isStar) r=trans(typeExplicitConversion!witness(from,nstar,TypeAnnotationType.annotation),r);
+				return zmodFrom.isClassical?trans(r,typeExplicitConversion!witness(tocl,to,TypeAnnotationType.annotation)):r;
+			}else return true;
 		}
 	}
 	if(annotationType<TypeAnnotationType.coercion) return typeof(return).init;
@@ -837,7 +868,7 @@ Ret!witness zmodVsUint(bool witness)(Expression from,Expression to,TypeAnnotatio
 			}
 		}
 		if(auto zmodTo=isℤmodTy(to)){
-			if(!zmodFrom.isStar&&zmodTo.isStar&&zmodFrom.N==zmodTo.N){
+			if(!zmodFrom.isStar&&zmodTo.isStar&&isEqual(zmodFrom.N,zmodTo.N,null)){
 				if(zmodFrom.isClassical||!zmodTo.isClassical&&annotationType>=TypeAnnotationType.punning){
 					static if(witness){
 						if(zmodFrom.isClassical){

@@ -1486,11 +1486,13 @@ class Identifier: Expression{
 			}
 		}
 		r.moved=moved;
+		static if(language==silq) r.copied=copied;
 		static if(language==silq) r.loopArgument=loopArgument;
 		r.isTemporary=isTemporary;
 		return r;
 	}
 	bool isTemporary=false; // introduced by the compiler for an intermediate value
+	static if(language==silq) bool copied=false; // (a use that copies the variable, also for the inverse, see `ast.reverse.CopiedReads`)
 	static if(language==silq) bool loopArgument=false; // (moved to the function of a loop of `--remove-loops`: the analysis of the loop checked its accesses of the components that the conditions around it read, see `Scope.consume`)
 	static if(language==silq) bool componentCapture=false; // (the aggregate of a component that a closure accesses while other components of it are being replaced: the closure captures it, see `ast.semantic_.captureComponentAggregate`)
 	static if(language==silq) Declaration copiedMeaning; // (of the analyzed identifier of which this one is a copy without the meaning, see `copyImpl`, e.g., for the copies that the lowerings of loops analyze, which keep it where the name denotes another variable there, see `ast.looplowering.restoreShadowedMeanings`)
@@ -1507,6 +1509,7 @@ class Identifier: Expression{
 		else return name;
 	}
 	string temporaryInitializer(){
+		static if(language==silq) if(auto component=componentName(id)) return component;
 		auto vd=meaning?cast(VarDecl)meaning.canonicalSource:null;
 		if(!vd||!vd.isTemporary||!vd.initializer) return null;
 		if(cast(Identifier)vd.initializer) return vd.initializer.toString();
@@ -4927,6 +4930,24 @@ class CObserveExp: Expression{
 	}
 }
 
+static if(language==silq)
+final class ComponentRefresh{ // (a variable that a definition computes from components of an aggregate, e.g., `t` for `t:=w[0]&&b;`, and that cannot be uncomputed after another component of the aggregate has changed, as the dependencies of the variable are those of the whole aggregate: the function is analyzed again with a statement `forget(t=w[0]&&b)` after the change that computes the value again and defines the variable with it, if the analysis can prove that the value is the same, see `ast.semantic_.refreshAfterChange`)
+	Id name;
+	Expression value; // (unanalyzed)
+	FunctionDef fd;
+	CompoundExp block; // (of the original body of `fd`, which contains `statement`: the block of the definition or one in the branches of a conditional in it)
+	ForgetExp statement;
+	const(char)* definition,after; // (the locations of the definition, and of the statement with the change)
+	// (what the value reads)
+	SetX!Id variables;
+	MapX!(Id,Expression[]) components; // (of variables that are read in no other way; unanalyzed)
+	// (the current analysis, between the definition and `statement`)
+	Q!(Declaration,Declaration)[] sources; // (the versions of `variables` and of the variable itself at the definition and those with the same values that such statements define, and what they stand for, see `Declaration.canonicalSource`)
+	MapX!(Id,Expression[]) analyzed; // (`components`)
+	Scope[] changed; // (where something else than other components changed)
+	bool active,verified;
+	const(char)* loopEnd; // (the location of a loop that `--remove-loops` lowers and after whose analysis the value is still the same)
+}
 class ForgetExp: Expression{
 	Expression var;
 	Expression val;
@@ -4939,10 +4960,12 @@ class ForgetExp: Expression{
 		if(convertedValue&&!args.preserveSemantic) if(auto tae=cast(TypeAnnotationExp)v) v=tae.e; // (the analysis of the copy converts the value again, to the type of the variable that it forgets there, whose witnesses can differ, see `ast.semantic_.expressionSemanticImpl`)
 		auto r=new ForgetExp(var.copy(args),v?v.copy(args):null);
 		static if(language==silq) r.failures=failures;
+		static if(language==silq) r.refresh=refresh;
 		r.written=written;
 		if(args.preserveSemantic) r.convertedValue=convertedValue;
 		return r;
 	}
+	static if(language==silq) ComponentRefresh refresh=null; // (computes the value of the variable again and defines the variable with it, see `ComponentRefresh`)
 	static if(language==silq) Q!(Id,string,Location)[] failures; // (of the variables of a forget without a value whose values the reversal cannot recompute: the reasons and where they are, see `ast.reverse.ForgetResolution`)
 	override string toString(){ return _brk("forget("~var.toString()~(val?"="~val.toString():"")~")"); }
 
@@ -5031,6 +5054,11 @@ alias XorExp=BinaryExp!(Tok!"⊻");
 alias AndExp=BinaryExp!(Tok!"∧");
 alias Exp=Expression;
 
+static if(language==silq){
+private MapX!(Id,string) componentNames; // (the components that temporaries stand for, for messages, e.g., `x[0][1]` for the second one of the variables that `x[0]:=[x[0][1],x[0][0]];` splits `x[0]` into, see `ast.semantic_.ComponentRegrouping`)
+void setComponentName(Id name,string component){ componentNames[name]=component; }
+string componentName(Id name){ return componentNames.length?componentNames.get(name,null):null; }
+}
 T mk(T,A...)(Location loc,A args){ // (a new node at `loc`)
 	auto r=new T(args);
 	r.loc=loc;

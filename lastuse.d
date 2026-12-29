@@ -2,7 +2,7 @@
 // License: http://www.boost.org/LICENSE_1_0.txt, Boost License 1.0
 module ast.lastuse;
 import astopt;
-import util: SetX, MapX, MapSX;
+import util: SetX, MapX, MapSX, IdMapSX;
 import util.tuple:Q=Tuple,q=tuple;
 
 import std.range, std.algorithm, std.conv, std.format;
@@ -183,6 +183,7 @@ final class LastUse{
 		r.next=next;
 		r.index=index;
 		r.consumedComponent=consumedComponent;
+		r.constBlocksAllow=constBlocksAllow;
 		r.loopGuard=loopGuard;
 		r.discarded=discarded;
 		r.atSplit=atSplit;
@@ -203,6 +204,7 @@ final class LastUse{
 		capture,
 		marker, // (of a nesting in the list of the last uses, see `LastUses.Batch`)
 		temporary, // (the uncomputation of an expression in a `const` position, `parent`, see `LastUses.temporary`)
+		taken, // (the transformation of a component replacement takes a component, see `LastUses.taken`)
 	}
 	Kind kind; // TODO: sum type?
 	bool discarded=false; // (from an analysis that was discarded, see `restoreSnapshot`)
@@ -217,8 +219,13 @@ final class LastUse{
 	bool atSplit=false; // (a forget of a version that is not used after its split, which uncomputes it there)
 	bool loopGuard=false; // (a use in a `while` condition, which is also evaluated on the path that exits the loop)
 	bool cancelableRecorded=false; // (see `recordCancelable`; with the flags together, a `LastUse` fits into the 368-byte size class of the GC)
-	bool chainPinned=false; // (`pin` pinned the last uses that it forwards to and is split from, which stay pinned: they need not be visited again)
-	bool splitsPinned=false; // (`LastUses.pin` pinned the last uses of this version and of the versions that its declaration was split into before it, see there)
+	import std.bitmanip:bitfields;
+	mixin(bitfields!(
+		bool,"chainPinned",1, // (`pin` pinned the last uses that it forwards to and is split from, which stay pinned: they need not be visited again)
+		bool,"splitsPinned",1, // (`LastUses.pin` pinned the last uses of this version and of the versions that its declaration was split into before it, see there)
+		bool,"constBlocksAllow",1, // (see `noteConstBlocksAllow`)
+		ubyte,"",5
+	));
 	bool consuming=false; // (while `consume` consumes it, see `cancelImplicitDup`)
 	size_t time,consumedAt; // (in the order of the analysis, see `LastUses.tick`)
 	size_t walkMark; // (the walk of `updateDependenciesOnConsumptionLocal` that visited it last, see there)
@@ -392,6 +399,7 @@ final class LastUse{
 			scope_.noteDependencyResolved(dep);
 		}else{
 			kind=Kind.consumption;
+			noteConstBlocksAllow();
 			scope_.lastUses.noteConsumed(decl,scope_);
 		}
 		consumedAt=fromNested?scope_.lastUses.tick():time; // (a nested scope consumes it now)
@@ -712,10 +720,7 @@ final class LastUse{
 		// TODO: perform necessary updates
 		auto cdep=dep.dup;
 		if(!consumption) consumption=this;
-		if(cdep.isTop&&!cdep.lostVar&&consumption.use){
-			cdep.lostVar=consumption.decl;
-			cdep.lostAt=consumption.use;
-		}
+		if(cdep.isTop&&consumption.use) cdep.lose(consumption.decl,consumption.use);
 		auto start=next;
 		if(splitFrom){
 			if(fromBranch){ // (all last uses in the branch, including those merged from nested scopes)
@@ -728,7 +733,7 @@ final class LastUse{
 		auto branch=cdep.isTop?splitBranch(consumption,true):null; // (the uncomputations before the consumption keep their dependencies, see `checkBranchOrder`; also in a branch that the code generator does not interleave with the others, which runs in order)
 		auto inOrder=branch&&!interleavable(branch);
 		auto fromConditional=from&&splitBranch(consumption)?from:null; // (not in loop bodies, whose next iterations come after the consumption)
-		bool before(LastUse lu){ return branch&&lu.time<consumption.consumedAt&&lu.scope_.isNestedIn(branch)&&!(lu.kind==Kind.consumption&&(lu.consumedAt>=consumption.consumedAt||lu.consumesConst()))&&!(lu.use&&lu.use.implicitDup)&&!(inOrder&&lu.kind.among(Kind.lazySplit,Kind.lazySplitSink)); } // (not consumptions of `const` variables and implicit `dup`s, whose variables are forgotten later, and not consumptions in nested scopes after the consumption; in a branch that runs in order, not the versions that continue into its nested conditionals, whose other branches run after the consumption: they are forgotten at the split, e.g., `t` for `if k>0 { if k>1 { return x; } }` in a loop body)
+		bool before(LastUse lu){ return branch&&lu.time<consumption.consumedAt&&lu.scope_.isNestedIn(branch)&&!(lu.kind==Kind.consumption&&(lu.consumedAt>=consumption.consumedAt||lu.consumesConst(consumption.consumedAt)))&&!(lu.use&&lu.use.implicitDup)&&!(inOrder&&lu.kind.among(Kind.lazySplit,Kind.lazySplitSink)); } // (not consumptions of `const` variables and implicit `dup`s, whose variables are forgotten later, and not consumptions in nested scopes after the consumption; in a branch that runs in order, not the versions that continue into its nested conditionals, whose other branches run after the consumption: they are forgotten at the split, e.g., `t` for `if k>0 { if k>1 { return x; } }` in a loop body)
 		auto inNestedBranch=from&&scope_.activeNestedScopes.any!(n=>isBranch(n)&&from.isNestedIn(n)); // (the consumption is in a branch of a nested conditional that is being analyzed, after the last uses of this scope and of its earlier nested scopes)
 		LastUse endAfterMerges(Declaration d,Scope sc){ // (the forget or consumption of the version `d` of `sc` after the merges of the branches around it, in the scope of the walk)
 			for(auto nsc=cast(NestedScope)sc;nsc&&nsc !is scope_&&nsc.isNestedIn(scope_)&&isBranch(nsc)&&!nsc.diverges;nsc=cast(NestedScope)nsc.parent){
@@ -981,7 +986,7 @@ final class LastUse{
 			if(lu.kind==Kind.synthesizedForget&&lu.forgottenOutside()) continue; // (checked where it is forgotten)
 			if(lu.isConsumption()&&lu.splitFrom&&lu.splitFrom.isConsumption()&&lu.splitFrom !is this&&lu.splitFrom.walkMark!=mark&&lu.kind!=Kind.synthesizedForget&&(fromBranch||lu.scope_ !is scope_)) continue; // (a forget in the branch itself is checked here; not a consumption in the scope where the walk starts, which comes after its start, e.g., `a:=X(a)` for the forget of `v1` at `u:=!v1` in `if k { u:=!v1; a:=X(a); t:=measure(v2); }` with `v2:=!v1`: the walk does not visit the version in the enclosing scope)
 			bool mentionsDecl=byVersion?hasVersion(lu.dep,decl):decl in lu.dep.dependencies;
-			bool endsOrCopies=lu.kind.among(Kind.consumption,Kind.synthesizedForget)||lu.use&&lu.use.implicitDup;
+			bool endsOrCopies=lu.kind.among(Kind.consumption,Kind.synthesizedForget,Kind.taken)||lu.use&&lu.use.implicitDup;
 			if(!mentionsDecl&&!endsOrCopies&&!lu.atSplit&&lu.kind!=Kind.lazySplit) continue; // (the walk does not change it, nor what follows)
 			if(splitFrom&&(fromBranch||!isConsumption())&&lu.decl&&definedInScope(lu.decl)&&(isClassicalDecl(lu.decl)||readSplitAtDefinition(lu.decl,lu.dep))) continue;
 			bool hoisted=lu.atSplit&&!isWritten(lu.parent)&&!(cdep.isTop&&(nested?hasVersion(lu.dep,decl):decl in lu.dep.dependencies)&&(!cdep.lostAt||!cdep.lostAt.scope_||cdep.lostAt.scope_.isNestedIn(lu.scope_))); // (uncomputed at the split, unless what it depends on is consumed in the branch before it, as for the forgets that `forget` checks directly, see `LastUses.dependencyAtSplit`; not where it is consumed in another branch, after the split; not a `forget` that the program states, which is checked where it is, although the code generator uncomputes it at the split, e.g., `forget(w)` after `x:=X(x)` for `w:=dup(x)` before the conditional)
@@ -1068,11 +1073,13 @@ final class LastUse{
 		if(scope_.inUnreachableCode()||dep.lostByError()) return;
 		foreach(e;parent.subexpressions) if(e.isSemError()) return; // (reported, e.g., for `X(s)` in `X(s)&c`)
 		import ast.semantic_:nonLiftedError;
+		static if(language==silq) imported!"ast.semantic_".refreshOperands(parent,scope_);
 		nonLiftedError(parent,scope_,dep);
 	}
 
 	private void reportUnforgettable(){ // (a forget whose dependency is unknown)
 		if(scope_&&scope_.inUnreachableCode()) return; // (it does not run, see `Scope.inUnreachableCode`)
+		static if(language==silq) if(!dep.lostByError()&&!(use&&use.isSemError())) imported!"ast.semantic_".refreshAfterChange(decl,scope_);
 		if(dep.lostByError()){
 			// (error recovery, see `Scope.dependencyLostByError`)
 		}else if(use&&use.scope_&&cast(ForgetExp)parent){
@@ -1096,10 +1103,16 @@ final class LastUse{
 		// TODO: the error has to be propagated out further
 	}
 
-	private bool consumesConst(){ // (a consumption of a variable that is `const` there, which is forgotten later, see `checkConsumable`)
-		if(constBlock.length) return true;
+	private bool consumesConst(size_t at){ // (a consumption of a variable that is `const` there, which is not forgotten before the time `at`, see `checkConsumable`)
+		if(constBlock.length&&!scope_.lastUses.constReadsEndedBefore(constBlock,at)) return true;
 		auto nsc=cast(NestedScope)scope_;
 		return nsc&&nsc.parent.isConst(decl);
+	}
+	private void noteConstBlocksAllow(){ // (the consumption only changes components that are not borrowed where it happens: the `const` blocks can end before a later consumption updates its dependency, e.g., the one of `w[0]` for `if a&&w[0]{ w[1]:=H(w[1]); }`, see `checkConsumable`)
+		static if(language==silq) if(use){
+			auto sc=use.scope_&&use.scope_.isNestedIn(scope_)?use.scope_:scope_;
+			constBlocksAllow=consumedComponent?sc.componentConstBlocksAllow(decl,consumedComponent,use.loc):use.loopArgument&&sc.componentConstBlocksOnly(decl);
+		}
 	}
 	bool checkConsumable(){
 		//imported!"util.io".writeln(constBlock.map!(id=>id.loc)," ",use?text(use.loc):"<?>");
@@ -1111,6 +1124,7 @@ final class LastUse{
 			}
 		}
 		if(nconstBlock) scope_.noteDependencyResolved(dep);
+		if(constBlocksAllow) nconstBlock=null;
 		static if(language==silq)
 			if(nconstBlock&&consumedComponent&&(use&&use.scope_&&use.scope_.isNestedIn(scope_)?use.scope_:scope_).componentConstBlocksAllow(decl,consumedComponent,use.loc)) // (where the component is consumed, as in `Scope.consume`)
 				nconstBlock=null;
@@ -1124,8 +1138,14 @@ final class LastUse{
 			}else if(use.erroneousUse){
 				// (error recovery: whether the erroneous call consumes it is not known, see `argSemanticWithoutFunction`)
 			}else if(nconstBlock !is use){
-				scope_.error(format("cannot consume `const` %s `%s`",decl.kind,use.displayName), use.loc);
-				scope_.note(format("%s was made `const` here", decl.kind), nconstBlock.loc);
+				static if(language==silq){
+					import ast.semantic_:constComponentError;
+					auto reported=consumedComponent&&constComponentError(nconstBlock,consumedComponent,use.loc,scope_);
+				}else enum reported=false;
+				if(!reported){
+					scope_.error(format("cannot consume `const` %s `%s`",decl.kind,use.displayName), use.loc);
+					scope_.note(format("%s was made `const` here", decl.kind), nconstBlock.loc);
+				}
 				scope_.explainUnknownDependency(decl,dep);
 			}else{
 				import ast.semantic_:nonLiftedError;
@@ -1352,7 +1372,7 @@ final class LastUse{
 				return Forgettability.none;
 			case capture:
 				return Forgettability.none; // TODO
-			case marker,temporary:
+			case marker,temporary,taken:
 				assert(0);
 		}
 	}
@@ -1375,7 +1395,7 @@ final class LastUse{
 				return false; // (not handled by `forget`)
 			case capture:
 				return false; // TODO?
-			case marker,temporary:
+			case marker,temporary,taken:
 				assert(0);
 		}
 	}
@@ -1400,7 +1420,7 @@ final class LastUse{
 				return true;
 			case capture:
 				return false;
-			case marker,temporary:
+			case marker,temporary,taken:
 				assert(0);
 		}
 	}
@@ -1520,7 +1540,7 @@ final class LastUse{
 			case capture:
 				assert(0); // TODO
 				break;
-			case marker,temporary:
+			case marker,temporary,taken:
 				assert(0);
 		}
 		consume(isForget);
@@ -1550,7 +1570,7 @@ final class LastUse{
 		if(splitFrom) return false;
 		if(dropped()) return false;
 		final switch(kind)with(Kind){
-			case definition,lazySplitSink,lazySplit,marker,temporary:
+			case definition,lazySplitSink,lazySplit,marker,temporary,taken:
 				return false;
 			case lazyMerge:
 				return canCancelImplicitDupMerge(decl,nestedScopes);
@@ -1630,7 +1650,7 @@ final class LastUse{
 		if(splitFrom) return false;
 		if(auto merge=mergedLazily()) return merge.cancelImplicitDup(); // (consumed after the merge, e.g., when the walk of a later consumption loses its dependency: the merge is cancelled, so that the other branches forget their versions; also the merges of enclosing conditionals)
 		final switch(kind)with(Kind){
-			case definition,lazySplitSink,lazySplit,marker,temporary:
+			case definition,lazySplitSink,lazySplit,marker,temporary,taken:
 				return assert(0);
 			case lazyMerge:
 				bool ok=true;
@@ -1918,6 +1938,16 @@ struct LastUses{
 			temporaries=temporaries.filter!(x=>!x.discarded&&forgettable(x)).array;
 			numTemporariesAtPrune=temporaries.length;
 		}
+	}
+	static if(language==silq)
+	void taken(Declaration decl,Identifier use,Scope sc){ // (until its inverse consumes `decl`, a variable that depends on it cannot be uncomputed either, e.g., `u` in `w[0]:=cnot(u,w[0]);` after `t:=dup(w[0]); u:=dup(t);`, where `t` is forgotten after its last use)
+		auto lu=new LastUse(LastUse.Kind.taken,sc,decl,use,null);
+		lu.time=lu.consumedAt=tick();
+		lu.index=numAdded++;
+		lu.dep=sc.getDependency(sc.trackingDecl(decl)).dup;
+		noteMentions(lu,lu.dep);
+		if(lastLastUse) lastLastUse.append(lu);
+		lastLastUse=lu;
 	}
 	LastUse nestingPoint;
 	private LastUse nestedAt; // (the last use of the enclosing scope that the walks descend into this scope after, at the nesting: `LastUse.remove` only moves it to an earlier one, see `mayReceive`)
@@ -2212,6 +2242,19 @@ struct LastUses{
 	private size_t numWalks; // (see `LastUse.updateDependenciesOnConsumptionLocal`)
 	private Q!(LastUse,size_t)[] walkUndo;
 	private Q!(NestedScope,Dependency,Dependency)[] branchEnds; // (the dependencies of the variables of the walks at the ends of the branches that they visited and after the merges of their conditionals, see `LastUse.updateDependenciesOnConsumptionLocal`)
+	private IdMapSX!(Identifier,size_t) constReadEnds; // (in the outermost scope of the nestings: when the `const` reads of variables that are consumed during them end, see `LastUse.consumesConst`)
+	void constReadsEnd(Identifier[] reads){
+		auto time=tick(),r=root();
+		foreach(x;reads) r.constReadEnds[x]=time;
+	}
+	private bool constReadsEndedBefore(Identifier[] reads,size_t at){
+		auto r=root();
+		foreach(x;reads){
+			auto p=r.constReadEnds.getPtr(x);
+			if(!p||*p>=at) return false;
+		}
+		return true;
+	}
 	size_t tick(){ // (the analysis of a function adds the last uses of its scopes in program order)
 		auto root=&this;
 		while(root.parent) root=root.parent;
@@ -2422,6 +2465,7 @@ struct LastUses{
 		//imported!"util.io".writeln("CONSUMPTION: ",decl," ",use);
 		auto lu=new LastUse(LastUse.Kind.consumption,sc,decl,use,null);
 		lu.consumedComponent=consumedComponent;
+		lu.noteConstBlocksAllow();
 		add(lu);
 	}
 	void capture(Declaration decl,Identifier use,Scope sc,Declaration parent){

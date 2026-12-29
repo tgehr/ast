@@ -53,11 +53,15 @@ struct Dependency{
 	void replace(Declaration decl, Dependency rhs, Identifier consumedAt=null){
 		if(decl !in dependencies) return;
 		dependencies.remove(decl);
-		if(rhs.isTop&&!rhs.lostVar&&consumedAt){
-			rhs.lostVar=decl;
-			rhs.lostAt=consumedAt;
-		}
+		if(rhs.isTop&&consumedAt) rhs.lose(decl,consumedAt);
 		joinWith(rhs);
+	}
+	void lose(Declaration decl,Identifier consumedAt)in{ // (a value depended on `decl`, which `consumedAt` consumes and which has this dependency itself: the later one of the consumptions explains why it cannot be uncomputed, e.g., that of `w` for `t` in `b:=X(b); t:=w=1; w+=1;` after `w:=0:uint[2]; if b{ w+=1; }`, but that of `x` for `X(z)` in `z:=dup(x); if X(z){ return x; }`)
+		assert(isTop);
+	}do{
+		if(lostVar&&(lostByError()||!lostAt||consumedAt.loc.rep.ptr<=lostAt.loc.rep.ptr||decl.name&&decl.name.name.startsWith("__"))) return; // (not a temporary)
+		lostVar=decl;
+		lostAt=consumedAt;
 	}
 	void replace(Declaration decl,Declaration ndecl){
 		if(decl in dependencies){
@@ -741,13 +745,15 @@ abstract class Scope{
 			Expression original; // (the access through slices that `write` stands for, e.g., `x[l..r][i]` for `x[l+i]`, see `ast.semantic_.componentThroughSlices`)
 			Expression[] checks; // (the bounds that `original` checks and `write` does not, see `ast.semantic_.throughSliceChecks`)
 			Expression location(){ return write?write:convertedWrite; }
+			bool inDefinition=false; // (of the left-hand side of a definition, whose right-hand side can read the component before it consumes it, e.g., `(y,x[0]):=(dup(x[0]),X(x[0]));`)
 			bool blocksAggregate(){ return !write&&convertedWrite; }
 		}
 		ComponentReplacement[] componentReplacements;
-		void nameIndex(Expression index,Id name,Expression original=null,Expression[] checks=null){
+		void nameIndex(Expression index,Id name,Expression original=null,Expression[] checks=null,bool inDefinition=false){
 			auto r=ComponentReplacement(index,name,null);
 			r.original=original;
 			r.checks=checks;
+			r.inDefinition=inDefinition;
 			if(index.isSemError()) swap(r.write,r.read);
 			componentReplacements~=r;
 		}
@@ -1194,6 +1200,15 @@ abstract class Scope{
 		});
 		return result;
 	}
+	final Expression constComponent(Identifier read){ // (the component that a `const` block for the read `read` of its aggregate is for, if any)
+		Expression result=null;
+		nestedComponentConstBlocks((ComponentConstBlock ccb){
+			if(ccb.read !is read) return 0;
+			result=ccb.component;
+			return 1;
+		});
+		return result;
+	}
 	final bool hasNonComponentConstBlock(Declaration decl){
 		for(auto d=decl;d;d=d.splitFrom)
 			foreach(ref prop;nestedDeclProp(d))
@@ -1489,7 +1504,8 @@ abstract class Scope{
 	final void pushTrackedTemporaryDependencies(Declaration decl,Identifier consumedAt){
 		foreach(ref tt;trackedTemporaries){
 			if(tt.dep.isTop) continue;
-			this.pushUp(tt.dep,decl,consumedAt);
+			auto ownLoss=tt.read&&tt.read.meaning&&tt.read.meaning.getId==decl.getId&&getDependency(decl).lostVar; // (for notes: why the variable that it reads cannot be computed again, not its consumption)
+			this.pushUp(tt.dep,decl,ownLoss?null:consumedAt);
 			if(!tt.dep.isTop) continue;
 			if(auto id=cast(Identifier)tt.expr){
 				if(!tt.read){
@@ -1522,7 +1538,7 @@ abstract class Scope{
 							blockConst(tt.read.meaning,tt.read); // TODO: why needed?
 							auto reported=tt.read.meaning.isSemError();
 							import ast.semantic_:checkNonConstDecl;
-							if(tt.component&&!reported&&!checkNonConstDecl("assign to",tt.read.meaning,id.loc,tt.read.scope_,false,false,true)) tt.read.meaning.setSemForceError();
+							if(tt.component&&!reported&&!checkNonConstDecl("assign to",tt.read.meaning,id.loc,tt.read.scope_,false,false,true,tt.component)) tt.read.meaning.setSemForceError();
 							if(tt.read.scope_.checkConsumable(id,tt.read.meaning))
 								assert(tt.read.meaning.isSemError);
 							else if(!reported) explainUnknownDependency(tt.read.meaning,tt.dep);
@@ -1545,6 +1561,7 @@ abstract class Scope{
 			import ast.semantic_:nonLiftedError;
 			bool reported=false; // (e.g., for `X(b)` in `X(b)&c`)
 			foreach(e;tt.expr.subexpressions) if(e.isSemError()) reported=true;
+			static if(language==silq) if(!reported) imported!"ast.semantic_".refreshOperands(tt.expr,this);
 			if(!reported) nonLiftedError(tt.expr,this,tt.dep);
 			else tt.expr.setSemForceError();
 			tt.expr.setSemError();
@@ -1598,6 +1615,10 @@ abstract class Scope{
 		foreach(decl;declProps.withConstBlocks()) constBlock[decl]=declProps.tryGet(decl).constBlock;
 		return ConstBlockContext(constBlock,trackedTemporaries.length,componentConstBlocks.length);
 	}
+	private void recordResetConst(Declaration decl,Identifier[] ended,ref Expression parent,bool isStatement,bool inType){ // (`ended`: the reads of `decl` that end)
+		if(auto lu=lastUses.get(decl,true)) if(lu.isConsumption()) lastUses.constReadsEnd(ended);
+		recordResetConst(decl,ended[$-1],parent,isStatement,inType);
+	}
 	private void recordResetConst(Declaration decl,Identifier constBlock,ref Expression parent,bool isStatement,bool inType)in{
 		assert(decl&&constBlock);
 	}do{
@@ -1617,6 +1638,7 @@ abstract class Scope{
 		}
 		if(constBlock.scope_&&constBlock.meaning&&!constBlock.meaning.isToplevelDeclaration()){
 			if(constBlock.meaning.isSemError()&&!constBlock.scope_.dependencyTracked(constBlock.meaning)) return; // (replaced after an error)
+			if(constBlock.meaning !is decl) if(auto lu=lastUses.get(constBlock.meaning,true)) if(lu.isConsumption()) return; // (`decl` replaces the version that was read, whose last use is its consumption, e.g., `w` before `if a&&w[0]{ w[1]:=H(w[1]); }`)
 			lastUses.constUse(constBlock,parent,isStatement,inType);
 		}
 	}
@@ -1652,10 +1674,11 @@ abstract class Scope{
 			if(prop.constBlock.length&&prop.constBlock!=nconstBlock){
 				auto reads=prop.constBlock;
 				static Identifier[] ended(Identifier[] reads,Identifier[] nconstBlock){ Identifier[] r; foreach(read;reads) if(!nconstBlock.canFind(read)) r~=read; return r; } // (not a closure: this function would allocate its frame for each expression that the analysis resets, e.g., for each entry of a large table)
-				recordOuterConstReads(decl,ended(reads,nconstBlock));
+				auto endedReads=ended(reads,nconstBlock);
+				recordOuterConstReads(decl,endedReads);
 				prop.constBlock=nconstBlock; // (the forget after the last use follows the reads that end here, e.g., both in `t⊕t`)
 				if(nconstBlock.length) declProps.noteBlocked(decl);
-				recordResetConst(decl,reads[$-1],parent,isStatement,inType);
+				recordResetConst(decl,endedReads.length?endedReads:reads[$-1..$],parent,isStatement,inType);
 			}
 			prop.constBlock=nconstBlock;
 			if(nconstBlock.length) declProps.noteBlocked(decl);
@@ -1700,7 +1723,7 @@ abstract class Scope{
 				recordOuterConstReads(decl,reads);
 				prop.constBlock=[];
 				declProps.noteAdded(decl);
-				recordResetConst(decl,reads[$-1],parent,isStatement,inType);
+				recordResetConst(decl,reads,parent,isStatement,inType);
 			}
 		}
 		auto success=checkTrackedTemporaries(trackedTemporaries,parent);
@@ -1949,11 +1972,17 @@ abstract class Scope{
 			}
 		}
 	}
+	static if(language==silq) private void noteConsumption(Declaration decl,Identifier use,Expression component){ // (see `ast.semantic_.refreshAfterChange`)
+		import ast.semantic_:activeRefreshes,noteRefreshConsumption;
+		if(activeRefreshes.length&&use) noteRefreshConsumption(decl,use,component,this);
+	}
 	final void consumeFurtherComponent(Declaration decl,Identifier use,Expression component){ // (that a definition replaces, after `consume` for the first one, e.g., `x[1]` for `(x[0],x[1]):=(x[1],x[0]);`: the values that read the component before cannot be computed again from the new version of the aggregate, e.g., the condition of `if x[1]⊕1 { (x[0],x[1]):=(x[1],x[0]); }`)
 		if(!decl.isSemError&&!use.isSemError) recordConstBlockedUse(decl,use,component,false,false);
+		static if(language==silq) noteConsumption(decl,use,component);
 	}
 	final Declaration consume(Declaration decl,Identifier use,Expression consumedComponent=null,bool splitting=false,bool constBlockEnded=false){ // (`constBlockEnded`: a lazy consumption at a use where `decl` was `const`, see `LastUse.consume`)
 		if(use&&!decl.isSemError&&!use.isSemError) recordConstBlockedUse(decl,use,consumedComponent,splitting,constBlockEnded);
+		static if(language==silq) if(!splitting) noteConsumption(decl,use,consumedComponent);
 		if(rnsymtab.get(decl.getId,null) !is decl) return null;
 		if(cast(DeadDecl)decl) return null;
 		if(auto fsc=providedCapture(decl)){ // (consumed or split through the function, as by a lookup that captures it by consumption: then its version of the function is consumed or split here)
@@ -2587,6 +2616,7 @@ abstract class Scope{
 						if(!done) done=lastUses.betterUnforgettableError(d,this)||dependencyLostByError(d);
 						if(!done) if(auto lu=lastUses.get(d,true)) if(lu.kind==LastUse.Kind.constPinned&&lu.parent&&lu.parent.isSemError()) done=true; // (error recovery: a `const` capture of an erroneous function, whose consumption is not known, e.g., `d` for `g:=λ(const x:𝔹)⇒(x⊕d,tqx)[0];`)
 						if(!done){
+							static if(language==silq) imported!"ast.semantic_".refreshAfterChange(d,this);
 							error(notConsumedMessage(d),d.loc);
 							explainUnforgettable(d);
 							errors=true;
@@ -2870,7 +2900,7 @@ abstract class Scope{
 	void addControlDependency(Dependency dep){
 		static if(language==silq){ // (the versions of the variables that are visible in this scope, e.g., the split of `b` into a branch of `if b`, whose analysis splits it before the control is added, and which the condition of a nested `if b` mentions: a dependency has one version of each variable, see `Dependency.getIds`)
 			Declaration[2][] splits;
-			foreach(d;dep.dependencies) if(auto s=getSplit(d)) if(s !is d) splits~=[d,s];
+			foreach(d;dep.dependencies) if(auto s=trackingDecl(getSplit(d))) if(s !is d) splits~=[d,s]; // (not a version in an enclosing closure that captures the variable by consuming it)
 			if(splits.length){
 				dep=dep.dup;
 				foreach(x;splits) dep.replace(x[0],x[1]);
@@ -2987,8 +3017,9 @@ abstract class Scope{
 		}
 	}
 	static if(language==silq)
-	final void replacesComponents(Declaration decl,Identifier use){ // (a statement replaces components of `decl`, which takes them out before it evaluates its right-hand side and puts the new ones in afterwards: the values that depend on `decl` cannot be computed again in between, e.g., `t` for `t:=dup(x[0]); x[0]:=f(t,x[0]);`, although the consumption of `decl` is only recorded at the end, where the new version is defined, see `ArrayConsumer`)
+	final void replacesComponents(Declaration decl,Declaration version_,Identifier use){ // (a statement replaces components of `decl`, which takes them out before it evaluates its right-hand side and puts the new ones in afterwards: the values that depend on `decl` cannot be computed again in between, e.g., `t` for `t:=dup(x[0]); x[0]:=f(t,x[0]);`, although the consumption of `decl` is only recorded at the end, where the new version is defined, see `ArrayConsumer`)
 		if(!dependencyTracked(decl)) return;
+		lastUses.taken(version_,use,this);
 		auto prevConsumingUse=consumingUse;
 		consumingUse=use;
 		scope(exit) consumingUse=prevConsumingUse;
@@ -4000,6 +4031,7 @@ abstract class Scope{
 				if(!osym||cast(DeadDecl)osym){
 					splitSym();
 					if(!scopes[0].canForgetAppend(sym)&&!consumedByError(sym.getId)&&!scopes[0].dependencyLostByError(sym)&&!unreachableMerge){
+						static if(language==silq) imported!"ast.semantic_".refreshAfterChange(sym,scopes[0]);
 						error(describe(sym)~" is not consumed", sym.loc);
 						scopes[0].explainUnforgettable(sym);
 						errors=true;
@@ -4199,6 +4231,7 @@ abstract class Scope{
 					sym=sc.split(sym,null);
 					forgotten.insert(sym);
 					if(!sc.canForgetAppend(sym)&&!consumedByError(sym.getId)&&!sc.dependencyLostByError(sym)&&!unreachableMerge){
+						static if(language==silq) imported!"ast.semantic_".refreshAfterChange(sym,sc);
 						error(describe(sym)~" is not consumed", sym.loc);
 						sc.explainUnforgettable(sym);
 						errors=true;
@@ -4663,11 +4696,11 @@ abstract class Scope{
 	}
 
 	static if(language==silq)
-	void nameIndex(Expression index,Id name,Expression original=null,Expression[] checks=null){ // semantic checks that those do not alias
+	void nameIndex(Expression index,Id name,Expression original=null,Expression[] checks=null,bool inDefinition=false){ // semantic checks that those do not alias
 		import ast.semantic_:getIdFromComponent;
 		auto id=getIdFromComponent(index);
 		assert(id&&id.meaning);
-		updateDeclProps(id.meaning).nameIndex(index,name,original,checks);
+		updateDeclProps(id.meaning).nameIndex(index,name,original,checks,inDefinition);
 		declProps.noteReplaced(id.meaning);
 	}
 	static if(language==silq)
@@ -4913,7 +4946,10 @@ abstract class Scope{
 			return current&&current.isDerivedFrom(split);
 		}
 		Dependency dependencyOf(Declaration decl){
-			if(!dependencies.tracked(decl)) return Dependency(true);
+			if(!dependencies.tracked(decl)){
+				if(auto p=cast(Parameter)decl) if(p.isConst) return getDefaultDependency(p); // (of an enclosing function, which a closure captures: it stays available, although a merge removes its entry, as it is not in the tables of the closure, e.g., `b` in `λ(q:𝔹){ t:=dup(b); for i in 0..n{ q:=H(q); t:=X(t); } return q; }`)
+				return Dependency(true);
+			}
 			return dependencies.get(decl).dup;
 		}
 	private:
@@ -4986,8 +5022,13 @@ abstract class Scope{
 						state.symtab[decl.name.id]=decl;
 					state.rnsymtab[decl.getId]=decl;
 					auto tracked=trackingDecl(decl);
-					if(tracked !is decl&&state.dependencies.tracked(tracked)&&!state.dependencies.tracked(decl))
-						state.dependencies.replace(tracked,decl);
+					if(tracked !is decl&&!state.dependencies.tracked(decl)){
+						if(state.dependencies.tracked(tracked)) state.dependencies.replace(tracked,decl);
+						else if(state.dependencies.mentioning(tracked).length){ // (values depend on it, but it has no entry, e.g., as a merge removed it: it is not in the tables of the function, see `merge`)
+							state.dependencies.replaceInDependencies(tracked,decl);
+							state.dependencies.set(decl,getDefaultDependency(decl));
+						}
+					}
 				}
 			}
 			foreach(decl;fd.capturedDecls[state.numCapturedDecls..$])

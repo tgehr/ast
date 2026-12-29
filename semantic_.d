@@ -2937,7 +2937,10 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 	static if(language==silq)
 	if(haveWithTransReplacements) sc.withTransTransformation=null;
 	static if(language==silq)
-	if(with_.isIndices&&!with_.trans.isSemError()) promoteQuantumReadAggregates(with_.trans.s,with_.trans,sc); // (as for the replacement of components it is lowered from, see `buildIndexReplacements`, e.g., in a copy of a loop body that is lowered)
+	if(with_.isIndices&&!with_.trans.isSemError()){ // (as for the replacement of components it is lowered from, see `buildIndexReplacements`, e.g., in a copy of a loop body that is lowered)
+		promoteQuantumReadAggregates(with_.trans.s,with_.trans,sc);
+		foreach(x;with_.trans.s) if(auto de=cast(DefineExp)x) if(auto id=getIdFromComponent(unwrap(de.e2))) if(id.meaning&&!id.meaning.isSemError()) sc.replacesComponents(dependencyDecl(id,sc),id.meaning,id);
+	}
 	Q!(Id,bool)[] transLocals; // (locals of the transformation are scoped to the whole `with`)
 	Id[] erroneousTransLocals; // (error recovery: they are not visible after the statement either, see below)
 	Id[] redefinedOuters; // (variables from outside that the transformation defines again, e.g., `x` for `with{ x:=x as !uint[5]; … }do{ … }`)
@@ -4408,9 +4411,357 @@ Expression statementSemanticImpl(AssertExp ae,Scope sc,ref StmFlags flags,bool r
 }
 
 Expression statementSemanticImpl(ForgetExp fe,Scope sc,ref StmFlags flags,bool resetConst=true){
+	static if(language==silq) if(fe.refresh) return refreshSemantic(fe,sc,flags,resetConst);
 	auto context=expSemContext(sc,ConstResult.yes,InType.no);
 	fe.isStatement=true;
 	return expressionSemantic(fe,context.nestConst);
+}
+static if(language==silq){
+// (values that were computed from components of aggregates of which other components changed, see `ComponentRefresh`)
+ComponentRefresh[] activeRefreshes; // (between their definitions and their statements in the current analysis)
+int loweringDepth=0; // (within the analysis of lowered loops, whose code changes the variables that the loops change in other ways)
+private MapX!(const(char)*,ComponentRefresh[]) refreshes; // (by the locations of the variables in the definitions)
+private SetX!(Q!(const(char)*,const(char)*)) refreshed; // (tried: the locations of the definitions and of the statements with the changes)
+private FunctionDef refreshPending=null; // (the function that is analyzed again once the analysis of the current statement ends, whose errors are suppressed)
+private bool refreshing=false; // (the analysis of the statement that computes a value again)
+private Q!(CompoundExp,size_t)[] analyzedPositions; // (the statements under analysis, the innermost last)
+private final class RefreshRestart: Exception{ // (see `functionDefSemantic`)
+	FunctionDef fd;
+	this(FunctionDef fd){ this.fd=fd; super("refresh restart"); }
+}
+void clearRefreshState(){ // (see `ast.looplowering.clearLoopLoweringState`)
+	activeRefreshes=null;
+	refreshes.clear();
+	refreshed.clear();
+	refreshPending=null;
+	refreshing=false;
+	analyzedPositions=null;
+	loweringDepth=0;
+}
+private bool collectReads(ComponentRefresh r,Expression e){ // (what the unanalyzed value reads; false if it cannot be computed again)
+	if(!e) return true;
+	if(cast(LambdaExp)e||cast(LetExp)e||cast(FunctionDef)e||cast(DefineExp)e||cast(AAssignExp)e||cast(ForgetExp)e||cast(ReturnExp)e) return false;
+	import ast.reverse:nameOf;
+	if(auto id=cast(Identifier)e){
+		r.variables.insert(nameOf(id));
+		return true;
+	}
+	if(auto fe=cast(FieldExp)e) if(fe.f.name=="length") if(auto id=cast(Identifier)fe.e){ // (which the changes of components keep)
+		if(nameOf(id) !in r.components) r.components[nameOf(id)]=[];
+		return true;
+	}
+	if(cast(IndexExp)e||cast(SliceExp)e){
+		Expression base=e;
+		Expression[] indices;
+		for(;;){
+			if(auto idx=cast(IndexExp)base){ indices~=idx.a; base=idx.e; }
+			else if(auto sl=cast(SliceExp)base){ indices~=[sl.l,sl.r]; base=sl.e; }
+			else break;
+		}
+		if(auto id=cast(Identifier)base){
+			foreach(i;indices) if(!collectReads(r,i)) return false;
+			r.components[nameOf(id)]=r.components.get(nameOf(id),null)~e;
+			return true;
+		}
+	}
+	if(auto tae=cast(TypeAnnotationExp)e) if(!collectReads(r,tae.t)) return false;
+	foreach(c;e.components) if(!collectReads(r,c)) return false;
+	return true;
+}
+private bool mentionsName(Expression e,Id name){
+	import ast.reverse:nameOf;
+	foreach(x;e.subexpressions){
+		if(auto id=cast(Identifier)x) if(nameOf(id)==name) return true;
+		auto le=cast(LambdaExp)x;
+		auto fd=le?le.fd:cast(FunctionDef)x;
+		if(fd&&fd.body_&&mentionsName(fd.body_,name)) return true;
+	}
+	return false;
+}
+private bool changesReads(Expression e,ComponentRefresh r){ // (whether `e` contains assignments to components of an aggregate of which the value reads components, or computes a variable again that the value reads)
+	import ast.reverse:nameOf;
+	if(auto fe=cast(ForgetExp)e) return fe.refresh&&(fe.refresh.name in r.variables||fe.refresh.name in r.components);
+	foreach(x;e.subexpressions){
+		auto de=cast(DefineExp)x;
+		auto ae=cast(AAssignExp)x;
+		if(!de&&!ae) continue;
+		foreach(y;(de?de.e1:ae.e1).subexpressions) if(cast(IndexExp)y||cast(SliceExp)y)
+			if(auto id=getIdFromComponent(y)) if(nameOf(id) in r.components) return true;
+	}
+	return false;
+}
+private void definitionsIn(Expression s,scope void delegate(Identifier,Expression) dg){ // (the variables that the unanalyzed statement `s` defines, and their values)
+	void rec(Expression l,Expression r){
+		if(auto id=cast(Identifier)l) return dg(id,r);
+		if(auto tae=cast(TypeAnnotationExp)l) return rec(tae.e,mk!TypeAnnotationExp(r.loc,r,tae.t,tae.annotationType));
+		auto lt=cast(TupleExp)l,rt=cast(TupleExp)r;
+		if(lt&&rt&&lt.length==rt.length) foreach(i;0..lt.length) rec(lt.e[i],rt.e[i]);
+		auto lv=cast(VectorExp)l,rv=cast(VectorExp)r;
+		if(lv&&rv&&lv.e.length==rv.e.length) foreach(i;0..lv.e.length) rec(lv.e[i],rv.e[i]);
+	}
+	if(cast(DefineExp)s||cast(AssignExp)s) rec((cast(ABinaryExp)s).e1,(cast(ABinaryExp)s).e2);
+}
+private struct RefreshPosition{ // (where a variable that cannot be uncomputed is needed)
+	Id name;
+	Expression end; // (the statement in the block of the definition whose analysis needs the value, `null` for the end of the block)
+	Expression lastUse; // (the last statement in this block that mentions the variable)
+	Q!(CompoundExp,Expression)[] inner; // (the blocks in the branches of `end` that contain the current statement, the innermost first, with the statements in them)
+}
+private bool addRefresh(FunctionDef fd,CompoundExp block,const(char)* key,ref RefreshPosition position,int depth=0){ // (for the variable at the location `key` in a definition in `block`)
+	import ast.reverse:nameOf;
+	auto r=new ComponentRefresh;
+	size_t at=0;
+	Identifier variable=null;
+	foreach(i,s;block.s) definitionsIn(s,(Identifier id,Expression value){
+		if(id.loc.rep.ptr !is key) return;
+		at=i;
+		variable=id;
+		r.value=value;
+	});
+	if(!variable||depth>8) return false;
+	r.name=nameOf(variable);
+	if(!collectReads(r,r.value)||r.name in r.variables||r.name in r.components) return false;
+	foreach(n,_;r.components) if(n in r.variables) return false;
+	CompoundExp target=block; // (the block of the change)
+	Expression change(){ // (the last change that matters, in the innermost block with one)
+		Expression find(Expression[] statements,Expression end,Expression lastUse,bool used){
+			Expression c=null;
+			foreach(s;statements){
+				if(s is end) break;
+				if(changesReads(s,r)&&!(c&&used)) c=s;
+				if(s is lastUse) used=true;
+			}
+			return c;
+		}
+		if(position.end&&block.s[at+1..$].canFind!(s=>s is position.end)) foreach(b;position.inner){
+			Expression last=null;
+			foreach(s;b[0].s){
+				if(s is b[1]) break;
+				if(mentionsName(s,position.name)) last=s;
+			}
+			if(auto c=find(b[0].s,b[1],last,!last)){
+				target=b[0];
+				return c;
+			}
+		}
+		target=block;
+		return find(block.s[at+1..$],position.end,position.lastUse,false);
+	}
+	auto after=change();
+	if(!after){ // (computed from another variable that was computed from components, e.g., `t` for `s:=dup(w[0]); t:=!s; w[1]:=H(w[1]);`: that one is computed again first)
+		bool added=false;
+		Id[] names;
+		foreach(n;r.variables) names~=n;
+		foreach(n,_;r.components) names~=n;
+		foreach(n;names){
+			const(char)* nkey=null;
+			foreach(s;block.s[0..at]) definitionsIn(s,(Identifier id,Expression value){ if(nameOf(id)==n) nkey=id.loc.rep.ptr; });
+			if(nkey&&addRefresh(fd,block,nkey,position,depth+1)) added=true;
+		}
+		if(!added) return false;
+		foreach(i,s;block.s) definitionsIn(s,(Identifier id,Expression value){ if(id is variable) at=i; });
+		after=change();
+		if(!after) return false;
+	}
+	auto i=target.s.countUntil!(s=>s is after);
+	for(auto j=i;j>=0;j--){
+		r.after=target.s[j].loc.rep.ptr;
+		if(auto pfe=cast(ForgetExp)target.s[j]) if(pfe.refresh) continue;
+		break;
+	}
+	auto tried=q(key,r.after);
+	if(tried in refreshed) return false;
+	refreshed.insert(tried);
+	r.fd=fd;
+	r.block=target;
+	r.definition=key;
+	r.value=r.value.copy();
+	auto fe=mk!ForgetExp(block.s[at].loc,mk!Identifier(variable.loc,r.name),r.value.copy());
+	fe.refresh=r;
+	r.statement=fe;
+	target.s=target.s[0..i+1]~fe~target.s[i+1..$];
+	refreshes[key]=refreshes.get(key,null)~r;
+	return true;
+}
+bool refreshAfterChange(Declaration decl,Scope sc){ // (`decl` cannot be uncomputed, which would be an error: if a statement after its definition changes components of an aggregate of which the definition only reads others, its function is analyzed again with a statement after the change that computes the value again; the errors of the current statement are then suppressed)
+	if(refreshPending||sc.handler.suppress||!decl||!decl.name||decl.isSemError()||!cast(VarDecl)decl) return false;
+	auto type=typeForDecl(decl);
+	if(!type||type.isClassical()) return false;
+	foreach(d;decl.derivedSequence) if(!d.splitFrom&&!d.mergedFrom.length) if(refreshDefinition(d,sc)) return true; // (also a definition in an earlier iteration of a loop)
+	return false;
+}
+private bool refreshDefinition(Declaration source,Scope sc){ // (`source`: the version that a definition introduces)
+	auto key=source.loc.rep.ptr;
+	if(!key||!source.name||!source.scope_) return false;
+	auto fd=source.scope_.getFunction();
+	while(fd&&(Id.s!"silq-loop" in fd.attributes||Id.s!"silq-join" in fd.attributes)) fd=fd.scope_?fd.scope_.getFunction():null; // (the functions of lowered loops, and those of join points)
+	if(!fd||fd.errorsBeforeAnalysis<0||sc.handler.errorsHere!=fd.errorsBeforeAnalysis) return false;
+	auto body_=fd.erpStage==2?fd.erpOrigBody_:fd.origBody_;
+	if(!body_) return false;
+	CompoundExp block=null;
+	foreach(x;body_.subexpressions) if(auto ce=cast(CompoundExp)x) foreach(s;ce.s) definitionsIn(s,(Identifier id,Expression value){ if(id.loc.rep.ptr is key) block=ce; });
+	if(!block) return false;
+	RefreshPosition position;
+	position.name=source.name.id;
+	Expression current(CompoundExp ce,Q!(CompoundExp,size_t) p){
+		auto loc=p[0].s[p[1]].loc.rep.ptr;
+		foreach(s;ce.s) if(s.loc.rep.ptr is loc&&!cast(ForgetExp)s) return s;
+		return null;
+	}
+	foreach_reverse(p;analyzedPositions){
+		position.end=current(block,p);
+		if(position.end) break;
+	}
+	void branches(Expression s){
+		void add(CompoundExp ce){
+			if(!ce) return;
+			foreach(p;analyzedPositions) if(auto x=current(ce,p)){
+				position.inner=q(ce,x)~position.inner;
+				return branches(x);
+			}
+		}
+		if(auto ce=cast(CompoundExp)s) add(ce);
+		else if(auto ite=cast(IteExp)s){
+			add(ite.then);
+			add(ite.othw);
+		}
+	}
+	if(position.end) branches(position.end);
+	foreach(s;block.s) if(mentionsName(s,source.name.id)) position.lastUse=s;
+	if(!addRefresh(fd,block,key,position)) return false;
+	refreshPending=fd;
+	sc.handler.suppress++;
+	return true;
+}
+bool refreshOperands(Expression e,Scope sc){ // (for a temporary that cannot be uncomputed)
+	foreach(x;e.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&!id.meaning.isToplevelDeclaration()&&!id.constLookup) if(refreshAfterChange(id.meaning,sc)) return true;
+	return false;
+}
+private void restartForRefresh(Scope sc){ // (once no analysis of a statement is in progress)
+	if(!refreshPending) return;
+	auto fd=refreshPending;
+	refreshPending=null;
+	sc.handler.suppress--;
+	throw new RefreshRestart(fd);
+}
+private Declaration currentVersion(Id name,Location loc,Scope sc){
+	auto d=sc.lookup(mk!Identifier(loc,name),false,true,Lookup.probing,null);
+	return cast(DeadDecl)d?null:d;
+}
+private void beginRefresh(Expression original,Scope sc){ // (after the analysis of a statement: if it is the definition)
+	if(!refreshes.length||!cast(DefineExp)original&&!cast(AssignExp)original) return;
+	foreach(x;(cast(ABinaryExp)original).e1.subexpressions) if(auto id=cast(Identifier)x) foreach(r;refreshes.get(id.loc.rep.ptr,null)){
+		if(loweringDepth&&r.verified) continue;
+		r.active=false;
+		r.changed=[];
+		r.loopEnd=null;
+		r.sources=[];
+		r.analyzed=typeof(r.analyzed).init;
+		activeRefreshes=activeRefreshes.filter!(y=>y !is r).array;
+		if(original.isSemError()) continue;
+		auto names=[r.name];
+		foreach(n;r.variables) names~=n;
+		bool ok=true;
+		foreach(n;names){
+			auto d=currentVersion(n,original.loc,sc);
+			if(!d){ ok=false; break; }
+			r.sources~=q(d,d.canonicalSource);
+		}
+		if(!ok) continue;
+		auto preState=sc.getStateSnapshot(true);
+		sc.handler.suppress++;
+		foreach(n,es;r.components){
+			if(!currentVersion(n,original.loc,sc)) ok=false;
+			Expression[] a;
+			foreach(e;es){
+				a~=expressionSemantic(e.copy(),expSemContext(sc,ConstResult.yes,InType.no));
+				if(!a[$-1].isSemCompleted()) ok=false;
+			}
+			r.analyzed[n]=a;
+		}
+		sc.handler.suppress--;
+		sc.restoreStateSnapshot(preState);
+		if(!ok) continue;
+		r.active=true;
+		activeRefreshes~=r;
+	}
+}
+void noteRefreshConsumption(Declaration decl,Identifier use,Expression component,Scope sc){ // (see `Scope.consume`)
+	if(loweringDepth||refreshing||!decl.name) return;
+	if(use.scope_&&use.scope_.isNestedIn(sc)) sc=use.scope_; // (e.g., a branch that returns)
+	foreach(r;activeRefreshes){
+		if(decl.name.id !in r.analyzed&&decl.name.id !in r.variables&&decl.name.id!=r.name||r.changed.canFind!((a,b)=>a is b)(sc)) continue;
+		if(component&&decl.name.id in r.analyzed&&r.analyzed[decl.name.id].all!(x=>guaranteedDisjointComponents(x,component,use.loc,sc,InType.no))) continue;
+		r.changed~=sc;
+	}
+}
+private bool reachesFrom(Scope csc,Scope sc){ // (whether a path leads from `csc` to the current position in `sc`: not if `csc` returns or aborts on all of its paths, or if the two are in different branches of a conditional)
+	if(sc.isNestedIn(csc)) return true;
+	Scope branch=null,common=csc;
+	for(;common&&!sc.isNestedIn(common);common=common.parentScope()) branch=common;
+	if(!common) return true;
+	if(common !is sc){
+		auto other=sc;
+		while(other&&other.parentScope() !is common) other=other.parentScope();
+		auto b=cast(BlockScope)branch,o=cast(BlockScope)other;
+		if(b&&o&&b.isBranch&&o.isBranch&&b.conditional is o.conditional) return false;
+	}
+	return !Scope.divergesWithin(csc,common);
+}
+private bool sameValue(ComponentRefresh r,Scope sc){ // (whether the value is still the same)
+	if(!r.active||r.changed.any!(csc=>reachesFrom(csc,sc))) return false;
+	bool same(Declaration d,int depth=0){
+		if(r.sources.any!(s=>s[0].name.id==d.name.id&&(d is s[0]||d.canonicalSource is s[1]))) return true;
+		return d.mergedFrom.length&&depth<16&&d.mergedFrom.all!(m=>m.name&&same(m,depth+1));
+	}
+	foreach(s;r.sources){
+		auto d=currentVersion(s[0].name.id,r.statement.loc,sc);
+		if(!d||!same(d)) return false;
+	}
+	foreach(n,_;r.analyzed) if(!currentVersion(n,r.statement.loc,sc)) return false;
+	return true;
+}
+void refreshAcrossLoop(Expression loop,Scope sc){ // (before the lowering of the analyzed loop `loop`, whose code can contain the code after the loop)
+	if(loweringDepth) return;
+	foreach(r;activeRefreshes) if(r.after is loop.loc.rep.ptr&&sameValue(r,sc)) r.loopEnd=r.after;
+}
+private Expression refreshSemantic(ForgetExp fe,Scope sc,ref StmFlags flags,bool resetConst){
+	auto r=fe.refresh;
+	auto ok=loweringDepth&&(r.verified||r.loopEnd)||sameValue(r,sc);
+	activeRefreshes=activeRefreshes.filter!(x=>x !is r).array;
+	Expression[] s;
+	if(ok){
+		auto previous=currentVersion(r.name,fe.loc,sc);
+		auto tmp=freshName();
+		Identifier name(Id id){ return mk!Identifier(fe.var.loc,id); }
+		auto value=fe.val.copy();
+		if(cast(Identifier)value||cast(IndexExp)value||cast(SliceExp)value) value=mk!CallExp(value.loc,getPreludeSymbol("dup",value.loc,sc),value,false,false); // (it is only read)
+		s=[cast(Expression)mk!DefineExp(fe.loc,name(tmp),value),mk!ForgetExp(fe.loc,name(r.name),name(tmp)),mk!DefineExp(fe.loc,name(r.name),name(tmp))];
+		refreshing=true;
+		sc.handler.suppress++;
+		scope(exit){
+			refreshing=false;
+			sc.handler.suppress--;
+		}
+		foreach(ref x;s){
+			x=statementSemantic(x,sc,flags,resetConst);
+			if(x.isSemError()){ ok=false; break; }
+		}
+		if(ok&&previous) if(auto current=currentVersion(r.name,fe.loc,sc)) // (the others that read the variable or compute it again later)
+			foreach(x;activeRefreshes) if(x.sources.any!(y=>y[0].name.id==r.name&&(y[0] is previous||y[1] is previous.canonicalSource)))
+				x.sources~=q(current,current.canonicalSource);
+	}
+	if(!ok){ // (the function is analyzed as before, which reports the error)
+		r.block.s=r.block.s.filter!(x=>x !is r.statement).array;
+		refreshes[r.definition]=refreshes[r.definition].filter!(x=>x !is r).array;
+		throw new RefreshRestart(r.fd);
+	}
+	r.verified=true;
+	auto result=mk!CompoundExp(fe.loc,s);
+	result.type=unit;
+	result.setSemCompleted();
+	return result;
+}
 }
 
 Expression statementSemanticImplDefault(Expression e,Scope sc,ref StmFlags flags,bool resetConst=true){
@@ -4486,8 +4837,14 @@ CompoundExp compoundExpSemantic(CompoundExp ce, Scope sc, ref StmFlags flags, An
 		static if(language==silq){
 			bsc.positions~=q(ce,i);
 			scope(exit) bsc.positions=bsc.positions[0..$-1];
+			analyzedPositions~=q(ce,i);
+			scope(exit) analyzedPositions=analyzedPositions[0..$-1];
 		}
 		e=statementSemantic(e,bsc,flags,resetConst:resetConst);
+		static if(language==silq){
+			restartForRefresh(bsc);
+			beginRefresh(original,bsc);
+		}
 		static if(language==silq) bsc.codeAfterStatement=codeAfter;
 		static if(language==silq) if(i+1<ce.s.length&&definitelyReturns(e)) bsc.unreachableCode=true; // (the rest of the block never runs, e.g., after `assert(false)`)
 		propErr(e,ce);
@@ -4559,8 +4916,8 @@ Dependency getDependencyImpl(Expression e,Scope sc){
 		result.joinWith(getDependency(c,sc));
 	return result;
 }
-private Declaration dependencyDecl(Identifier id,Scope sc){ // (the declaration through which `sc` tracks `id`)
-	auto decl=id.meaning;
+private Declaration dependencyDecl(Identifier id,Scope sc){ return dependencyDecl(id.meaning,sc); }
+private Declaration dependencyDecl(Declaration decl,Scope sc){ // (the declaration through which `sc` tracks `decl`)
 	while(decl&&decl.splitFrom&&decl.scope_&&(decl.scope_.getFunction()!=sc.getFunction()||decl.scope_ !is sc&&decl.scope_.isNestedIn(sc)))
 		decl=decl.splitFrom; // (captures, and versions split into nested scopes that were merged, e.g., the branches of an `if` expression)
 	return decl;
@@ -4696,7 +5053,7 @@ DefinitionSources getFunctionDependencySources(FunctionDef fd,Scope sc){ // (see
 		auto type=typeForDecl(decl);
 		if(type&&type.isClassical()) continue;
 		if(fd.isConsumedCapture(decl)) r.consume(decl,sc.getDependency(decl));
-		else r.reads.insert(decl);
+		else r.reads.insert(dependencyDecl(decl,sc));
 	}
 	return r;
 }
@@ -4720,7 +5077,7 @@ Dependency getFunctionDependency(FunctionDef fd,Scope sc,bool constOnly=false){
 		if(type&&type.isClassical()) continue;
 		if(fd.isConsumedCapture(decl)){
 			if(!constOnly) dep.joinWith(sc.getDependency(decl));
-		}else dep.dependencies.insert(decl);
+		}else dep.dependencies.insert(dependencyDecl(decl,sc)); // (a variable of an enclosing function can have versions in the functions between it and `sc`, e.g., for `a` in `def h(){ u:=0:𝔹; for k in 0..2{ def g(const y:𝔹)lifted⇒y⊕a; u=g(a); } return a; }` within another closure)
 	}
 	return dep;
 }
@@ -4849,7 +5206,7 @@ struct DefineLhsContext{
 	static if(language==silq)
 	Id nameIndex(Expression component,Expression original=null,Expression[] checks=null){ // (an index, or a slice, see `getIdFromComponent`; `original`, `checks`: an access through slices, see `Scope.DeclProp.ComponentReplacement`)
 		auto name=freshName();
-		sc.nameIndex(component,name,original,checks);
+		sc.nameIndex(component,name,original,checks,!assignment);
 		return name;
 	}
 	bool erroneousInitializer=false; // (error recovery: the type of the right-hand side may be incomplete, e.g., with the provisional return type of a function in a cycle that turns out to have an error, so the number of its entries is not checked)
@@ -5322,7 +5679,7 @@ private final class FactClasses{ // (the classes of the variables, constants and
 		Arithmetic.Polynomial d;
 		auto na=normalizedForm(a),nb=normalizedForm(b);
 		if(arithmeticDifference(na,nb,ctx,equations(),d)&&d.length==1&&Arithmetic.Monomial.init in d) return true;
-		return orderedApart(na,nb,ctx,equations(),orderFacts(false));
+		return orderedApart(na,nb,ctx,equations(),orderFacts(false))||arithmeticallyDistinct(na,nb,ctx,equations(),orderFacts(true));
 	}
 	bool ordered(Expression a,Expression b,bool strict){ // (the facts imply `a<b`, or `a≤b` if not `strict`, see `factsOrdered`)
 		EqualityContext ctx;
@@ -5357,6 +5714,8 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 	Expression[] atoms;
 	int[] sides; // (of the atoms: `0` and `1` for the two sides of the comparison, `2` for the facts)
 	bool failed=false; // (a polynomial has too many terms, or an atom is not deterministic, e.g., a call of a function that measures)
+	bool booleans=false; // (also represents `a⊕b` and `¬a` for values of `!𝔹`, whose squares are the values themselves, for comparisons of indices)
+	private static bool isBoolean(Expression e){ return e.type&&e.type.isClassical()&&isNumericTy(e.type)==NumericType.Bool; }
 	private bool same(Expression a,int sa,Expression b,int sb){ // (in the orientation of the comparison, which binds the variables of its left side to those of its right side, see `EqualityContext.lookup`; an atom of the facts only by the laws of arithmetic, as a comparison of the arguments with the facts would compare the atoms of the facts again, e.g., `n` and `inc(n)` for `twice(n)=twice(inc(n))`: the other comparisons only compare smaller expressions)
 		if(sa==2||sb==2){
 			auto laws=*ctx;
@@ -5399,6 +5758,11 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 		foreach(m1,c1;p) foreach(m2,c2;q){
 			auto m=(m1~m2).dup;
 			sort(m);
+			if(booleans){
+				size_t n=0;
+				foreach(i,x;m) if(!i||x!=m[i-1]||!isBoolean(atoms[x])) m[n++]=x;
+				m=m[0..n];
+			}
 			auto key=m.idup;
 			auto s=r.get(key,ℚ(0))+c1*c2;
 			if(s==0) r.remove(key);
@@ -5435,8 +5799,70 @@ private struct Arithmetic{ // (classical integers as polynomials with rational c
 			if(r.length>maxTerms) failed=true;
 			return r;
 		}
+		if(booleans&&isBoolean(e)){
+			if(auto xe=cast(BitXorExp)e) if(isBoolean(xe.e1)&&isBoolean(xe.e2)){ // (`a+b-2·a·b`)
+				auto p=polynomial(xe.e1,side),q=polynomial(xe.e2,side);
+				add(r,p,ℚ(1));
+				add(r,q,ℚ(1));
+				add(r,product(p,q),ℚ(-2));
+				return r;
+			}
+			if(auto ne=cast(UNotExp)e) if(isBoolean(ne.e)){
+				r[Monomial.init]=ℚ(1);
+				add(r,polynomial(ne.e,side),ℚ(-1));
+				return r;
+			}
+		}
 		r[[atom(e,side)].idup]=ℚ(1);
 		return r;
+	}
+	static T analyzedOperation(T)(Expression a,Expression b,Expression type){
+		auto r=mk!T(a.loc,a,b);
+		r.type=type;
+		r.setSemCompleted();
+		return r;
+	}
+	Polynomial[] atomBounds(){ // (`q≥0` for the atoms `x div n` and `x%n` with `n:!ℕ`, for which `x=n·(x div n)+x%n` and `0≤x%n<n`, also for the atoms of `x` and `n`, e.g., `n-2·q≥0` for `q=n div 2`, and for those of type `!𝔹`)
+		enum maxDivisions=8;
+		Polynomial[] r;
+		Expression[2][] done;
+		for(size_t i=0;i<atoms.length&&done.length<maxDivisions;i++){
+			if(isBoolean(atoms[i])){
+				Polynomial q;
+				q[Monomial.init]=ℚ(1);
+				q[[i].idup]=ℚ(-1);
+				r~=q;
+			}
+			auto me=cast(ModExp)atoms[i],de=cast(IDivExp)atoms[i];
+			if(!me&&!de) continue;
+			auto x=me?me.e1:de.e1,n=me?me.e2:de.e2;
+			if(!integral(x)||!integral(n)||!nonNegative(n)) continue;
+			if(done.any!(p=>p[0]==x&&p[1]==n)) continue;
+			Expression[2] pair=[x,n];
+			done~=pair;
+			auto side=sides[i];
+			auto pn=polynomial(n,side),rest=polynomial(me?atoms[i]:analyzedOperation!ModExp(x,n,ℕt(true)),side);
+			auto difference=polynomial(x,side); // (`x-n·(x div n)-x%n=0`)
+			add(difference,product(pn,polynomial(de?atoms[i]:analyzedOperation!IDivExp(x,n,nonNegative(x)?ℕt(true):ℤt(true)),side)),ℚ(-1));
+			add(difference,rest,ℚ(-1));
+			Polynomial negated,last; // (`n-1-x%n≥0`)
+			add(negated,difference,ℚ(-1));
+			add(last,pn,ℚ(1));
+			add(last,term(Monomial.init,ℚ(1)),ℚ(-1));
+			add(last,rest,ℚ(-1));
+			r~=[difference,negated,rest,last];
+			if(failed) return [];
+		}
+		return r;
+	}
+	static bool indivisible(Polynomial p,ℤ n){ // (no integer values of the monomials make `p` a multiple of `n`, or `0` for `n=0`, e.g., `2·i-7`)
+		ℤ l=1,g=0;
+		foreach(_,c;p) l=lcm(l,c.den);
+		foreach(m,c;p) if(m.length) g=gcd(g,c.num*(l/c.den));
+		g=gcd(g,l*n);
+		auto c=p.get(Monomial.init,ℚ(0));
+		auto k=c.num*(l/c.den);
+		return g==0?k!=0:k%g!=0;
 	}
 	static bool less(Monomial a,Monomial b){ return a.length<b.length||a.length==b.length&&cmp(a,b)<0; } // (also for the products with another monomial)
 	static bool quotient(Polynomial p,Polynomial factor,out Polynomial q){ // (`p` is `factor·q`, e.g., `k·l+l` is `(k+1)·l`)
@@ -5654,6 +6080,130 @@ private bool orderedApart(Expression a,Expression b,ref EqualityContext ctx,Expr
 	}
 	return false;
 }
+private void xorOperands(Expression e,ref Expression[] r){ // (of `⊕` on classical integers, also nested ones)
+	auto xe=cast(BitXorExp)e;
+	if(xe&&Arithmetic.integral(xe)&&Arithmetic.integral(xe.e1)&&Arithmetic.integral(xe.e2)){
+		xorOperands(xe.e1,r);
+		xorOperands(xe.e2,r);
+	}else r~=e;
+}
+private bool arithmeticallyDistinct(Expression a,Expression b,ref EqualityContext ctx,Expression[2][] equations,Fact[] orders){ // (the classical integers `a` and `b` differ by divisibility, e.g., `7-i` and `i`, as `7-2·i` is odd, or `i` and `(i+1)%n` where `1<n`, as `n` does not divide the difference of `i+1` and `i`, or as `⊕` with the same value keeps values apart, e.g., `i` and `i⊕4`, see `guaranteedDifferentValues`)
+	if(!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
+	enum maxDepth=32;
+	if(ctx.arithmeticDepth>=maxDepth) return false;
+	++ctx.arithmeticDepth;
+	scope(exit) --ctx.arithmeticDepth;
+	static ModExp asModulo(Expression e){ // (also `x&3` as `x%4`)
+		if(auto me=cast(ModExp)e) return me;
+		auto ae=cast(BitAndExp)e;
+		if(!ae||!Arithmetic.integral(ae)||!Arithmetic.integral(ae.e1)||!Arithmetic.nonNegative(ae.e1)) return null;
+		auto c=ae.e2.asIntegerConstant();
+		if(!c||c.get()<=0||(c.get()&(c.get()+1))!=0) return null;
+		return Arithmetic.analyzedOperation!ModExp(ae.e1,makeIntConstant(c.get()+1,ℕt(true)),ℕt(true));
+	}
+	Expression[2] apart; // (two values whose difference divides the last difference and that differ where it is not `0`, e.g., `j⊕1` and `j` for `i+(j⊕1)` and `i+j`)
+	bool difference(Expression x,Expression y,out Arithmetic.Polynomial d){ // (with the multiples of the facts `equations` that remove its largest monomials, see `arithmeticDifference`)
+		Arithmetic ar;
+		ar.ctx=&ctx;
+		ar.booleans=true;
+		d=ar.polynomial(x,0);
+		Arithmetic.add(d,ar.polynomial(y,1),ℚ(-1));
+		if(ar.failed) return false;
+		Arithmetic.Polynomial[] rows;
+		Arithmetic.Monomial[] pivots;
+		foreach(eq;equations){
+			auto p=ar.polynomial(eq[0],2);
+			Arithmetic.add(p,ar.polynomial(eq[1],2),ℚ(-1));
+			if(ar.failed) return false;
+			Arithmetic.reduce(p,rows,pivots);
+			Arithmetic.Monomial m;
+			if(!Arithmetic.pivot(p,m)) continue;
+			rows~=p;
+			pivots~=m;
+		}
+		Arithmetic.reduce(d,rows,pivots);
+		apart=[null,null];
+		if(d.length==2&&d.byKey.all!(m=>m.length==1)&&d.byValue.fold!((c,e)=>c+e)==0) foreach(m,c;d) apart[c<0]=ar.atoms[m[0]];
+		return true;
+	}
+	bool ordered(Expression x,Expression y){ return arithmeticallyOrdered(x,y,true,ctx,equations,orders); }
+	Arithmetic.Polynomial d;
+	if(difference(a,b,d)){
+		if(Arithmetic.indivisible(d,ℤ(0))) return true;
+		auto x=apart[0],y=apart[1];
+		if(x&&(cast(BitXorExp)x||cast(ModExp)x||cast(BitXorExp)y||cast(ModExp)y)&&(x !is a||y !is b)&&arithmeticallyDistinct(x,y,ctx,equations,orders)) return true;
+	}
+	foreach(k;0..2){ // (`x%n=y` or `x%n=y%n` only if `n` divides `x-y`)
+		auto e=k?b:a,me=asModulo(e);
+		if(!me||!Arithmetic.integral(me.e1)||!Arithmetic.integral(me.e2)||!Arithmetic.nonNegative(me.e2)) continue;
+		auto y=k?a:b,oe=asModulo(y);
+		if(oe&&difference(me.e2,oe.e2,d)&&!d.length) y=oe.e1;
+		if(!Arithmetic.integral(y)||!difference(me.e1,y,d)) continue;
+		if(auto n=me.e2.asIntegerConstant()) if(Arithmetic.indivisible(d,n.get())) return true;
+		foreach(sign;0..2){
+			auto distance=Arithmetic.analyzedOperation!SubExp(sign?y:me.e1,sign?me.e1:y,ℤt(true));
+			if(ordered(makeIntConstant(ℤ(0),ℤt(true)),distance)&&ordered(distance,me.e2)) return true;
+		}
+	}
+	Expression[] os;
+	xorOperands(a,os);
+	xorOperands(b,os);
+	if(os.length<=2) return false;
+	for(size_t i=0;i<os.length;){ // (without the operands of both)
+		auto j=i+1;
+		while(j<os.length&&!(difference(os[i],os[j],d)&&!d.length)) j++;
+		if(j<os.length) os=os[0..i]~os[i+1..j]~os[j+1..$];
+		else i++;
+	}
+	if(os.length==1) os~=makeIntConstant(ℤ(0),ℤt(true));
+	return os.length==2&&(ordered(os[0],os[1])||ordered(os[1],os[0])||arithmeticallyDistinct(os[0],os[1],ctx,equations,orders));
+}
+private string distinctCondition(Expression a,Expression b){ // (under which the values of `a` and `b`, which may be the same, differ, e.g., `n>1` for `i` and `(i+1)%n`, or `k≠0` for `i` and `i+k`, or `null`, see `arithmeticallyDistinct`)
+	EqualityContext ctx;
+	ctx.syntactic=true;
+	bool difference(Expression x,Expression y,out ℤ c,out Expression atom){ // (a constant or a variable)
+		Arithmetic ar;
+		ar.ctx=&ctx;
+		auto d=ar.polynomial(x,0);
+		Arithmetic.add(d,ar.polynomial(y,1),ℚ(-1));
+		if(ar.failed||d.length!=1) return false;
+		foreach(m,k;d){
+			if(k.den!=1||m.length>1||m.length&&!cast(Identifier)ar.atoms[m[0]]) return false;
+			c=abs(k.num);
+			atom=m.length?ar.atoms[m[0]]:null;
+		}
+		return true;
+	}
+	ℤ c;
+	Expression atom;
+	if(difference(a,b,c,atom)) return atom?format("%s≠0",(cast(Identifier)atom).name):null;
+	foreach(k;0..2){
+		auto e=k?b:a,me=cast(ModExp)e;
+		if(!me||!Arithmetic.integral(me.e1)||!Arithmetic.integral(me.e2)||me.e2.asIntegerConstant()) continue;
+		auto y=k?a:b;
+		if(auto oe=cast(ModExp)y) if(oe.e2==me.e2) y=oe.e1;
+		if(Arithmetic.integral(y)&&difference(me.e1,y,c,atom)&&!atom) return format("%s>%s",me.e2,c);
+	}
+	Expression[] os;
+	xorOperands(a,os);
+	xorOperands(b,os);
+	if(os.length==3) foreach(i;0..3){ // (e.g., `i⊕k` and `i`)
+		auto x=os[(i+1)%3],y=os[(i+2)%3];
+		if(x==y&&cast(Identifier)os[i]) return format("%s≠0",(cast(Identifier)os[i]).name);
+	}
+	return null;
+}
+static if(language==silq)
+void explainOverlap(Expression c1,Expression c2,Location loc,Scope sc){ // (two components that may be the same)
+	auto e=componentsAtSameDepth(c1,c2);
+	auto idx1=cast(IndexExp)e[0],idx2=cast(IndexExp)e[1];
+	if(!idx1||!idx2||!guaranteedSameLocations(idx1.e,idx2.e,loc,sc,InType.no)) return;
+	auto a=factAtom(idx1.a),b=factAtom(idx2.a);
+	if(!a||!b) return;
+	if(auto condition=distinctCondition(a,b)) sc.note(format("`%s` and `%s` only differ if `%s`",componentText(e[0]),componentText(e[1]),condition),loc);
+}
+static if(language==silq)
+private string componentText(Expression e){ return e.loc.rep.length?imported!"ast.callfailure".stripParens(e.loc).rep:e.toString(); }
 private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref EqualityContext ctx,Expression[2][] equations,Fact[] orders){ // (`a<b`, or `a≤b` if not `strict`, for classical integers: `b-a` is a constant, plus terms that are not negative, e.g., `i≤2·i+1` for `i:!ℕ`, see `Arithmetic.lowerBound`, plus the difference of the sides of a fact `orders` that orders values, e.g., `i<j+1` where `i≤j`, also with the multiples of the facts `equations` that equate values, see `arithmeticDifference`; e.g., for the bounds of slices, see `guaranteedOrderedValues`)
 	if(!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
 	enum maxDepth=32;
@@ -5694,7 +6244,11 @@ private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref Equ
 		if(f.order==Fact.Order.less) Arithmetic.add(p,Arithmetic.term(Arithmetic.Monomial.init,ℚ(1)),ℚ(-1));
 		bounds~=p;
 	}
-	return ar.implied(d,need,bounds); // (several facts, e.g., `i<3` from `i<k` and `k≤2`)
+	foreach(p;ar.atomBounds()){
+		Arithmetic.reduce(p,rows,pivots);
+		bounds~=p;
+	}
+	return !ar.failed&&ar.implied(d,need,bounds); // (several facts, e.g., `i<3` from `i<k` and `k≤2`)
 }
 Expression linearSolution(Expression e,Id variable,Expression rhs){ // (the value of the variable of a type for which the classical integers `e` and `rhs` are the same by the laws of arithmetic, if `e` is linear in it, e.g., `k+1` for `m` in `(m+1)+m` and `2·k+3`, or for `(k+l)·m` and `(k+l)·(k+1)`, or `null`, see `ast.expression.BinaryExp.unifyLinear`)
 	if(!Arithmetic.integral(e)||!Arithmetic.integral(rhs)) return null;
@@ -6214,9 +6768,12 @@ private Expression mergedForms(Expression[] types,Scope[] branches,Scope parent,
 }
 bool factsDistinct(Expression e1,Expression e2,Scope sc){ // (the facts visible at `sc` imply that the values of `e1` and `e2` differ, see `guaranteedDifferentValues`)
 	auto facts=sc.visibleFacts();
-	if(!facts.length) return false;
 	auto a1=factAtom(e1),a2=factAtom(e2);
-	return a1&&a2&&new FactClasses(facts).distinct(a1,a2);
+	if(!a1||!a2) return false;
+	if(facts.length) return new FactClasses(facts).distinct(a1,a2);
+	EqualityContext ctx;
+	ctx.syntactic=true;
+	return arithmeticallyDistinct(a1,a2,ctx,[],[]);
 }
 bool factsOrdered(Expression e1,Expression e2,bool strict,Scope sc){ // (the laws of arithmetic, the known values of variables and the facts visible at `sc` imply `e1<e2`, or `e1≤e2` if not `strict`, for classical integers, see `guaranteedOrderedValues`)
 	auto a1=factAtom(e1),a2=factAtom(e2);
@@ -6493,6 +7050,10 @@ Expression defineLhsSemanticImpl(ForgetExp fe,DefineLhsContext context){
 }
 Expression defineLhsSemanticImpl(Identifier id,DefineLhsContext context){
 	static if(!isPresemantic){
+		static if(language==silq) if(id.keepsMeaning&&!id.isSemFinal()){ // (it declares a new version, e.g., `n` in the inverse of `m:=n` in the copy of a loop body, where the use of `n` keeps its meaning, see `ast.looplowering.restoreShadowedMeanings`)
+			id.meaning=null;
+			id.keepsMeaning=false;
+		}
 		if(!id.isSemError()){
 			bool success=true;
 			if(!id.meaning){
@@ -6731,7 +7292,7 @@ Expression defineLhsComponentSemantic(T)(T comp,DefineLhsContext context)if(is(T
 				static if(language==silq)
 				auto allowComponentConstBlocks=!id.meaning.isSemError()&&sc.componentConstBlocksAllow(id.meaning,comp,comp.e.loc);
 				else enum allowComponentConstBlocks=false;
-				auto r=checkAssignable(id.meaning,comp.e.loc,sc,true,allowComponentConstBlocks,true);
+				auto r=checkAssignable(id.meaning,comp.e.loc,sc,true,allowComponentConstBlocks,true,language==silq?comp:null);
 				static if(language==silq)
 				if(r){
 					if(auto blocking=sc.blockingComponentReplacement(id.meaning)){
@@ -7564,7 +8125,7 @@ bool buildIndexReplacements(Scope.DeclProp.ComponentReplacement[][] creplss,Scop
 			}
 			static if(language==silq) foreach(ref crepl;crepls){
 				if(!crepl.write||crepl.write.isSemError()) continue;
-				if(auto cid=getIdFromComponent(crepl.write)) if(cid.meaning) sc.replacesComponents(dependencyDecl(cid,sc),cid);
+				if(auto cid=getIdFromComponent(crepl.write)) if(cid.meaning) sc.replacesComponents(dependencyDecl(cid,sc),cid.meaning,cid);
 			}
 		}
 		Expression[] writes;
@@ -8299,10 +8860,13 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 		}
 	}
 	CompoundExp[] prologues,epilogues;
-	static if(language==silq)
-	if(sc.allowsLinear){
-		if(auto r=swapSemantic(be,sc)) return r;
-		prepareIndexReplacements(be.e1,sc,flags,prologues,epilogues,be.loc,false);
+	static if(language==silq){
+		auto regrouping=ComponentRegrouping(sc,be.loc);
+		if(sc.allowsLinear){
+			if(auto r=swapSemantic(be,sc)) return r;
+			if(prepareIndexReplacements(be.e1,sc,flags,prologues,epilogues,be.loc,false)&&!be.e1.isSemError()) regrouping.regroup(be.e2);
+			if(!regrouping.failed) ComponentRegrouping.consumeVariables(be.e2,sc);
+		}
 	}
 	propErr(be.e1,be);
 	auto lhsError=be.e1.isSemError()||prologues.any!(p=>p.isSemError()); // (see `abandonIndexReplacements`)
@@ -8366,10 +8930,17 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 		else enum mayLower=true;
 		Scope.ScopeState preState;
 		if(mayLower) preState=sc.getStateSnapshot(true);
+		static if(language==silq) if(regrouping.failed) sc.handler.suppress++; // (already an error)
 		be.e2=expressionSemantic(be.e2,context.nestConsumed);
+		static if(language==silq){
+			if(regrouping.failed){
+				sc.handler.suppress--;
+				be.e2.setSemForceError();
+			}else if(regrouping.regions.length) regrouping.check(be);
+		}
 		propErr(be.e2,be);
 		static if(language==silq) resolvePatternComponentForgets(patternComponentForgets,be,sc);
-		static if(language==silq) checkIndexReplacement(be,sc);
+		static if(language==silq) checkIndexReplacement(be,sc,regrouping.failed);
 		updateLhs();
 		if(!be.isSemError()){
 			if(auto e=lowerNondeterministicType(be)){
@@ -9108,6 +9679,7 @@ void componentOverlapError(Expression other,Expression comp,Scope sc){ // (the c
 	if(!otherSlice&&!slice){
 		sc.error(surely?"indices refer to same value in reassignment":"indices may refer to same value in reassignment",comp.loc);
 		sc.note("other index is here",other.loc);
+		if(!surely) explainOverlap(other,comp,comp.loc,sc);
 	}else if(otherSlice&&slice){
 		sc.error(surely?"slices overlap in reassignment":"slices may overlap in reassignment",comp.loc);
 		sc.note("other slice is here",other.loc);
@@ -9138,7 +9710,545 @@ bool erroneousComponentAccess(Expression e,Expression component){ // (whether `e
 }
 }
 static if(language==silq)
-void checkIndexReplacement(Expression be,Scope sc){
+private struct ComponentRegrouping{ // the parts of replaced components that a right-hand side consumes, or other components that cover the same part of the variable, e.g., `x[0][1]` and `x[0][0]` in `x[0]:=[x[0][1],H(x[0][0])];`, or `x[1..n]` and `x[0]` in `(x[0..n-1],x[n-1]):=(x[1..n],x[0]);`: the right-hand side splits the replaced components first, e.g., `let [a,b]:=x[0] in [b,H(a)]` or `let [a]~b:=x[0..n-1]~[x[n-1]] in (b,a)`
+	Scope sc;
+	Location loc;
+	static final class Access{
+		Expression e; // (an index or a slice, or the variable)
+		Expression[] steps; // (the indices and slices that access it, from the variable outward)
+		Id name; // (of the variable that stands for it on the right-hand side)
+		Expression value; // (or its value from such variables, if the right-hand side also uses its parts, e.g., `[a,b]` for `x[0]` in `(y,x[0]):=(dup(x[0]),[x[0][1],x[0][0]]);`)
+	}
+	enum Mode{ pattern, replaced, value } // (of expressions for a component: defining variables for its parts, from its replaced parts, or from those variables)
+	static struct Part{ // (the component `l` of an aggregate, or its slice from `l` to `r`)
+		Expression l,r;
+		bool isIndex;
+		Access[] accesses; // (of it or of its components)
+	}
+	static struct Region{ // (`pattern:=value` splits it)
+		Expression pattern,value;
+		Access[] consumed; // (the accesses of it on the right-hand side)
+	}
+	Region[] regions;
+	Access[] bound; // (those that `composed` and `split` give names or values)
+	Expression missing; // (a component that the right-hand side does not consume, if `solve` fails, e.g., `x[0][0]` for `x[0]:=[x[0][1],H(0)];`)
+	Access[] incomplete; // (the replaced components that contain it)
+	Access exceeding; // (or a slice that also contains other components, e.g., `x[0..3]` for `x[0..2]:=x[0..3];`)
+	bool failed=false; // (reported)
+	private static Id nameOf(Identifier id){
+		import ast.reverse:nameOf;
+		return nameOf(id);
+	}
+	private static Access accessOf(Expression e){ // (null if `e` is not a variable or a component of one)
+		auto r=new Access;
+		r.e=e;
+		for(;;){
+			if(auto idx=cast(IndexExp)e){ r.steps=[e]~r.steps; e=idx.e; }
+			else if(auto sl=cast(SliceExp)e){ r.steps=[e]~r.steps; e=sl.e; }
+			else return cast(Identifier)e?r:null;
+		}
+	}
+	private static Id variable(Access a){
+		auto e=a.steps.length?a.steps[0]:a.e;
+		if(auto idx=cast(IndexExp)e) e=idx.e;
+		else if(auto sl=cast(SliceExp)e) e=sl.e;
+		return nameOf(cast(Identifier)e);
+	}
+	private static bool collect(Expression e,Id name,ref Access[] r){ // (the accesses of the variable in the unanalyzed expression `e`; false if it mentions the variable in other ways)
+		if(!e) return true;
+		auto a=accessOf(e);
+		if(a&&variable(a)==name){
+			r~=a;
+			foreach(s;a.steps){
+				if(auto idx=cast(IndexExp)s){ if(!collect(idx.a,name,r)) return false; }
+				else if(auto sl=cast(SliceExp)s) if(!collect(sl.l,name,r)||!collect(sl.r,name,r)) return false;
+			}
+			return true;
+		}
+		if(cast(LambdaExp)e||cast(FunctionDef)e) return !e.freeIdentifiers.any!(id=>nameOf(id)==name);
+		foreach(c;e.components) if(!collect(c,name,r)) return false;
+		return true;
+	}
+	private static bool onlyReads(Expression e,Scope sc,bool consumed=false){ // (whether the unanalyzed expression `e`, whose value is consumed if `consumed`, cannot consume variables)
+		if(cast(Identifier)e) return !consumed;
+		if(cast(LambdaExp)e||cast(LetExp)e||cast(FunctionDef)e||cast(DefineExp)e||cast(AAssignExp)e) return false;
+		if(consumed&&(cast(IndexExp)e||cast(SliceExp)e)) return false;
+		if(auto ce=cast(CallExp)e) if(!ce.isSquare){
+			auto tpl=cast(TupleExp)ce.arg;
+			auto args=tpl?tpl.e:[ce.arg];
+			foreach(i,arg;args) if(!onlyReads(arg,sc,isBuiltInCall(ce)==BuiltIn.move||argumentUse(ce.e,i,args.length,sc)!=ArgumentUse.read)) return false;
+			return onlyReads(ce.e,sc);
+		}
+		foreach(c;e.components) if(!onlyReads(c,sc,consumed)) return false;
+		return true;
+	}
+	private static bool analyzable(Access a,Scope sc){ // (the analysis of copies of its indices has no effects, unlike, e.g., for `x[H(i)]`, where it would make `i` erroneous without reporting the error)
+		return a.steps.all!(s=>cast(IndexExp)s?onlyReads((cast(IndexExp)s).a,sc):onlyReads((cast(SliceExp)s).l,sc)&&onlyReads((cast(SliceExp)s).r,sc));
+	}
+	private static bool sameSource(Expression a,Expression b){ // (so that most replacements need no further analysis)
+		if(auto x=cast(Identifier)a){ auto y=cast(Identifier)b; return y&&nameOf(x)==nameOf(y); }
+		if(cast(LiteralExp)a) return cast(LiteralExp)b&&a==b;
+		if(typeid(a) !is typeid(b)) return false;
+		Expression[] ca,cb;
+		foreach(c;a.components) ca~=c;
+		foreach(c;b.components) cb~=c;
+		return ca.length&&ca.length==cb.length&&zip(ca,cb).all!(p=>p[0]&&p[1]&&sameSource(p[0],p[1]));
+	}
+	private static bool throughSlice(Access a){ return a.steps.length&&a.steps[0..$-1].any!(s=>!!cast(SliceExp)s); } // (e.g., `x[0..2][1]`, see `componentThroughSlices`)
+	private static bool usesPart(Access a,Access[] replaced){ // (whether `a` may be a part of a replaced component that is not a component of the same depth with another index)
+		if(replaced.any!(w=>sameSource(w.e,a.e))) return false;
+		foreach(w;replaced){
+			if(a.steps.length<w.steps.length) continue;
+			auto s=a.steps[w.steps.length-1];
+			if(a.steps.length>w.steps.length&&sameSource(s,w.e)||cast(SliceExp)w.e||cast(SliceExp)s) return true;
+		}
+		return false;
+	}
+	private Expression analyzed(Expression e){
+		if(e.isSemCompleted()) return e;
+		auto r=expressionSemantic(e.copy(),expSemContext(sc,ConstResult.yes,InType.no));
+		return r.isSemCompleted()?r:null;
+	}
+	private static bool isInteger(Expression e){ return e&&e.type&&isSubtype(e.type,ℤt(true)); }
+	private bool same(Expression a,Expression b){
+		if(!a||!b) return false;
+		auto ca=a.asIntegerConstant(true),cb=b.asIntegerConstant(true);
+		if(ca&&cb) return ca.get()==cb.get();
+		return guaranteedSameValues(a,b,loc,sc,InType.no);
+	}
+	private Expression end(ref Part p){ // (null if it is not known, e.g., for a quantum index)
+		if(!p.r&&isInteger(p.l)) p.r=analyzed(mk!AddExp(p.l.loc,p.l,LiteralExp.makeInteger(1)));
+		return p.r;
+	}
+	private bool parts(Access[] as,size_t depth,ref Part[] r){ // (the parts of a component at `depth` that `as` access)
+		foreach(a;as){
+			Part p;
+			if(auto idx=cast(IndexExp)a.steps[depth]){
+				p.isIndex=true;
+				p.l=analyzed(idx.a);
+				if(!p.l) return false;
+			}else if(auto sl=cast(SliceExp)a.steps[depth]){
+				if(a.steps.length!=depth+1) return false;
+				p.l=analyzed(sl.l),p.r=analyzed(sl.r);
+				if(!isInteger(p.l)||!isInteger(p.r)) return false;
+			}else return false;
+			auto i=r.countUntil!(q=>q.isIndex==p.isIndex&&same(q.l,p.l)&&(p.isIndex||same(q.r,p.r)));
+			if(i<0){ i=r.length; r~=p; }
+			r[i].accesses~=a;
+		}
+		return true;
+	}
+	private static Expression componentType(Expression type,ref Part p){
+		if(auto vt=cast(VectorTy)type) return vt.next;
+		if(auto at=cast(ArrayTy)type) return at.next;
+		auto tt=cast(TupleTy)type,c=p.l.asIntegerConstant(true);
+		return tt&&c&&0<=c.get()&&c.get()<tt.length?tt[cast(size_t)c.get()]:null;
+	}
+	private static Expression lengthOf(Expression type){
+		if(auto vt=cast(VectorTy)type) return vt.num;
+		if(auto tt=cast(TupleTy)type) return LiteralExp.makeInteger(tt.length);
+		return null;
+	}
+	private static string source(Expression e){ return e.loc.rep.length?imported!"ast.callfailure".stripParens(e.loc).rep:e.toString(); }
+	private Expression leaf(Access[] as,Mode mode){
+		if(mode==Mode.replaced) return as[0].e.copy();
+		if(mode==Mode.pattern){
+			auto name=freshName();
+			foreach(a;as) a.name=name;
+			bound~=as;
+			setComponentName(name,source(as[0].e));
+		}
+		return mk!Identifier(as[0].e.loc,as[0].name);
+	}
+	private Expression joined(Expression type,Part[] ps,size_t depth,Mode mode){ // (of adjacent parts of a component of type `type`)
+		auto isTuple=!!cast(TupleTy)type,annotate=mode==Mode.pattern&&ps.count!(p=>!p.isIndex)>1;
+		Expression r=null;
+		Expression[] components;
+		void append(Expression e){ r=r?mk!CatExp(loc,r,e):e; }
+		void flush(){
+			if(!components.length) return;
+			append(isTuple?mk!TupleExp(components[0].loc,components):mk!VectorExp(components[0].loc,components));
+			components=[];
+		}
+		foreach(ref p;ps){
+			if(p.isIndex){
+				auto c=composed(componentType(type,p),p.accesses,depth+1,mode);
+				if(!c) return null;
+				components~=c;
+				continue;
+			}
+			flush();
+			auto e=leaf(p.accesses,mode);
+			if(annotate){ // (the lengths determine where it is split)
+				auto sl=new SliceExp(null,p.l,p.r),stype=sliceType(type,sl);
+				if(!stype) return null;
+				e=mk!TypeAnnotationExp(e.loc,e,stype,TypeAnnotationType.annotation);
+			}
+			append(e);
+		}
+		flush();
+		return r;
+	}
+	private Expression composed(Expression type,Access[] as,size_t depth,Mode mode){ // (a component of type `type` from the accesses that cover it, or null if they do not)
+		if(!type||!as.length) return null;
+		auto wholes=as.filter!(a=>a.steps.length==depth).array,inner=as.filter!(a=>a.steps.length>depth).array;
+		if(!inner.length) return leaf(wholes,mode);
+		if(wholes.length&&mode==Mode.replaced) return null;
+		type=unfoldTypeVariable(type);
+		Part[] ps;
+		auto length=lengthOf(type);
+		if(!length||!parts(inner,depth,ps)) return null;
+		auto from=LiteralExp.makeInteger(0);
+		if(mode==Mode.pattern){
+			auto r=split(type,ps,from,length,depth);
+			if(r) foreach(a;wholes){
+				a.value=composed(type,inner,depth,Mode.value);
+				bound~=a;
+			}
+			return r;
+		}
+		auto covering=cover(ps,from,length,depth);
+		return covering.length&&(mode==Mode.value||covering.length==ps.length)?joined(type,covering,depth,mode):null;
+	}
+	private Expression split(Expression type,Part[] ps,Expression from,Expression to,size_t depth,Part[] larger=[]){ // (the pattern for the part from `from` to `to` of a component of type `type` that defines variables for the smallest ones of the parts `ps`, which also give the values of the larger ones, or null if they do not cover it)
+		auto covering=cover(ps,from,to,depth);
+		if(!covering.length) return null;
+		auto r=joined(type,covering,depth,Mode.pattern);
+		if(!r) return null;
+		foreach(ref p;ps~larger){
+			if(p.isIndex||covering.any!(q=>q.accesses is p.accesses)) continue;
+			auto i=covering.countUntil!(q=>same(q.l,p.l));
+			if(i<0) continue;
+			auto j=i;
+			while(j<covering.length&&!same(end(covering[j]),p.r)) j++;
+			if(j<covering.length) foreach(a;p.accesses){
+				a.value=joined(type,covering[i..j+1],depth,Mode.value);
+				bound~=a;
+			}
+		}
+		return r;
+	}
+	private Part[] cover(Part[] ps,Expression from,Expression to,size_t depth){ // (the adjacent parts from `from` to `to`, the smallest ones, or null)
+		Part[] r;
+		for(auto at=from;!same(at,to);at=end(r[$-1])){
+			ptrdiff_t i=-1;
+			if(at) foreach(j,ref p;ps){
+				if(!same(p.l,at)||same(p.r,at)) continue;
+				if(i<0||p.isIndex&&!ps[i].isIndex||!p.isIndex&&!ps[i].isIndex&&guaranteedOrderedValues(p.r,ps[i].r,true,loc,sc,InType.no)) i=j;
+			}
+			if(at) if(auto x=ps.find!(p=>!p.isIndex&&guaranteedOrderedValues(p.l,at,false,loc,sc,InType.no)&&guaranteedOrderedValues(at,p.r,true,loc,sc,InType.no)&&(i<0||guaranteedOrderedValues(to,p.r,true,loc,sc,InType.no)))) if(x.length&&(i<0||x[0].accesses is ps[i].accesses)){
+				exceeding=x[0].accesses[0];
+				return null;
+			}
+			if(i<0||r.length==ps.length){
+				if(at&&!missing&&ps.length&&ps[0].accesses.length){
+					auto a=ps[0].accesses[0],c=at.asIntegerConstant(true);
+					auto e=depth?a.steps[depth-1].copy():mk!Identifier(a.e.loc,variable(a));
+					missing=mk!IndexExp(a.e.loc,e,c?LiteralExp.makeInteger(c.get()):at.eval());
+				}
+				return null;
+			}
+			r~=ps[i];
+		}
+		return r;
+	}
+	private bool add(lazy Expression pattern,lazy Expression value){
+		bound=[];
+		auto p=pattern;
+		if(!p) return false;
+		auto accesses=bound,v=value;
+		if(!v) return false;
+		regions~=Region(p,v,accesses);
+		return true;
+	}
+	private static bool isSame(ref Part p,ref Part q,scope bool delegate(Expression,Expression) same){ return p.isIndex==q.isIndex&&same(p.l,q.l)&&(p.isIndex||same(p.r,q.r)); }
+	private bool solve(Expression type,Access[] replaced,Access[] accessed,size_t depth){ // (of a component of type `type` at `depth`; false if the accesses do not cover what is replaced)
+		if(!accessed.length||!type) return false;
+		auto wr=replaced.count!(a=>a.steps.length==depth),wa=accessed.count!(a=>a.steps.length==depth);
+		if(wr){
+			if(wa==accessed.length) return true; // (consumed as a whole)
+			if(replaced.length==1&&add(composed(type,accessed,depth,Mode.pattern),leaf(replaced,Mode.replaced))||wa) return true;
+			incomplete=replaced;
+			return false;
+		}
+		if(wa) return add(composed(type,accessed,depth,Mode.pattern),composed(type,replaced,depth,Mode.replaced));
+		type=unfoldTypeVariable(type);
+		Part[] rs,as;
+		if(!parts(replaced,depth,rs)||!parts(accessed,depth,as)) return false;
+		Part[] rest;
+		foreach(ref p;rs){
+			auto i=as.countUntil!(q=>isSame(p,q,&same));
+			if(i<0){ rest~=p; continue; }
+			if(!p.isIndex){ // (or its parts, which the right-hand side also uses)
+				if(as.length>1) add(split(type,as[0..i]~as[i+1..$],p.l,p.r,depth,[as[i]]),leaf(p.accesses,Mode.replaced));
+				continue;
+			}
+			if(!solve(componentType(type,p),p.accesses,as[i].accesses,depth+1)) return false;
+			as=as[0..i]~as[i+1..$];
+		}
+		while(rest.length){ // (adjacent replaced parts)
+			auto chain=[rest[0]];
+			rest=rest[1..$];
+			for(bool grown=true;grown;){
+				grown=false;
+				foreach(i,ref p;rest){
+					if(same(end(chain[$-1]),p.l)) chain~=p;
+					else if(same(end(p),chain[0].l)) chain=p~chain;
+					else continue;
+					rest=rest[0..i]~rest[i+1..$];
+					grown=true;
+					break;
+				}
+			}
+			auto to=end(chain[$-1]);
+			if(!to||!add(split(type,as,chain[0].l,to,depth),joined(type,chain,depth,Mode.replaced))){
+				foreach(ref p;chain) incomplete~=p.accesses;
+				return false;
+			}
+		}
+		return true;
+	}
+	private Expression rewritten(Expression e,Region[] rs){ // (splits the replaced components as close to the accesses as the tuples and vectors of the right-hand side allow)
+		bool contains(Expression x,ref Region r){
+			foreach(s;x.subexpressions) if(r.consumed.any!(a=>a.e is s)) return true;
+			return false;
+		}
+		auto tpl=cast(TupleExp)e,vec=cast(VectorExp)e;
+		auto components=tpl?tpl.e:vec?vec.e:null;
+		Region[] outer;
+		auto inner=new Region[][](components.length);
+		foreach(ref r;rs){
+			size_t n=0,at=0;
+			foreach(i,c;components) if(contains(c,r)){ n++; at=i; }
+			if(n==1) inner[at]~=r;
+			else outer~=r;
+		}
+		Expression r;
+		if(inner.any!(x=>!!x.length)){
+			auto nes=components.enumerate.map!(x=>rewritten(x.value,inner[x.index])).array;
+			r=tpl?mk!TupleExp(e.loc,nes):mk!VectorExp(e.loc,nes);
+		}else{
+			Expression.CopyArgs cargs;
+			cargs.mapExp=(Expression x,ref Expression.CopyArgs args){
+				foreach(ref g;regions) foreach(a;g.consumed) if(a.e is x) return a.value?a.value.copy():mk!Identifier(x.loc,a.name);
+				return null;
+			};
+			r=e.copy(cargs);
+		}
+		if(!outer.length) return r;
+		auto splits=outer.map!(g=>cast(Expression)mk!(BinaryExp!(Tok!":="))(e.loc,g.pattern,g.value)).array;
+		return mk!LetExp(e.loc,mk!CompoundExp(e.loc,splits),r);
+	}
+	private void report(Access[] accessed){ // (replaced components of which the right-hand side only consumes parts, unless it only uses other components, see `checkIndexReplacement`)
+		static bool isPart(Access a,Access w){ return a.steps.length>w.steps.length||a.steps.length==w.steps.length&&(cast(SliceExp)a.e||cast(SliceExp)w.e); } // (not another index, which may alias, see `indexReplacementAliasError`)
+		auto uses=accessed.filter!(a=>incomplete.any!(w=>isPart(a,w)&&!guaranteedDisjointComponents(w.e,a.e.copy(),loc,sc,InType.no))).array;
+		if(!uses.length) return;
+		if(exceeding){
+			failed=true;
+			sc.handler.suppress--;
+			scope(exit) sc.handler.suppress++;
+			sc.error(format("`%s` contains components that are not replaced",source(exceeding.e)),exceeding.e.loc);
+			sc.note(format("only %s %s replaced here",listed(incomplete),incomplete.length==1?"is":"are"),incomplete[0].e.loc);
+			return;
+		}
+		auto w=incomplete[0];
+		if(missing) foreach(x;incomplete) if(guaranteedOverlappingComponents(x.e,missing,loc,sc,InType.no)) w=x;
+		failed=true;
+		sc.handler.suppress--;
+		scope(exit) sc.handler.suppress++;
+		sc.error("replaced component must be consumed in right-hand side",w.e.loc);
+		size_t n;
+		auto list=listed(uses,&n);
+		sc.note(format("only %s %s used here%s",list,n==1?"is":"are",missing?format(", but not `%s`",missing):""),uses[0].e.loc);
+	}
+	private static string listed(Access[] as,size_t* n=null){ // (for messages)
+		string[] texts;
+		foreach(a;as){ auto s=format("`%s`",source(a.e)); if(!texts.canFind(s)) texts~=s; }
+		if(n) *n=texts.length;
+		return texts.length==1?texts[0]:texts.length<=4?texts[0..$-1].join(", ")~" and "~texts[$-1]:format("%s and %s other components",texts[0..3].join(", "),texts.length-3);
+	}
+	bool regroup(ref Expression rhs){ // (false if there is nothing to split)
+		if(auto ite=cast(IteExp)rhs){ // (each branch consumes the replaced components)
+			if(!ite.then||!ite.othw||ite.then.s.length!=1||ite.othw.s.length!=1) return false;
+			auto then=ite.then.s[0],othw=ite.othw.s[0];
+			auto r=regroup(then);
+			if(regroup(othw)) r=true;
+			if(r) rhs=mk!IteExp(ite.loc,ite.cond.copy(),mk!CompoundExp(ite.then.loc,[then is ite.then.s[0]?then.copy():then]),mk!CompoundExp(ite.othw.loc,[othw is ite.othw.s[0]?othw.copy():othw]));
+			return r;
+		}
+		if(auto le=cast(LetExp)rhs) if(le.forgetPatternVars) return false; // (see `getPatternComponentForgets`)
+		loc=rhs.loc;
+		auto previous=regions;
+		regions=[];
+		scope(exit) regions=previous~regions;
+		foreach(crepls;sc.localComponentReplacementsByDecl()){
+			Access[] replaced,accessed;
+			foreach(ref crepl;crepls) if(crepl.write&&!crepl.read&&!crepl.write.isSemError()) replaced~=accessOf(crepl.write);
+			if(!replaced.length||replaced.any!(a=>!a)) continue;
+			auto id=getIdFromComponent(crepls.find!(c=>c.write&&!c.read&&!c.write.isSemError()).front.write);
+			if(!id||!id.meaning||!collect(rhs,nameOf(id),accessed)||!accessed.length) continue;
+			if(accessed.any!throughSlice||crepls.any!(c=>!!c.original)) continue;
+			if(replaced.all!(a=>accessed.any!(b=>sameSource(a.e,b.e)))&&!accessed.any!(b=>usesPart(b,replaced))) continue;
+			if(!accessed.all!(a=>analyzable(a,sc))) continue;
+			auto preState=sc.getStateSnapshot(true);
+			sc.handler.suppress++;
+			auto n=regions.length;
+			missing=null;
+			incomplete=[];
+			exceeding=null;
+			if(!solve(typeForDecl(id.meaning),replaced,accessed,0)){
+				regions=regions[0..n];
+				report(accessed);
+			}
+			sc.handler.suppress--;
+			sc.restoreStateSnapshot(preState);
+		}
+		if(!regions.length) return false;
+		rhs=rewritten(rhs,regions);
+		return true;
+	}
+	private enum ArgumentUse{ unknown, read, consumed }
+	private static ArgumentUse argumentUse(Expression callee,size_t i,size_t n,Scope sc){ // (what the function that the unanalyzed expression `callee` stands for does with the `i`-th of its `n` arguments)
+		for(;;){
+			if(auto idx=cast(IndexExp)callee) callee=idx.e; // (e.g., `f[n]`)
+			else if(auto ce=cast(CallExp)callee){
+				if(!ce.isSquare) return ArgumentUse.unknown;
+				callee=ce.e;
+			}else break;
+		}
+		auto id=cast(Identifier)callee;
+		auto decl=id?sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null):null;
+		if(auto fd=cast(FunctionDef)decl) if(cast(TopScope)fd.scope_&&fd.sstate==SemState.initial) functionDefSemantic(fd,fd.scope_); // (its call needs its type anyway)
+		auto type=decl?typeForDecl(decl):null;
+		auto ft=type?cast(ProductTy)type:null;
+		while(ft&&ft.isSquare) ft=cast(ProductTy)ft.cod;
+		if(!ft||ft.nargs!=(ft.isTuple?n:1)) return ArgumentUse.unknown;
+		return ft.isConst[ft.isTuple?i:0]?ArgumentUse.read:ArgumentUse.consumed;
+	}
+	private static Expression[] consumedComponents(Expression e,Scope sc){ // (of variables, by the unanalyzed expression `e`)
+		if(auto a=accessOf(e)) return a.steps.length&&!e.byRef?[e]:[]; // (not those that a replacement of components takes out, see `buildIndexReplacements`)
+		if(auto tae=cast(TypeAnnotationExp)e) return consumedComponents(tae.e,sc);
+		if(auto cat=cast(CatExp)e) return consumedComponents(cat.e1,sc)~consumedComponents(cat.e2,sc);
+		Expression[] r;
+		if(auto tpl=cast(TupleExp)e) foreach(c;tpl.e) r~=consumedComponents(c,sc);
+		if(auto vec=cast(VectorExp)e) foreach(c;vec.e) r~=consumedComponents(c,sc);
+		if(auto ce=cast(CallExp)e) if(!ce.isSquare){
+			auto tpl=cast(TupleExp)ce.arg;
+			auto args=tpl?tpl.e:[ce.arg];
+			foreach(i,arg;args) if(auto c=consumedComponents(arg,sc)) if(isBuiltInCall(ce)==BuiltIn.move||argumentUse(ce.e,i,args.length,sc)==ArgumentUse.consumed) r~=c;
+		}
+		return r;
+	}
+	static string[2] unconsumed; // (a variable of which the expression under analysis only consumes some components, and another one of its components, for messages)
+	static void explainUnconsumed(Identifier id,Location loc,Scope sc){
+		if(!unconsumed[0]||unconsumed[0]!=nameOf(id).str) return;
+		sc.note(format("the components can only be consumed together, but `%s` is not consumed here",unconsumed[1]),loc);
+		unconsumed=typeof(unconsumed).init; // (once)
+	}
+	static bool consumeVariables(ref Expression e,Scope sc){ // (the expression `e` whose value is consumed splits the variables whose components it consumes completely, e.g., `let [a,b]:=x in (H(b),a)` for `(H(x[1]),x[0])` with `x:𝔹^2`; false if there are none: other components cannot be consumed)
+		if(cast(LiteralExp)e||cast(Identifier)e) return false;
+		if(auto ite=cast(IteExp)e){
+			if(!ite.then||!ite.othw||ite.then.s.length!=1||ite.othw.s.length!=1) return false;
+			auto then=ite.then.s[0],othw=ite.othw.s[0];
+			auto r=consumeVariables(then,sc);
+			if(consumeVariables(othw,sc)) r=true;
+			if(r) e=mk!IteExp(ite.loc,ite.cond.copy(),mk!CompoundExp(ite.then.loc,[then is ite.then.s[0]?then.copy():then]),mk!CompoundExp(ite.othw.loc,[othw is ite.othw.s[0]?othw.copy():othw]));
+			return r;
+		}
+		unconsumed=typeof(unconsumed).init;
+		auto consumed=consumedComponents(e,sc);
+		if(!consumed.length||sc.getWithTransConsumption()||sc.getWithTransTrial()) return false; // (a `with` transformation borrows the components)
+		SetX!Id names;
+		foreach(x;consumed) names.insert(variable(accessOf(x)));
+		auto r=ComponentRegrouping(sc,e.loc);
+		foreach(n;names){
+			auto decl=cast(VarDecl)sc.lookup(mk!Identifier(e.loc,n),false,true,Lookup.probing,null);
+			auto type=decl?typeForDecl(decl):null;
+			if(!type||type.isClassical()||decl.isConst||sc.versionComponentReplacements(decl).length) continue;
+			Access[] accessed;
+			if(!collect(e,n,accessed)||accessed.any!throughSlice||!accessed.all!(a=>analyzable(a,sc))) continue;
+			auto preState=sc.getStateSnapshot(true);
+			sc.handler.suppress++;
+			auto m=r.regions.length;
+			auto id=expressionSemantic(mk!Identifier(e.loc,n),expSemContext(sc,ConstResult.yes,InType.no));
+			auto whole=new Access;
+			whole.e=mk!Identifier(accessed[0].e.loc,n);
+			bool consumes(Access a){ return consumed.any!(x=>x is a.e); }
+			bool solves(Access[] accessed){
+				r.missing=null;
+				r.incomplete=[];
+				r.exceeding=null;
+				if(r.solve(type,[whole],accessed,0)) return true;
+				if(r.missing&&accessed.all!(a=>!!a.steps.length)) unconsumed=[n.str,text(r.missing)];
+				return false;
+			}
+			bool taken(){ // (it consumes all components, and does not read them in other ways)
+				if(!solves(accessed.filter!consumes.array)) return false;
+				r.regions=r.regions[0..m];
+				return solves(accessed);
+			}
+			bool computable(){ // (a variable that can be computed again is duplicated implicitly)
+				auto aid=cast(Identifier)unwrap(id);
+				if(!aid||!aid.meaning) return true;
+				auto dep=getDependency(id,sc);
+				sc.pushUp(dep,dependencyDecl(aid,sc)); // (see `expressionSemanticImpl(IndexExp)`)
+				return !dep.isTop;
+			}
+			if(!id.isSemCompleted()||computable()||!taken()) r.regions=r.regions[0..m];
+			sc.handler.suppress--;
+			sc.restoreStateSnapshot(preState);
+		}
+		if(!r.regions.length) return false;
+		e=r.rewritten(e,r.regions);
+		return true;
+	}
+	void check(ABinaryExp be){ // (the analyzed right-hand side consumes all parts: the analysis does not report this for classical ones, e.g., for `x[0]:=[x[0][1]+x[0][0],0];`)
+		if(be.e2.isSemError()) return;
+		SetX!Expression defined;
+		foreach(x;be.e2.subexpressions) if(auto de=cast(DefineExp)x) foreach(y;de.e1.subexpressions) defined.insert(y);
+		SetX!Id read,consumed;
+		foreach(x;be.e2.subexpressions) if(auto id=cast(Identifier)x) if(id !in defined&&id.type&&id.type.isClassical()){
+			if(id.constLookup||id.implicitDup) read.insert(nameOf(id));
+			else consumed.insert(nameOf(id));
+		}
+		foreach(ref g;regions) foreach(a;g.consumed){
+			if(a.value||a.name !in read||a.name in consumed) continue;
+			sc.error("replaced component must be consumed in right-hand side",be.e1.loc);
+			sc.note(format("`%s` is only read here",source(a.e)),a.e.loc);
+			explainAssignment(be,sc);
+			be.e2.setSemForceError();
+			return;
+		}
+	}
+}
+static if(language==silq)
+private void explainAssignment(ABinaryExp be,Scope sc){ // (to a classical component, which does not have to be consumed)
+	if(cast(Identifier)be.e1&&be.e1.loc.rep.length&&be.e2.loc.rep.length&&be.e2.loc.rep.length<=60) sc.note(format("did you mean to write `%s = %s`?",be.e1.loc.rep,be.e2.loc.rep),be.loc);
+}
+static if(language==silq)
+private void explainUnconsumedComponent(ABinaryExp be,Scope.DeclProp.ComponentReplacement crepl,Scope sc){ // (the right-hand side only reads the component, e.g., `x[2]` in `x[2]:=x[2]+1;`)
+	Identifier read=null;
+	foreach(x;be.e2.subexpressions) if(auto id=cast(Identifier)x) if(id.id==crepl.name&&(!id.scope_||id.scope_.getFunction() is sc.getFunction())){ read=id; break; }
+	string reason;
+	if(read) foreach(x;be.e2.subexpressions){
+		if(auto ce=cast(CallExp)x){
+			auto ft=ce.e.type?cast(ProductTy)ce.e.type:null;
+			if(!ft||ft.isSquare!=ce.isSquare) continue;
+			auto tpl=ft.isTuple?cast(TupleExp)ce.arg:null;
+			foreach(i;0..ft.nargs){
+				auto arg=tpl?tpl.length==ft.nargs?tpl.e[i]:null:ft.nargs==1?ce.arg:null;
+				if(!arg||unwrap(arg) !is read||!ft.isConst[i]) continue;
+				auto fd=cast(Identifier)unwrap(ce.e);
+				reason=fd&&ft.names[i].str.length?format(", as `%s` is a `const` parameter of `%s`",ft.names[i],fd.displayName):", as it is a `const` argument";
+			}
+		}else if(auto op=cast(ABinaryExp)x) if(!cast(CatExp)x&&(unwrap(op.e1) is read||unwrap(op.e2) is read)) reason=", as operators do not consume their operands";
+	}
+	if(read) sc.note(format("it is only read here%s",reason),read.loc);
+	auto lhs=cast(Identifier)be.e1,decl=sc.rnsymtab.get(crepl.name,null),type=decl?typeForDecl(decl):null;
+	if(lhs&&lhs.id==crepl.name&&type&&type.isClassical()) explainAssignment(be,sc);
+}
+static if(language==silq)
+void checkIndexReplacement(Expression be,Scope sc,bool reported=false){ // (`reported`: the right-hand side only consumes parts of a component, see `ComponentRegrouping`)
 	auto inType=InType.no;
 	auto lhs=cast(ABinaryExp)be?(cast(ABinaryExp)be).e1:null, rhs=cast(ABinaryExp)be?(cast(ABinaryExp)be).e2:null;
 	auto creplss=sc.localComponentReplacementsByDecl();
@@ -9162,7 +10272,10 @@ void checkIndexReplacement(Expression be,Scope sc){
 		}
 		foreach(crepl;crepls){
 			if(crepl.write&&!crepl.read){
-				if(!erroneousComponentAccess(rhs,crepl.write)&&!erroneousComponentAccess(lhs,crepl.write)) sc.error("replaced component must be consumed in right-hand side", crepl.write.loc); // (error recovery: the right-hand side may consume it, e.g., `a[i]:=H(a[j])` with an undefined `j`, or it does not as the aggregate is erroneous, e.g., `a[0]` in `(a[0],a[tqx(1)]):=(a[1],a[0])`, see `defineLhsSemanticImpl(IndexExp)`)
+				if(!reported&&!erroneousComponentAccess(rhs,crepl.write)&&!erroneousComponentAccess(lhs,crepl.write)){
+					sc.error("replaced component must be consumed in right-hand side", crepl.write.loc);
+					if(rhs) explainUnconsumedComponent(cast(ABinaryExp)be,crepl,sc);
+				} // (error recovery: the right-hand side may consume it, e.g., `a[i]:=H(a[j])` with an undefined `j`, or it does not as the aggregate is erroneous, e.g., `a[0]` in `(a[0],a[tqx(1)]):=(a[1],a[0])`, see `defineLhsSemanticImpl(IndexExp)`)
 				crepl.write.setSemError();
 				be.setSemError();
 				if(auto d=sc.rnsymtab.get(crepl.name,null)) sc.symtabRemove(d); // (avoids redefinition error)
@@ -9446,10 +10559,23 @@ bool isNonConstDecl(Declaration decl,Scope sc,bool allowComponentConstBlocks=fal
 	return true;
 }
 
-bool checkNonConstDecl(string action,Declaration meaning,Location loc,Scope sc,bool allowComponentConstBlocks=false,bool allowRecomputable=false,bool component=false){ // TODO: also use this for variables that were originally forgettable
+static if(language==silq)
+bool constComponentError(Identifier read,Expression write,Location loc,Scope sc){ // (for the replacement of the component `write` of an aggregate that is `const` because of `read`; false if that does not read a component)
+	auto c=sc.constComponent(read);
+	if(!c) return false;
+	auto w=componentText(write),r=componentText(c);
+	if(guaranteedSameLocations(c,write,loc,sc,InType.no)) sc.error(format("cannot replace component `%s`, which is `const` here",w),write.loc);
+	else if(guaranteedOverlappingComponents(c,write,loc,sc,InType.no)) sc.error(format("cannot replace component `%s`, which overlaps `%s`, which is `const` here",w,r),write.loc);
+	else sc.error(format("cannot replace component `%s`, which may overlap `%s`, which is `const` here",w,r),write.loc);
+	sc.note(format("`%s` was made `const` here",r),imported!"ast.callfailure".stripParens(c.loc));
+	explainOverlap(c,write,write.loc,sc);
+	return true;
+}
+bool checkNonConstDecl(string action,Declaration meaning,Location loc,Scope sc,bool allowComponentConstBlocks=false,bool allowRecomputable=false,bool component=false,Expression write=null){ // (`write`: the component that is replaced) TODO: also use this for variables that were originally forgettable
 	if(!meaning) return false;
 	if(isNonConstDecl(meaning,sc,allowComponentConstBlocks,allowRecomputable,component)) return true;
 	if(!meaning.isSemError()){
+		static if(language==silq) if(write&&!typeConstBlocked(meaning,sc)) if(auto read=sc.isConstForUpdate(meaning,component)) if(constComponentError(read,write,loc,sc)) return false;
 		sc.error(text("cannot "~action~" `const` ",meaning.kind," ",meaning.name),loc);
 		if(typeConstBlocked(meaning,sc)) typeConstBlockNote(meaning,sc);
 		else if(auto read=sc.isConstForUpdate(meaning,component)) sc.note(text(meaning.kind," was made `const` here"), read.loc);
@@ -9466,9 +10592,9 @@ Expression typeForDeclAnalyzing(Declaration meaning){ // (analyzes a top-level d
 	return type;
 }
 
-bool checkAssignable(Declaration meaning,Location loc,Scope sc,bool isReversible,bool allowComponentConstBlocks=false,bool component=false){
+bool checkAssignable(Declaration meaning,Location loc,Scope sc,bool isReversible,bool allowComponentConstBlocks=false,bool component=false,Expression write=null){
 	if(!meaning||meaning.isSemError()) return false;
-	if(!checkNonConstDecl("assign to",meaning,loc,sc,allowComponentConstBlocks,true,component))
+	if(!checkNonConstDecl("assign to",meaning,loc,sc,allowComponentConstBlocks,true,component,write))
 		return false;
 	static if(language==silq) if(consumesOutsideType(meaning,sc.letTypeBoundary())){ // (the assignment consumes the previous value)
 		sc.error(format("cannot consume `%s` in a type",meaning.name),loc);
@@ -9481,6 +10607,7 @@ bool checkAssignable(Declaration meaning,Location loc,Scope sc,bool isReversible
 	}
 	static if(language==silq){
 		if(!isReversible&&!type.isClassical()&&!sc.canRecompute(meaning)){
+			static if(language==silq) refreshAfterChange(meaning,sc);
 			sc.error(format("cannot assign to quantum variable `%s`, as its previous value cannot be uncomputed",meaning.name), loc);
 			sc.explainUnforgettable(meaning);
 			return false;
@@ -10771,11 +11898,34 @@ Expression defineOrAssignSemantic(Expression e,Scope sc,ref StmFlags flags,bool 
 
 Expression expectDefineOrAssignSemantic(Expression e,Scope sc,ref StmFlags flags,bool resetConst=true){
 	if(auto ce=cast(CommaExp)e){
-		ce.e1=expectDefineOrAssignSemantic(ce.e1,sc,flags,resetConst);
-		propErr(ce.e1,ce);
-		ce.e2=expectDefineOrAssignSemantic(ce.e2,sc,flags,resetConst);
-		propErr(ce.e2,ce);
-		ce.type=definitelyReturns(ce.e1)||definitelyReturns(ce.e2)?bottom:unit;
+		static if(language==silq) Expression[] decaying; // (the statements instead of `ce`, if types decay between its parts)
+		void part(ref Expression x){
+			static if(language==silq){ // (the types that mention a variable that it updates decay before it, e.g., for `x:=vector(k,0:𝔹), k+=1;`, as before a statement, see `statementSemantic`)
+				auto isComma=!!cast(CommaExp)x;
+				auto decays=isComma?[]:decayTypeMentions(x,sc,flags,resetConst);
+				auto typeConstBlockSave=sc.saveTypeConstBlocks();
+			}
+			x=expectDefineOrAssignSemantic(x,sc,flags,resetConst);
+			propErr(x,ce);
+			static if(language==silq){
+				sc.releaseTypeConstBlocks(typeConstBlockSave,resetConst);
+				auto first=x is ce.e1,nested=isComma?cast(CompoundExp)x:null;
+				if(!decays.length&&!nested&&!decaying.length) return;
+				if(!first&&!decaying.length) decaying=[ce.e1];
+				decaying~=decays~(nested?nested.s:[x]);
+			}
+		}
+		part(ce.e1);
+		part(ce.e2);
+		auto type=definitelyReturns(ce.e1)||definitelyReturns(ce.e2)?bottom:unit;
+		static if(language==silq) if(decaying.length){
+			auto r=mk!CompoundExp(ce.loc,decaying);
+			r.type=type;
+			foreach(x;r.s) propErr(x,r);
+			if(!r.isSemError()) r.setSemCompleted();
+			return r;
+		}
+		ce.type=type;
 		ce.setSemCompleted();
 		return ce;
 	}
@@ -12400,7 +13550,13 @@ Expression generalLetExpSemantic(LetExp le,ExpSemContext context){
 						if(!done&&result&&result.meaning is d&&vd&&vd.isTemporary){ // (e.g., `move(x)` in a `const` position)
 							nonLiftedError(le,sc);
 						}else if(!done){
-							sc.error(format("%s `%s` is not consumed at the end of `let` expression",d.kind,d.getName),d.loc);
+							static if(language==silq) if(d.name&&componentName(d.name.id)){ // (a component that a statement splits off, see `ComponentRegrouping`)
+								sc.error(format("%s is not consumed",describe(d)),d.loc);
+								d.setSemForceError();
+								le.setSemForceError();
+								continue;
+							}
+							sc.error(format("%s is not consumed at the end of `let` expression",describe(d,d.kind)),d.loc);
 							sc.note("perhaps carry it out through the trailing expression",le.e.loc);
 						}
 						d.setSemForceError();
@@ -12676,6 +13832,7 @@ Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
 				}else{
 					if(!meaning.isSemError()){
 						if(!sc.dependencyLostByError(meaning)){
+							static if(language==silq) refreshAfterChange(meaning,sc);
 							sc.error(format("cannot synthesize forget expression for `%s`",meaning.name),fe.var.loc);
 							sc.explainUnforgettable(meaning);
 						}
@@ -12780,7 +13937,7 @@ void undefinedIdentifierError(Identifier id,DeadDecl[] failures,Scope sc,bool sh
 			handled=f.reportUndefinedIdentifier(id,sc)||handled;
 	static if(language==silq) if(!handled&&showError) handled=reportMissingInReversal(id,sc);
 	if(!handled&&showError){
-		if(failures.length) sc.error(format(failures[0].wasAvailable?"`%s` is no longer available":"`%s` is not available here",id.name),id.loc);
+		if(failures.length) sc.error(format(failures[0].wasAvailable?"`%s` is no longer available":"`%s` is not available here",id.displayName),id.loc);
 		else{
 			sc.error(format("undefined identifier `%s`",id.name),id.loc);
 			explainUndefinedIdentifier(id,sc,called,inType);
@@ -13409,6 +14566,7 @@ bool indexReplacementAliasError(Scope.DeclProp.ComponentReplacement* crepl,Expre
 		if(crepl.read) // should always be non-null
 			sc.note("consumed here",crepl.read.loc);
 		else sc.note("reassigned here",crepl.write.loc);
+		if(!surely) explainOverlap(crepl.write,idx,idx.loc,sc);
 	}
 	return true;
 }
@@ -13733,7 +14891,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 	if(replaceIndex){
 		assert(cid&&cid.meaning);
 		assert(replaceIndexLoc<crepls.length);
-		if(context.constResult&&!sc.canForget(cid.meaning)){ // TODO: ok?
+		if(context.constResult&&!crepls[replaceIndexLoc].inDefinition&&!sc.canForget(cid.meaning)){ // TODO: ok?
 			sc.error("replaced component must be consumed",idx.loc);
 			sc.note("replaced component is here",crepls[replaceIndexLoc].write.loc);
 			idx.setSemError();
@@ -13800,10 +14958,12 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 		if(idx.moved){ // (a moved component is not `dup`ed, see `moveSemantic`)
 			sc.error("cannot move component that is not being replaced",idx.loc);
 			idx.setSemError();
-		}else if(dep.isTop){
+		}else if(dep.isTop&&(idx.isSemError()||idx.e.isSemError()||idx.a.isSemError())) idx.setSemForceError(); // (already an error)
+		else if(dep.isTop){
 			sc.error("cannot consume component of quantum aggregate",idx.loc);
+			if(auto id=getIdFromComponent(idx)) ComponentRegrouping.explainUnconsumed(id,idx.loc,sc);
 			if(!explainConsumedComponent(idx,discardedCall,sc))
-				sc.note(format("did you mean to write `dup(%s)`?",idx.loc.rep),idx.loc);
+				sc.note(format("did you mean to write `dup(%s)`?",imported!"ast.callfailure".stripParens(idx.loc).rep),idx.loc);
 			idx.setSemError();
 		}else idx.implicitDup=true;
 	}
@@ -13849,7 +15009,7 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression ac
 	Expression matched(Scope.DeclProp.ComponentReplacement* crepl){
 		if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents) trial.rereadComponents.insert(crepl.name); // (as for an index)
 		propErr(crepl.write,sl);
-		if(context.constResult&&!sc.canForget(cid.meaning)){
+		if(context.constResult&&!crepl.inDefinition&&!sc.canForget(cid.meaning)){
 			sc.error("replaced component must be consumed",sl.loc);
 			sc.note("replaced component is here",crepl.write.loc);
 			sl.setSemError();
@@ -14130,9 +15290,11 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 		if(sl.moved){ // (see `moveSemantic`)
 			sc.error("cannot move slice of aggregate",sl.loc);
 			sl.setSemError();
-		}else if(dep.isTop){
+		}else if(dep.isTop&&(sl.isSemError()||sl.e.isSemError()||sl.l.isSemError()||sl.r.isSemError())) sl.setSemForceError(); // (as for an index)
+		else if(dep.isTop){
 			sc.error("cannot consume components of quantum aggregate",sl.loc);
-			sc.note(format("did you mean to write `dup(%s)`?",sl.loc.rep),sl.loc);
+			if(auto id=getIdFromComponent(sl)) ComponentRegrouping.explainUnconsumed(id,sl.loc,sc);
+			sc.note(format("did you mean to write `dup(%s)`?",imported!"ast.callfailure".stripParens(sl.loc).rep),sl.loc);
 			sl.setSemError();
 		}else sl.implicitDup=true;
 	}
@@ -16173,6 +17335,27 @@ private bool onlyReadsCaptures(FunctionDef fd,size_t numBefore){ // (whether the
 	return quantum;
 }
 FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
+	static if(language==silq) for(;;){
+		auto errorsBefore=fd.errorsBeforeAnalysis;
+		scope(exit) fd.errorsBeforeAnalysis=errorsBefore;
+		try{
+			auto r=functionDefSemanticImpl(fd,sc);
+			restartForRefresh(sc);
+			return r;
+		}catch(RefreshRestart restart){ // (see `refreshAfterChange`)
+			if(restart.fd !is fd) throw restart;
+			if(fd.erpStage){ // (as for `ContinuationRestart`)
+				if(fd.erpStage==2) fd.origBody_=fd.erpOrigBody_;
+				fd.erpStage=0;
+				fd.keepLoops=false;
+			}
+			fd.errorsBeforeBody=-1;
+			fd.sstate=SemState.started; // (the end of the analysis can have marked it as erroneous)
+			resetFunction(fd,fd);
+		}
+	}else return functionDefSemanticImpl(fd,sc);
+}
+private FunctionDef functionDefSemanticImpl(FunctionDef fd,Scope sc){
 	//scope(exit) imported!"util.io".writeln("RETURNED: ",fd);
 	if(fd.isSemCompleted()||fd.isSemError()) return fd;
 	if(!fd.fscope_) fd=cast(FunctionDef)presemantic(fd,sc); // TODO: why does checking for fd.scope_ not work? (test3.slq)
@@ -16209,7 +17392,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		static if(language==silq) fd.body_.blscope_.facts~=parameterLengthFacts(fd);
 	}
 	static if(language==silq){
-		fd.errorsBeforeBody=sc.handler.errorsHere; // (see `ast.looplowering.restartForContinuation`)
+		fd.errorsBeforeBody=fd.errorsBeforeAnalysis=sc.handler.errorsHere; // (see `ast.looplowering.restartForContinuation` and `refreshAfterChange`)
 		fd.annotationAssumed=false;
 		CompoundExp bdy=null;
 		try bdy=fd.body_?compoundExpSemantic(fd.body_,fsc,bdyFlags):null;
@@ -16277,6 +17460,8 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		auto nerrors=sc.handler.errorsHere;
 		foreach(p;pendingBranchOrders) imported!"ast.lastuse".checkBranchOrder(p.expand);
 		if(sc.handler.errorsHere!=nerrors) fd.setSemError(); // (as for the errors of the analysis of the body: e.g., the final pass of the function does not report them again)
+		restartForRefresh(sc);
+		fd.errorsBeforeAnalysis=-1;
 	}
 	if(!fd.sealed) fd.seal();
 	static if(language==silq){
@@ -16470,6 +17655,7 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 		}
 		return false;
 	}
+	static if(language==silq) if(sc.allowsLinear) ComponentRegrouping.consumeVariables(ret.e,sc);
 	if(fd.inferringReturnType){
 		determineType(ret.e,context,(ty){
 			if(ret.e.isSemError()) return; // (error recovery: its type may not be known, see below)

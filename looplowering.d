@@ -239,7 +239,7 @@ static if(language==silq) private void coerceKnownLengths(Expression x,Expressio
 	if(separate) ctpl.e=copies;
 	else cc.arg=copies[0];
 }
-static if(language==silq) private bool readsArrayLength(Expression x){ // (`x` is the length of a value that has no length in its type, which has the type of a union in the copies of a loop maybe, whose uses open it separately, e.g., `y.length` in `dup[𝔹^(y.length sub 1)](y[1..y.length])`)
+static if(language==silq) bool readsArrayLength(Expression x){ // (`x` is the length of a value that has no length in its type, which has the type of a union in the copies of a loop maybe, whose uses open it separately, e.g., `y.length` in `dup[𝔹^(y.length sub 1)](y[1..y.length])`)
 	auto fe=cast(FieldExp)x;
 	return fe&&!fe.f.meaning&&fe.f.name=="length"&&fe.e.type&&(cast(ArrayTy)fe.e.type||cast(UnionTy)fe.e.type);
 }
@@ -297,6 +297,10 @@ private bool dependsTransitivelyOnLoopState(ref FixedPointIterState state,Scope 
 		if(d !is decl&&d in loopState) return true;
 		auto dd=state.prevStateSnapshot.dependencyOf(d);
 		if(dd.isTop){
+			static if(language==silq){ // (it is still available if the code after the loop uses it, which then has to consume it, e.g., `t` for `w` in `t:=dup(a); w:=0:𝔹; for i in 0..k{ a:=H(a); w⊕=t; } if w{ b:=X(b); } return (a,b,t);`)
+				import ast.semantic_:mentionedAfter;
+				if(d.name&&mentionedAfter(d,sc,false)) continue;
+			}
 			// a dependency that was recomputable at the loop entry but is not after an iteration (as the loop consumes
 			// one of its dependencies) could no longer be forgotten after the loop
 			if(!state.origStateSnapshot.dependencyOf(d).isTop) return true;
@@ -2947,7 +2951,7 @@ private final class SliceNode{
 	// classical results of calls that are not `qfree`: the main loop evaluates them before the atom and logs them
 	CallExp[] extracted;
 	SetX!Id xconsumed; // (consumed by the extracted calls)
-	// components of a definition of a tuple of variables, which are recomputed separately
+	// components of a definition of a tuple of variables, which are recomputed separately, or the statements of a `with` transformation
 	SliceNode[] comps;
 	Expression[] lhs,rhs;
 	Id measured,result; // (`result:=measure(measured)`)
@@ -3369,6 +3373,10 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					n.strong.insert(name);
 					return true;
 				}
+				if(definedWithin(id)){ // (a version that the statement itself defines, e.g., of `t` for `if b { t:=dup(x); y⊕=t; }`)
+					if(id in partial) n.defs.insert(name);
+					return true;
+				}
 				n.uses.insert(name);
 				static if(language==silq) read.insert(name);
 				if(id.type&&!id.type.isClassical()&&!cast(FunctionDef)id.meaning) if(name !in invariantDecl) invariantDecl[name]=id.meaning;
@@ -3579,17 +3587,21 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					analyzeSeq(n,we.trans.s~we.bdy.s~(we.itrans?we.itrans.s:[]),true);
 					return;
 				}
-				// (the transformation is kept as a whole)
 				auto n=mk(K.with_,s);
+				foreach(t;we.trans.s){
+					auto c=new SliceNode(K.atom,t,0,inR,region);
+					analyzeSeq(c,[t],false);
+					n.comps~=c;
+				}
 				analyzeSeq(n,we.trans.s,false);
-				if(we.itrans){
+				if(we.itrans){ // (it can also define variables of its own, e.g., temporaries, or the length in `x:=x:⋃[n:!ℕ]. 𝔹^(2·n);`)
 					auto x=new SliceNode(K.atom,we.itrans,0,inR,region);
 					analyzeSeq(x,we.itrans.s,false);
-					foreach(d;x.cdefs) if(d !in n.cfresh){
+					foreach(d;x.cdefs) if(d !in n.cfresh&&(d in n.cuses||d in n.cdefs)){
 						n.cdefs.insert(d);
 						n.writtenBack.insert(d);
 					}
-					foreach(d;x.strong) if(d !in n.defs&&d !in n.consumed&&d !in n.pconsumed) n.restored.insert(d);
+					foreach(d;x.strong) if(d in n.uses&&d !in n.defs&&d !in n.consumed&&d !in n.pconsumed) n.restored.insert(d);
 				}
 				n.a=build(we.bdy.s,inR,region);
 			}else{
@@ -3715,7 +3727,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		MapX!(Id,Expression)[] knownReads,knownMerged; // (the values of those that it computes instead, see `knownRead`)
 		Q!(Id,Expression)[][] mergedReads,mergedVarTypes; // (logged classical values that the recomputation reads after the conditionals that change them, and the recomputed variables that these merge, with their merged types, which mention those values, see `planMergedReads`)
 		bool[] evaluated; // (conditions that the recomputation evaluates again, see `evaluatesAgain`)
-		bool[] withoutTrans; // (`with` statements of which it only runs statements of the body, which do not need the transformation)
+		SliceNode[] trans; // (the parts of the transformations of `with` statements that the statements of their bodies which it runs need: the node itself for the whole transformation, or `null`)
 		SetX!Id[] liveBefore; // (the recomputed values that it needs before the conditionals)
 		SetX!Id[] availAfter; // (the values that the recomputation has after the conditionals, see `planMergedReads`)
 		static if(language==silq) SetX!Id[] redefined; // (variables that assignments change whose previous values the recomputation has forgotten before, where it omits an earlier assignment, e.g., `x` at `x=1` for `x=0; x=1;`)
@@ -3724,8 +3736,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 	bool fwdFailed=false;
 	SetX!Id droppedDefs; // (values that statements which are not part of the recomputation change)
 	bool anyKept(SliceNode[] ns){ return ns.any!(c=>S.kept[c.id]); }
-	static bool omittable(WithExp we){ // (whether a recomputation can omit the transformation: it has no loops and defines no functions or lengths)
-		return !we.trans.subexpressions.any!((x){
+	static bool omittable(Expression s){ // (whether a recomputation can omit the statement of a transformation: it has no loops and defines no functions or lengths)
+		return !s.subexpressions.any!((x){
 			static if(language==silq){
 				if(cast(DoWhileExp)x||cast(OpenExp)x) return true;
 				if(auto de=cast(DefineExp)x) if(de.witnesses.length) return true;
@@ -3834,41 +3846,70 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				return r;
 			}
 			case K.with_:{
-				// (the inverse transformation consumes what the transformation defines, to restore what it consumes)
-				bool restores=false;
-				foreach(u;n.consumed) if(u in live.q) restores=true;
-				foreach(u;n.pconsumed) if(u in live.q) restores=true;
-				S.withoutTrans[n.id]=false;
-				if(!restores&&!n.restored.length&&omittable(cast(WithExp)n.e)){ // (the kept statements of the body may not need the transformation, e.g., `u:=dup(b);` in `with { t:=dup(a); } do { if t { x:=X(x); } u:=dup(b); }`)
-					auto lw=back(n.a,dupL(live));
+				// (the inverse transformation consumes what the transformation defines, to restore what it consumes; the kept statements of the body may not need all statements of the transformation, e.g., `u:=dup(b);` in `with { t:=dup(a); } do { if t { x:=X(x); } u:=dup(b); }`)
+				auto keep=new bool[](n.comps.length);
+				bool wholly=n.restored.length!=0; // (the inverse defines a variable again that the body consumes)
+				bool changed;
+				Live r;
+				do{
+					changed=false;
+					auto lb=dupL(live);
+					foreach(j,c;n.comps){ // (the inverse of the first statement runs last)
+						bool restores=wholly||keep[j];
+						foreach(names;only(&c.consumed,&c.pconsumed)) foreach(u;*names) if(u in lb.q) restores=true;
+						if(restores) foreach(d;c.strong) lb.q.insert(d);
+					}
+					r=back(n.a,lb);
 					if(!anyKept(n.a)) return live;
-					bool needed=false;
-					foreach(names;only(&n.defs,&n.strong,&n.consumed)) foreach(d;*names) if(d in lw.q) needed=true;
-					foreach(d;n.cdefs) if(d in lw.c) needed=true;
-					if(!needed){
-						S.kept[n.id]=true;
-						S.withoutTrans[n.id]=true;
-						return lw;
+					SetX!Id touched,read; // (what the statements that it runs mention, and the classical values that those of the transformation read)
+					void touch(SliceNode m){ foreach(names;only(&m.uses,&m.defs,&m.strong,&m.consumed,&m.pconsumed)) foreach(u;*names) touched.insert(u); }
+					void touchKept(SliceNode m){
+						if(!S.kept[m.id]) return;
+						if(m.kind==K.with_){
+							if(S.trans[m.id]) touch(S.trans[m.id]);
+						}else if(m.comps.length){
+							foreach(j,c;m.comps) if(S.compKept[m.id][j]) touch(c);
+						}else touch(m);
+						foreach(c;m.a~m.b) touchKept(c);
+					}
+					foreach(c;n.a) touchKept(c);
+					foreach_reverse(j,c;n.comps){
+						bool needed=wholly||keep[j]||!omittable(c.e);
+						foreach(names;only(&c.defs,&c.strong,&c.consumed,&c.pconsumed)) foreach(d;*names) if(d in touched) needed=true;
+						foreach(d;c.cdefs) if(d in r.c||d in read) needed=true;
+						if(!needed){
+							foreach(d;c.strong) if(d !in live.q) r.q.remove(d);
+							continue;
+						}
+						if(!keep[j]) keep[j]=changed=true;
+						touch(c);
+						foreach(d;c.strong) r.q.remove(d);
+						foreach(d;c.cdefs) r.c.remove(d);
+						foreach(u;c.uses) r.q.insert(u);
+						foreach(u;c.cuses){
+							read.insert(u);
+							if(n.inR&&!available(u)) r.c.insert(u);
+						}
+					}
+				}while(changed); // (the inverses of the statements that it runs need what they define at the end of the body)
+				S.kept[n.id]=true;
+				SliceNode t=null;
+				if(keep.all||wholly) t=n;
+				else if(keep.any){
+					t=new SliceNode(K.with_,n.e,n.id,n.inR,n.region);
+					foreach(j,c;n.comps) if(keep[j]) t.comps~=c;
+					analyzeSeq(t,t.comps.map!(c=>c.e).array,false);
+					foreach(d;n.writtenBack) if(d in t.cuses||d in t.cdefs){
+						t.cdefs.insert(d);
+						t.writtenBack.insert(d);
 					}
 				}
-				auto lb=dupL(live);
-				if(restores) foreach(d;n.strong) lb.q.insert(d);
-				auto ls=back(n.a,lb);
-				if(!anyKept(n.a)) return live;
-				if(!restores){
-					lb=dupL(live);
-					foreach(d;n.strong) lb.q.insert(d);
-					ls=back(n.a,lb);
+				S.trans[n.id]=t;
+				if(t&&!n.inR){
+					SetX!Id cl;
+					foreach(u;t.cuses) if(!available(u)) cl.insert(u);
+					S.entryLogs[n.id]=cl;
 				}
-				S.kept[n.id]=true;
-				auto r=ls;
-				foreach(d;n.strong) r.q.remove(d);
-				foreach(d;n.cdefs) r.c.remove(d);
-				foreach(u;n.uses) r.q.insert(u);
-				SetX!Id cl;
-				foreach(u;n.cuses) if(!available(u)) cl.insert(u);
-				if(n.inR) foreach(u;cl) r.c.insert(u);
-				else S.entryLogs[n.id]=cl;
 				return r;
 			}
 			case K.block:{
@@ -3982,15 +4023,19 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				}
 				return entry;
 			}
-			case K.with_:
-				if(S.withoutTrans[n.id]) return fwd(n.a,avail);
-				foreach(u;n.consumed) avail.remove(u);
-				foreach(d;n.strong) avail.insert(d);
+			case K.with_:{
+				auto t=S.trans[n.id];
+				if(!t) return fwd(n.a,avail);
+				SetX!Id updated; // (the inverse restores them as well, e.g., `x` for `with { x⊕=y; } do { … }`)
+				foreach(d;t.strong) if(d in avail) updated.insert(d);
+				foreach(u;t.consumed) avail.remove(u);
+				foreach(d;t.strong) avail.insert(d);
 				avail=fwd(n.a,avail);
-				foreach(d;n.strong) avail.remove(d);
-				foreach(u;n.consumed) avail.insert(u);
-				foreach(u;n.restored) avail.insert(u);
+				foreach(d;t.strong) if(d !in updated) avail.remove(d);
+				foreach(u;t.consumed) avail.insert(u);
+				foreach(u;t.restored) avail.insert(u);
 				return avail;
+			}
 			case K.block:{
 				auto inner=fwd(n.a,avail.dup);
 				SetX!Id r;
@@ -4021,7 +4066,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		S.availAfter=new SetX!Id[](nodes.length);
 		static if(language==silq) S.redefined=new SetX!Id[](nodes.length);
 		S.evaluated=new bool[](nodes.length);
-		S.withoutTrans=new bool[](nodes.length);
+		S.trans=new SliceNode[](nodes.length);
 		S.liveBefore=new SetX!Id[](nodes.length);
 		Live le;
 		foreach(v;classVars[cls]) le.q.insert(v);
@@ -4059,10 +4104,13 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 					if(n.inR&&n.nonQfree) return false;
 					if(n.consumed.length||n.pconsumed.length) return false;
 					break;
-				case K.with_:
-					if(n.nonQfree) return false;
-					foreach(d;n.cdefs) if(d !in n.cfresh&&(n.inR||d !in n.cuses||available(d))) return false;
+				case K.with_:{
+					auto t=S.trans[n.id];
+					if(!t) break;
+					if(t.nonQfree) return false;
+					foreach(d;t.cdefs) if(d !in t.cfresh&&(n.inR||d !in t.cuses||available(d))) return false;
 					break;
+				}
 				case K.block:
 					break;
 			}
@@ -4076,7 +4124,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		foreach(n;nodes){
 			if(n.kind!=K.atom&&n.kind!=K.with_) continue;
 			if(!S.kept[n.id]) foreach(d;n.defs) droppedDefs.insert(d);
-			else foreach(j,c;n.comps) if(!S.compKept[n.id][j]) foreach(d;c.defs) droppedDefs.insert(d);
+			else if(n.kind==K.atom) foreach(j,c;n.comps) if(!S.compKept[n.id][j]) foreach(d;c.defs) droppedDefs.insert(d);
 		}
 		static if(isDoWhile){
 			auto exit=fwd(body_,S.carried.dup);
@@ -4242,7 +4290,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				break;
 			}
 			case K.with_:
-				if(!S.withoutTrans[n.id]) foreach(u;n.cuses) add(n,u);
+				if(auto t=S.trans[n.id]) foreach(u;t.cuses) add(t,u);
 				seq(n.a,n.cdefs);
 				break;
 			case K.block:
@@ -4384,9 +4432,9 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						break;
 					}
 					case K.with_:{
-						auto h=have.dup;
+						auto h=have.dup,t=sl.trans[n.id];
 						foreach(u;n.cdefs){
-							if(u in n.cfresh&&u !in n.writtenBack&&!sl.withoutTrans[n.id]) h[u]=n.cdecls.get(u,null); // (the recomputation copies the transformation, which defines it: the body reads that version, not one from a log, e.g., `c` in `with { c:=dup(t[0]); w:=vector(c,dup(x)); } do { q:=dup(w); }`, whose type mentions it)
+							if(t&&u in t.cfresh&&u !in t.writtenBack) h[u]=t.cdecls.get(u,null); // (the recomputation copies the transformation, which defines it: the body reads that version, not one from a log, e.g., `c` in `with { c:=dup(t[0]); w:=vector(c,dup(x)); } do { q:=dup(w); }`, whose type mentions it)
 							else h.remove(u);
 						}
 						plan(n.a,h);
@@ -5264,8 +5312,13 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 						auto we=cast(WithExp)n.e;
 						auto outer=declaredWitnesses.dup;
 						scope(exit) declaredWitnesses=outer;
-						if(S.withoutTrans[n.id]) r~=block(emitS(n.a,names,null,loopDefined));
-						else r~=setLoc(new WithExp(cast(CompoundExp)cp(we.trans,names),block(emitS(n.a,without(names,n.cdefs),null,loopDefined))));
+						auto t=S.trans[n.id];
+						if(!t) r~=block(emitS(n.a,names,null,loopDefined));
+						else{
+							auto trans=we.trans;
+							if(t !is n) trans=block(t.comps.map!(c=>c.e).array);
+							r~=setLoc(new WithExp(cast(CompoundExp)cp(trans,names),block(emitS(n.a,without(names,n.cdefs),null,loopDefined))));
+						}
 						break;
 					}
 					case K.block:{
@@ -6385,6 +6438,12 @@ Expression lowerLoop(T)(T loop,FixedPointIterState state,Scope sc,ref StmFlags f
 			state.unreachable=new UnreachableCode(stms,constForgets.dup,restriction,resetConst,flags);
 	}
 	auto firstFresh=freshNameCount();
+	static if(language==silq){
+		import ast.semantic_:loweringDepth,refreshAcrossLoop;
+		refreshAcrossLoop(loop,sc);
+		loweringDepth++;
+		scope(exit) loweringDepth--;
+	}
 	auto r=lowerLoopImpl(loop,state,sc,flags);
 	if(!isEmpty(loop)) dropLoweringTemporaries(r,sc,flags,firstFresh,freshNameCount());
 	static if(language==silq){
@@ -8895,6 +8954,7 @@ MapSX!(size_t,SetX!Id) erpConsumedBeforeReturn; // variables consumed before a `
 // For a long-running host (the language server): drop the early-return elimination state of
 // previous checks. `erpNextId` keeps counting, so ids stay unique among nodes that survive a check.
 void clearLoopLoweringState(){
+	static if(language==silq) imported!"ast.semantic_".clearRefreshState();
 	erpJoins.clear();
 	continuationLoops.clear();
 	erpStage1Functions=null;

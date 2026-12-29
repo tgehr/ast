@@ -332,6 +332,7 @@ Parameter openedParameter(Declaration d){ // (the `moved` parameter whose openin
 }
 string displayName(Declaration d){ // (for messages, e.g., `x[0]` for the temporary that holds the component during an assignment to it)
 	auto vd=cast(VarDecl)d.canonicalSource;
+	static if(language==silq) if(vd&&vd.name) if(auto component=componentName(vd.name.id)) return component;
 	if(vd&&vd.isTemporary&&vd.initializer&&vd.name){
 		auto id=new Identifier(vd.name.id);
 		id.meaning=vd;
@@ -342,7 +343,10 @@ string displayName(Declaration d){ // (for messages, e.g., `x[0]` for the tempor
 string describe(Declaration d,string kind="variable"){ // (for messages: "variable `x`", or, for a temporary, "component `x[0]`" or "value `move(t)`")
 	import std.format:format;
 	auto name=displayName(d);
-	if(name!=d.getName) if(auto vd=cast(VarDecl)d.canonicalSource) if(vd.isTemporary&&vd.initializer) kind=cast(IndexExp)vd.initializer||cast(SliceExp)vd.initializer?"component":"value";
+	if(name!=d.getName) if(auto vd=cast(VarDecl)d.canonicalSource){
+		static if(language==silq) if(vd.name&&componentName(vd.name.id)) return format("component `%s`",name);
+		if(vd.isTemporary&&vd.initializer) kind=cast(IndexExp)vd.initializer||cast(SliceExp)vd.initializer?"component":"value";
+	}
 	return format("%s `%s`",kind,name);
 }
 string notConsumedMessage(Declaration d){ // (a parameter could also be `const`)
@@ -350,6 +354,7 @@ string notConsumedMessage(Declaration d){ // (a parameter could also be `const`)
 	auto p=cast(Parameter)d;
 	static if(language==silq) if(!p) p=openedParameter(d);
 	if(p) return format("%s `%s` is not consumed (perhaps return it or annotate it `const`)",p.kind,p.getName);
+	static if(language==silq) if(d.name&&componentName(d.name.id)) return describe(d)~" is not consumed";
 	return describe(d,d.kind)~" is not consumed (perhaps return it)";
 }
 
@@ -662,6 +667,7 @@ class FunctionDef: FixedPointDeclaration{
 	bool keepLoops=false;
 	static if(language==silq) bool reversalSource=false; // (a copy of a function that is analyzed again to be reversed: its loops and those of the functions in it are lowered if they contain a `return`, and kept otherwise, with and without `--remove-loops`, see `ast.semantic_.inReversalSource`)
 	int erpStage=0; // early-return elimination: 1: analyzing with loops kept, 2: rewritten
+	static if(language==silq) int errorsBeforeAnalysis=-1; // (the number of errors reported before the current analysis, see `ast.semantic_.refreshAfterChange`)
 	int errorsBeforeBody=-1; // (the number of errors reported before the analysis of the body, see `ast.looplowering.ContinuationRestart`)
 	CompoundExp erpOrigBody_=null; // (the body before the early-return elimination rewrote it, see `ast.looplowering.restartForContinuation`)
 	bool deferredSpecificityCheck=false;
@@ -929,6 +935,7 @@ class ConsumedDecl: DeadDecl{
 			if(kind=="previous declaration"&&use.meaning&&isCapture(use.meaning,sc)) kind="capture";
 			auto reason=consumptionReason(use,sc);
 		}else auto reason="";
+		static if(language==silq) if(use.meaning&&use.meaning.name) if(auto component=componentName(use.meaning.name.id)) return sc.note(format("component `%s` consumed here%s",component,reason),use.loc);
 		sc.note(format("%s `%s` consumed here%s",kind,use.meaning,reason),use.loc);
 	}
 	override bool consumedByError(){ return use.erroneousUse; }

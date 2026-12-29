@@ -144,6 +144,21 @@ string getSuffix(R)(OperatorBehavior behavior,string name,R types){ // TODO: rep
 	enforce(0,text("unsupported lowering arity: ",types));
 	assert(0);
 }
+static if(language==silq)
+private Expression withoutArrayLengths(Expression type){ // (with arrays instead of the vectors whose lengths are those of quantum arrays, which the function of a comparison cannot capture, e.g., of `v[1..v.length]` for `v:𝔹[]`)
+	import ast.looplowering:readsArrayLength;
+	if(auto vt=cast(VectorTy)type){
+		auto next=withoutArrayLengths(vt.next);
+		foreach(x;vt.num.subexpressions) if(readsArrayLength(x)) foreach(id;x.freeVars) if(id.meaning&&id.meaning.isLinear) return arrayTy(next);
+		return next is vt.next?type:vectorTy(next,vt.num);
+	}
+	if(auto at=cast(ArrayTy)type){
+		auto next=withoutArrayLengths(at.next);
+		return next is at.next?type:arrayTy(next);
+	}
+	if(auto tt=cast(TupleTy)type) return mapChanged!withoutArrayLengths(tt);
+	return type;
+}
 Expression makeComparisonCall(string name,Expression original,Expression[] args,Location loc,ExpSemContext context)in{
 	assert(args.length==2);
 }do{
@@ -161,6 +176,11 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 	if(!cast(TupleTy)ty0&&!cast(ArrayTy)ty0&&!cast(VectorTy)ty0){
 		assert(!cast(TupleTy)ty1&&!cast(ArrayTy)ty1&&!cast(VectorTy)ty1);
 		return makeFunctionCall(OB.comparison,name,original,args,loc,context);
+	}
+	auto type0=e0.type,type1=e1.type;
+	static if(language==silq){
+		ty0=withoutArrayLengths(ty0),ty1=withoutArrayLengths(ty1);
+		type0=withoutArrayLengths(type0),type1=withoutArrayLengths(type1);
 	}
 	Expression makeConst(bool b){
 		auto r=LiteralExp.makeBoolean(b);
@@ -249,16 +269,16 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		};
 		return unfolded.copy(pcargs);
 	}
-	Parameter makeParam(Expression arg,Expression unfolded){
+	Parameter makeParam(Expression arg,Expression type,Expression unfolded){
 		auto name=mk!Identifier(arg.loc,freshName());
-		auto dtype=paramType(arg.type,unfolded);
+		auto dtype=paramType(type,unfolded);
 		dtype.loc=arg.loc;
 		auto r=mk!Parameter(arg.loc,true,name,dtype);
 		return r;
 	}
-	auto params=[makeParam(e0,ty0),makeParam(e1,ty1)];
+	auto params=[makeParam(e0,type0,ty0),makeParam(e1,type1,ty1)];
 	auto p0=params[0].name.copy(cargs),p1=params[1].name.copy(cargs);
-	p0.type=e0.type,p1.type=e1.type;
+	p0.type=type0,p1.type=type1;
 	// (the classical components and the lengths are compared first, then only the quantum components that can still change the result)
 	bool isEq=cast(EqExp)original||cast(NeqExp)original;
 	bool less=cast(LtExp)original||cast(LeExp)original;
@@ -564,7 +584,7 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 			auto cp=mk!Parameter(p.loc,true,pname,p.dtype.copy(cargs));
 			cparams~=cp;
 			auto a=pname.copy(cargs);
-			a.type=i?e1.type:e0.type;
+			a.type=i?type1:type0;
 			cargs_~=a;
 		}
 		Expression[] cbody;
@@ -612,8 +632,8 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		if(!cur.scope_.getFunction()) return; // no need to capture global declarations
 		fd.addCapture(capturedVersion(cur),id);
 	}
-	foreach(arg;[e0,e1])
-		foreach(id;arg.type.freeVars) // (of the analyzed type: e.g., a lambda within the copy is not analyzed yet)
+	foreach(type;[type0,type1])
+		foreach(id;type.freeVars) // (of the analyzed type: e.g., a lambda within the copy is not analyzed yet)
 			visId(id);
 	Declaration[] inserted;
 	foreach(capture;fd.capturedDecls){

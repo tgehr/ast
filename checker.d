@@ -335,10 +335,20 @@ class Checker {
 
 	StmtResult implStmt(ast_exp.ReturnExp e) {
 		expectMoved(e.e, "return value");
-		visExpr(e.e);
 		auto fd=nscope.getFunction();
 		assert(!!fd && fd.ret);
+		import std.algorithm: filter;
+		static struct Kept { Id id; ast_decl.Declaration decl; }
+		Kept[] kept; // (the variables that the type of the value mentions, which the conversion to the return type reads, also where the value consumes them, e.g., `n` for `return (x coerce 𝔹^n,n);`)
+		if(e.e.type != fd.ret) foreach(id; ast_ty.freeIdentifiers(e.e.type)) {
+			auto p = id.meaning ? vars.getPtr(id.meaning.getId) : null;
+			if(p && *p && !kept.any!(k => k.decl is *p)) kept ~= Kept(id.meaning.getId, *p);
+		}
+		visExpr(e.e);
+		kept = kept.filter!(k => !*vars.getPtr(k.id)).array;
+		foreach(k; kept) *vars.getPtr(k.id) = k.decl;
 		expectConvertible(e.e, fd.ret, ast_exp.TypeAnnotationType.annotation);
+		foreach(k; kept) *vars.getPtr(k.id) = null;
 		// TODO: check that quantum-controlled ReturnExp does not return a classical value
 		foreach(decl; e.forgottenVars) {
 			getVar(decl, false, "forgottenVars", e);
