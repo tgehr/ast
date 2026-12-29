@@ -4890,6 +4890,7 @@ class VectorForExp: Expression{
 
 class ReturnExp: Expression{
 	Expression e;
+	static if(language==silq) Q!(Id,Declaration,Identifier)[] lostDependencies; // (the variables that are forgotten before an enclosing conditional because of this `return`, with a variable that each depends on and its consumption before the `return`, for error messages)
 	this(Expression e){
 		this.e=e;
 	}

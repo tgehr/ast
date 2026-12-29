@@ -1062,10 +1062,17 @@ class EarlyReturnForgottenDecl: ConsumedDecl{
 	}
 	override bool reportUndefinedIdentifier(Identifier id,Scope sc){
 		import std.format:format;
-		if(isSemError()) return true; // (report only once)
+		auto source=decl.canonicalSource;
+		if(isSemError()||source.isSemError()) return true; // (report only once, also for the later iterations of a loop)
 		setSemForceError();
-		static if(language==silq) imported!"ast.semantic_".refreshAfterChange(decl,sc);
+		static if(language==silq) auto refreshes=imported!"ast.semantic_".refreshAfterChange(decl,sc,ret);
+		else enum refreshes=false;
 		sc.error(notConsumedMessage(decl),decl.loc);
+		if(!refreshes&&!cast(Parameter)source) source.setSemForceError();
+		static if(language==silq) foreach(l;ret.lostDependencies) if(l[0]==decl.getId&&l[1].getId!=l[0]){
+			sc.note(format("`%s` depends on `%s`, which is consumed here",displayName(decl),displayName(l[1])),l[2].loc);
+			break;
+		}
 		sc.note("at function return",ret.loc);
 		sc.note(format("`%s` cannot be forgotten before the conditional, as it is used again here",decl.getName),id.loc);
 		return true;

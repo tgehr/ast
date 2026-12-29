@@ -9177,6 +9177,7 @@ bool erpRewrite(FunctionDef fd){
 		}
 	}
 	erpDropNeverTaken(nb);
+	if(fd.loc.rep.ptr&&erpPostponing.get(fd.loc.rep.ptr,0)>0) erpRunOnce(nb);
 	nb.s=erpExplicitExits(nb.s,fd);
 	if(auto ns=erpTransform(nb.s)) nb.s=ns;
 	fd.erpOrigBody_=fd.origBody_;
@@ -9418,18 +9419,34 @@ private bool erpCanPostpone(Expression loop,ERPVar[] after,bool permissive,out E
 				if(!needed.length) return true;
 				SetX!Id names;
 				changedBefore(s,names);
-				if(needed.dup.any!(n=>n in names)){
+				Id name;
+				auto refresh=componentRefresh(s,name)&&name in needed?cast(ForgetExp)s:null; // (computes the variable again, so its definition can also run here)
+				if(refresh||needed.dup.any!(n=>n in names)){
 					auto de=cast(DefineExp)s;
-					auto id=de?cast(Identifier)de.e1:null;
-					if(!id||!repeatable(de.e2)) return false;
+					Expression variable=refresh?refresh.var:de?de.e1:null,value=refresh?refresh.val:de?de.e2:null;
+					auto id=cast(Identifier)variable;
+					if(!id||!repeatable(value)) return false;
 					needed.remove(varName(id));
 					SetX!Id reads;
-					addNames(de.e2,reads);
+					addNames(value,reads);
 					foreach(n;reads){
 						if(!kept(n)) needed.insert(n);
 						else if(n in changed) return false;
 					}
-					definitions=s.copy(cargs)~definitions;
+					auto definition=s.copy(cargs);
+					if(refresh){
+						value=value.copy(cargs);
+						if(cast(Identifier)value||cast(IndexExp)value||cast(SliceExp)value){ // (it is only read)
+							auto dup=new Identifier("dup");
+							dup.loc=value.loc;
+							auto loc=value.loc;
+							value=new CallExp(dup,value,false,false);
+							value.loc=loc;
+						}
+						definition=new DefineExp(id.copy(cargs),value);
+						definition.loc=s.loc;
+					}
+					definitions=definition~definitions;
 				}
 				foreach(n;names) changed.insert(n);
 			}
@@ -9490,8 +9507,24 @@ private bool erpCanPostpone(Expression loop,ERPVar[] after,bool permissive,out E
 			}
 			return false;
 		}
+		bool refreshedBefore(Id n,ReturnExp ret,Expression[] stms){ // (`stms` contain `ret` and compute `n` again before it, e.g., `forget(t=!w[0]); return w;`, which only forgets `t` there)
+			foreach(s;stms){
+				Id name;
+				if(componentRefresh(s,name)&&name==n) return true;
+				bool contains(Expression e){
+					bool r=false;
+					if(e) visitStm(e,(Expression x){ if(x is ret) r=true; });
+					return r;
+				}
+				if(!contains(s)) continue;
+				if(auto ce=cast(CompoundExp)s) return refreshedBefore(n,ret,ce.s);
+				if(auto ite=cast(IteExp)s) return refreshedBefore(n,ret,(contains(ite.then)?ite.then:ite.othw).s);
+				return false;
+			}
+			return false;
+		}
 		bool consumes(Id n){ // (`last`, on every path)
-			return returns.all!(ret=>erpReturns[erpKey(ret)].consumed.any!(c=>c[0]==n)||n in erpConsumedBeforeReturn[erpKey(ret)]||definedAgain(n,ret));
+			return returns.all!(ret=>erpReturns[erpKey(ret)].consumed.any!(c=>c[0]==n)||n in erpConsumedBeforeReturn[erpKey(ret)]||definedAgain(n,ret)||refreshedBefore(n,ret,last));
 		}
 		enum Place{ loop, after, none }
 		auto place=new Place[](tail); // (`none`: a plain `forget` of a variable of the loop, which the loop forgets elsewhere, e.g., `t` for `for i in 0..n{ t:=!a; for j in 0..m{ if j=k{ forget(t); return a; } c⊕=t; } }`)
@@ -9589,7 +9622,11 @@ private bool erpCanPostpone(Expression loop,ERPVar[] after,bool permissive,out E
 			foreach(s;all[k+1..end+1]) visitStm(s,(Expression x){ if(auto de=cast(DefineExp)x) addNames(de.e1,defined); });
 			return after.any!(v=>!v.type.isClassical()&&(v.name in changed||v.name in mentioned&&(!typeOf(v.name)||v.name in defined||permissive&&containsAbort(all[k])))); // (a branch that aborts can also consume it)
 		}
-		foreach(k;first..tail) if(place[k]==Place.loop&&changesOuter(k)){ // (rather all statements from `first` on run after the loop then, if possible, as the other paths keep that variable, e.g., `x` for `w:=dup(y); if i=k{ r:=measure(x,w); return (y,r); }`)
+		bool refreshesFromLoop(size_t k){ // (whether the statement `k` computes a quantum variable of the loop again, which the other paths keep, e.g., `forget(t=!w[0]);` before `return w;` in `for i in 0..n{ t:=!w[0]; for j in 0..m{ w[1]:=X(w[1]); if j=k{ return w; } } w[1]⊕=t; }`)
+			Id name;
+			return componentRefresh(all[k],name)&&!isAfter(name)&&name in definedElsewhere;
+		}
+		foreach(k;first..tail) if(place[k]==Place.loop&&(changesOuter(k)||permissive&&refreshesFromLoop(k))){ // (rather all statements from `first` on run after the loop then, if possible, as the other paths keep that variable, e.g., `x` for `w:=dup(y); if i=k{ r:=measure(x,w); return (y,r); }`)
 			if(exit(ce,first,first)||exit(ce,first,first,true)) return true;
 			break;
 		}
@@ -10292,6 +10329,52 @@ private Expression[] erpLoopExplicitImpl(Expression loop,FunctionDef fd,Expressi
 // `if k { return (x,)[1]; }` after `assert(false);`, which does not consume `x` (see `erpAfterStatement`); the other
 // statements stay, as the code after the blocks reads their definitions, e.g., `z` of `z:=vector(1,0:𝔹);` after
 // `assert(false);` in `if c { return 0; } else { assert(false); z:=vector(1,0:𝔹); } measure(z);`.
+private void erpRunOnce(CompoundExp source){ // (conditionals in place of the loops whose bodies return on every path, as those run at most once, e.g., `if 0<n { … return x; }` for `repeat n { … return x; }`)
+	static bool simple(Expression e){ return e.subexpressions.all!(x=>cast(Identifier)x||cast(LiteralExp)x||cast(ABinaryExp)x||cast(AUnaryExp)x); } // (it can be evaluated twice)
+	Expression once(Expression s){
+		T at(T)(T e){ e.loc=s.loc; return e; }
+		Expression.CopyArgs cargs;
+		CompoundExp bdy;
+		Expression cond;
+		Expression[] init;
+		if(auto we=cast(WhileExp)s){ bdy=we.bdy; cond=we.cond; }
+		else if(auto re=cast(RepeatExp)s){ bdy=re.bdy; cond=at(new LtExp(at(LiteralExp.makeInteger(0)),re.num)); }
+		else if(auto fe=cast(ForExp)s){
+			auto range=fe.aggr.isRange;
+			if(!range||range.leftExclusive||range.step||!simple(range.left)||fe.pattern) return null;
+			bdy=fe.bdy;
+			cond=range.rightExclusive?cast(Expression)at(new LtExp(range.left,range.right)):at(new LeExp(range.left,range.right));
+			if(fe.var&&fe.var.name!="_") init=[at(new DefineExp(fe.var,range.left.copy(cargs)))];
+		}
+		if(!bdy||!containsReturn(bdy)||!endsWithReturn(bdy)) return null;
+		auto runs=endsWithReturn(s); // (at least once)
+		if(init.length&&bdy.s.length){ // (with the state at the start of the body, see `erpCanPostpone`)
+			init[0].erpId=erpNextId++;
+			auto key=erpKey(init[0]),first=erpKey(bdy.s[0]);
+			if(auto types=erpTypesBefore.getPtr(first)){
+				auto t=*types;
+				erpTypesBefore[key]=erpTypesAfter[key]=t;
+			}
+			if(auto dependencies=erpDependenciesBefore.getPtr(first)){
+				auto d=*dependencies;
+				erpDependenciesBefore[key]=erpDependenciesAfter[key]=d;
+			}
+		}
+		bdy.s=init~bdy.s;
+		Expression r=runs?cast(Expression)bdy:at(new IteExp(cond,bdy,null));
+		r.erpId=s.erpId;
+		return r;
+	}
+	visitStm(source,(Expression x){
+		if(auto ce=cast(CompoundExp)x) foreach(i,ref s;ce.s) if(auto r=once(s)){
+			s=r;
+			if(endsWithReturn(r)){ // (the code after it does not run)
+				ce.s=ce.s[0..i+1];
+				break;
+			}
+		}
+	});
+}
 private void erpDropNeverTaken(CompoundExp source){ // (in place of their statements, `assert(false)`, e.g., for `s:=0; for i in 0..n{ if s=1{ forget(t); return x; } }`: the function of the loop does not know the value of `s`)
 	visitStm(source,(Expression x){
 		auto ite=cast(IteExp)x;

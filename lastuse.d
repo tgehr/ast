@@ -484,11 +484,18 @@ final class LastUse{
 		if(d&&d.scope_&&d.scope_ !is sc.parent&&sc.parent.isNestedIn(d.scope_)) d=sc.parent.getSplit(d); // (a version from further out)
 		return d&&d.scope_ is sc.parent?d:null;
 	}
-	static BlockScope splitBranch(LastUse lu,bool inOrder=false){ // (the innermost branch that splits the variable from its enclosing scope, through blocks that run once; `inOrder`: also one whose conditional the code generator does not interleave)
+	static bool leavingBody(Scope sc){ // (of a loop that runs at most once: it returns on some path and never reaches its end)
+		static if(language==silq){
+			auto bs=cast(BlockScope)sc;
+			return bs&&bs.isLoopBody&&bs.leavesByReturn;
+		}else return false;
+	}
+	static BlockScope splitBranch(LastUse lu){ // (the innermost branch that splits the variable from its enclosing scope, through blocks that run once; or a loop body that runs at most once)
 		for(auto nsc=cast(NestedScope)lu.scope_;nsc;nsc=cast(NestedScope)nsc.parent){
 			auto bs=cast(BlockScope)nsc;
-			if(!bs||bs.isLoopBody||bs.isLoopEntry||bs.isLoopReset) return null;
-			if(bs.isBranch&&outerVersion(lu.decl,bs)) return inOrder||interleavable(bs)?bs:null;
+			auto leaving=leavingBody(nsc);
+			if(!bs||bs.isLoopBody&&!leaving||bs.isLoopEntry||bs.isLoopReset) return null;
+			if((bs.isBranch||leaving)&&outerVersion(lu.decl,bs)) return bs;
 		}
 		return null;
 	}
@@ -616,7 +623,8 @@ final class LastUse{
 	private bool isBranchSplit(){
 		return decl.splitFrom&&decl.splitFrom.splitInto.length>1&&decl.splitFrom.splitInto.canFind(decl);
 	}
-	private static bool leavesLoop(Scope from,Scope sc){ // (the code of `from` is in a branch in `sc` that never reaches its end, but returns on some path, see `BlockScope.leavesByReturn`: a loop with the body `sc` does not continue after it)
+	private static bool leavesLoop(Scope from,Scope sc){ // (the code of `from` is in a branch in `sc` that never reaches its end, but returns on some path, see `BlockScope.leavesByReturn`: a loop with the body `sc` does not continue after it; or `sc` itself is such a body)
+		static if(language==silq) if(leavingBody(sc)) return true;
 		static if(language==silq)
 			for(auto nsc=cast(NestedScope)from;nsc&&nsc !is sc&&nsc.isNestedIn(sc);nsc=cast(NestedScope)nsc.parent)
 				if(auto bs=cast(BlockScope)nsc) if(bs.leavesByReturn) return true;
@@ -737,10 +745,9 @@ final class LastUse{
 			}else for(start=this;start&&start.prev&&start.prev.splitFrom;)
 				start=start.prev; // TODO: this is a hack, would be better to insert lazy splits in dependency order
 		}
-		auto branch=cdep.isTop?splitBranch(consumption,true):null; // (the uncomputations before the consumption keep their dependencies, see `checkBranchOrder`; also in a branch that the code generator does not interleave with the others, which runs in order)
-		auto inOrder=branch&&!interleavable(branch);
+		auto branch=cdep.isTop?splitBranch(consumption):null; // (the uncomputations before the consumption keep their dependencies, see `checkBranchOrder`)
 		auto fromConditional=from&&(splitBranch(consumption)||leavesLoop(from,scope_))?from:null; // (not in loop bodies, whose next iterations come after the consumption, unless its branch returns)
-		bool before(LastUse lu){ return branch&&lu.time<consumption.consumedAt&&lu.scope_.isNestedIn(branch)&&!(lu.kind==Kind.consumption&&(lu.consumedAt>=consumption.consumedAt||lu.consumesConst(consumption.consumedAt)))&&!(lu.use&&lu.use.implicitDup)&&!(inOrder&&lu.kind.among(Kind.lazySplit,Kind.lazySplitSink)); } // (not consumptions of `const` variables and implicit `dup`s, whose variables are forgotten later, and not consumptions in nested scopes after the consumption; in a branch that runs in order, not the versions that continue into its nested conditionals, whose other branches run after the consumption: they are forgotten at the split, e.g., `t` for `if k>0 { if k>1 { return x; } }` in a loop body)
+		bool before(LastUse lu){ return branch&&lu.time<consumption.consumedAt&&lu.scope_.isNestedIn(branch)&&!(lu.kind==Kind.consumption&&(lu.consumedAt>=consumption.consumedAt||lu.consumesConst(consumption.consumedAt)))&&!(lu.use&&lu.use.implicitDup); } // (not consumptions of `const` variables and implicit `dup`s, whose variables are forgotten later, and not consumptions in nested scopes after the consumption)
 		auto inNestedBranch=from&&(leavesLoop(from,scope_)||scope_.activeNestedScopes.any!(n=>isBranch(n)&&from.isNestedIn(n))); // (the consumption is in a branch of a nested conditional that is being analyzed, after the last uses of this scope and of its earlier nested scopes, or in a branch in a nested loop that returns)
 		LastUse endAfterMerges(Declaration d,Scope sc){ // (the forget or consumption of the version `d` of `sc` after the merges of the branches around it, in the scope of the walk)
 			for(auto nsc=cast(NestedScope)sc;nsc&&nsc !is scope_&&nsc.isNestedIn(scope_)&&isBranch(nsc)&&!nsc.diverges;nsc=cast(NestedScope)nsc.parent){
@@ -1262,9 +1269,11 @@ final class LastUse{
 	}
 
 	bool canForgetBeforeLoops(bool forceConsumed,ReturnExp earlyReturn){ // (a forget on entry of a loop body has to be moved before the loop)
-		for(auto lu=this;lu&&lu.kind==Kind.lazySplit;lu=lu.splitFrom)
+		for(auto lu=this;lu&&lu.kind==Kind.lazySplit;lu=lu.splitFrom){
+			if(earlyReturn&&leavingBody(lu.scope_)) return true; // (it stays there, also if an enclosing loop runs that loop several times, e.g., for `for i in 0..3{ for j in 0..n{ return (a,X(b)); } }` after `t:=!a;`)
 			if(auto bs=cast(BlockScope)lu.scope_) if(bs.isLoopBody)
 				if(lu.splitFrom.getForgettability(forceConsumed,earlyReturn)==Forgettability.none) return false;
+		}
 		return true;
 	}
 	bool loopConsumesDependency(ReturnExp earlyReturn){ // (a version of a variable from outside a loop around it that depends on what the loop consumes, not only on the path of the early return: there, it is forgotten outside the loop where it can be, as the later iterations of the loop do not keep its dependency)
@@ -1460,8 +1469,10 @@ final class LastUse{
 				assert(!!splitFrom);
 				if(forceConsumed||isLastSplitSibling()||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency(earlyReturn))||atLoopEntry()){
 					if(splitFrom.canForget(forceConsumed,earlyReturn,!!earlyReturn)){
-						if(earlyReturn&&dep.isTop) // (forgotten before the split because of the early return)
+						if(earlyReturn&&dep.isTop){ // (forgotten before the split because of the early return)
 							splitFrom.decl.forgottenBeforeEarlyReturn=earlyReturn;
+							static if(language==silq) if(dep.lostVar&&dep.lostAt) earlyReturn.lostDependencies~=q(decl.getId,dep.lostVar,dep.lostAt);
+						}
 						splitFrom.forget(forceConsumed,earlyReturn,!!earlyReturn);
 						if(scope_.rnsymtab.get(decl.getId,null) is decl){
 							scope_.symtabRemove(decl);

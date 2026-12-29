@@ -1566,6 +1566,9 @@ Expression declareWitnesses(Expression type,Location loc,ref VarDecl[] witnesses
 	if(witnesses.length) opened~=type;
 	return type;
 }
+private void withdrawWitnesses(Expression e,Scope sc){ // (of the openings in `e`, which is not kept)
+	foreach(x;e.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares) foreach(w;oe.witnesses) if(w.scope_ is sc&&sc.rnsymtab.get(w.getId,null) is w) sc.symtabRemove(w);
+}
 private bool opensInType(Scope sc){ // (in the block of a `let` expression, whose result and types open values as its statements do, see `openOperand`)
 	for(auto bs=cast(BlockScope)sc;bs;bs=cast(BlockScope)bs.parent) if(bs.isLetBody) return true;
 	return false;
@@ -3315,6 +3318,7 @@ struct FixedPointIterState{
 		loopScope.isLoopBody=true;
 		loopScope.firstIteration=firstIteration?firstIteration:loopScope;
 		static if(language==silq) loopScope.completesNoIteration=bdy&&definitelyReturns(bdy)&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks(); // (as `returningBeforeContinuation` after its analysis, see `finalizeLoopIteration`, e.g., for `while n>0 { y:=dup(o); x:=H(x); forget(y); assert(false); }` after `o:=dup(x);`, where the consumption of `x` made `o` unforgettable after the loop)
+		static if(language==silq) loopScope.returnsOnSomePath=loopScope.completesNoIteration&&containsReturn(bdy);
 		forgetScope.loopChanged=loopScope.loopChanged=loopChanged;
 		static if(language==silq) annotationsBefore=inferredAnnotations(sc);
 		return loopScope;
@@ -4125,7 +4129,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 		scope(exit) if(suppress) handler.suppress--;
 		fcond=conditionSemantic(we,fcond,sc,InType.no); // TODO: treat like `if cond { do { ... } until cond; }` instead.
 	}
-	foreach(x;fcond.subexpressions) if(auto oe=cast(OpenExp)x) if(oe.declares) foreach(w;oe.witnesses) if(w.scope_ is sc&&sc.rnsymtab.get(w.getId,null) is w) sc.symtabRemove(w); // (`fcond` is not kept: its witnesses are not defined)
+	withdrawWitnesses(fcond,sc);
 	propErr(fcond,we);
 	auto exitFacts=fcond.isSemCompleted()&&!loopContainsReturn(we)?LoopExitFacts.make(conditionFacts(fcond,false),sc):LoopExitFacts.init; // (of the condition that the analysis evaluates after the loop; not after a loop that returns, whose lowering continues the code after the loop in the function of the loop, see `lowerLoopImpl`)
 	static if(language==silq){
@@ -4623,6 +4627,9 @@ private struct RefreshPlacement{ // (of the statements that compute a variable a
 		}
 		return false;
 	}
+	bool mentionedFrom(Expression s){ // (by the statement `s` of the block of the definition or one after it)
+		return block.s.find!(x=>x is s).any!(x=>!isRefresh(x)&&mentions(x));
+	}
 	static CompoundExp[] continuingBranches(IteExp ite){ // (those after which the code after the conditional can run)
 		return [ite.then,ite.othw].filter!(b=>b&&!definitelyReturns(b)).array;
 	}
@@ -4686,7 +4693,11 @@ private struct RefreshPlacement{ // (of the statements that compute a variable a
 	bool insert(CompoundExp target,ptrdiff_t change){ // (after `target.s[change]`, or at the start of `target`)
 		const(char)* after=(change>=0?target.s[change]:target).loc.rep.ptr;
 		static bool reads(ComponentRefresh a,ComponentRefresh b){ return b.name in a.variables||b.name in a.components; }
+		auto visiting=new bool[](chain.length);
 		bool affected(size_t i){
+			if(visiting[i]) return false; // (values that read each other by name, e.g., those of `a` and `b` for `(b,a):=(a,b)` in a loop)
+			visiting[i]=true;
+			scope(exit) visiting[i]=false;
 			bool reached=false;
 			foreach(s;chain[i][2]){
 				if(changesBefore(s,target,change,chain[i][0],reached)) return true;
@@ -4750,16 +4761,16 @@ private void removeRefresh(ComponentRefresh r){ // (with those of the variables 
 	}
 	r.block.s=rest;
 }
-bool refreshAfterChange(Declaration decl,Scope sc){ // (`decl` cannot be uncomputed, which would be an error: if a statement after its definition changes components of an aggregate of which the definition only reads others, its function is analyzed again with a statement after the change that computes the value again; the errors of the current statement are then suppressed)
+bool refreshAfterChange(Declaration decl,Scope sc,ReturnExp earlyReturn=null){ // (`earlyReturn`: the one that needs the value, if it is not the current statement; `decl` cannot be uncomputed, which would be an error: if a statement after its definition changes components of an aggregate of which the definition only reads others, its function is analyzed again with a statement after the change that computes the value again; the errors of the current statement are then suppressed)
 	if(refreshPending||sc.handler.suppress||!decl||!decl.name||decl.isSemError()||!cast(VarDecl)decl) return false;
 	auto type=typeForDecl(decl);
 	if(!type||type.isClassical()) return false;
 	postponeReturns(sc);
 	if(refreshPending) return true;
-	foreach(d;decl.derivedSequence) if(!d.splitFrom&&!d.mergedFrom.length) if(refreshDefinition(d,sc)) return true; // (also a definition in an earlier iteration of a loop)
+	foreach(d;decl.derivedSequence) if(!d.splitFrom&&!d.mergedFrom.length) if(refreshDefinition(d,sc,earlyReturn)) return true; // (also a definition in an earlier iteration of a loop)
 	return false;
 }
-private bool refreshDefinition(Declaration source,Scope sc){ // (`source`: the version that a definition introduces)
+private bool refreshDefinition(Declaration source,Scope sc,ReturnExp earlyReturn){ // (`source`: the version that a definition introduces)
 	auto key=source.loc.rep.ptr;
 	if(!key||!source.name||!source.scope_) return false;
 	auto fd=source.scope_.getFunction();
@@ -4780,6 +4791,8 @@ private bool refreshDefinition(Declaration source,Scope sc){ // (`source`: the v
 			removeRefresh(r);
 		}
 		foreach(x;placement.chain) placement.others~=otherChanges.get(x[0].definition,null);
+		if(earlyReturn) foreach(x;placement.body_.subexpressions) if(auto ce=cast(CompoundExp)x) foreach(s;ce.s)
+			if(cast(ReturnExp)s&&s.loc.rep.ptr is earlyReturn.loc.rep.ptr&&(placement.place(ce,0,s,ifUsed)||placement.insert(ce,-1))) return true;
 		Expression end=null; // (the statement in the block of the definition whose analysis needs the value, `null` for the end of the block)
 		Q!(CompoundExp,Expression)[] inner; // (the blocks in the branches of `end` that contain the current statement, the innermost first, with the statements in them)
 		foreach_reverse(p;analyzedPositions){
@@ -4803,10 +4816,12 @@ private bool refreshDefinition(Declaration source,Scope sc){ // (`source`: the v
 			else if(auto re=cast(RepeatExp)s) add(re.bdy);
 		}
 		if(end) branches(end);
-		if(end&&inner.length&&definitelyReturns(inner[0][0])&&isLoopStatement(end)) // (a `return` in a loop, whose earlier iterations can also have changed components, e.g., in `for i in 0..3{ if i=k{ return w; } w[1]⊕=t; }`)
-			if(placement.place(inner[0][0],0,inner[0][1],ifUsed)||placement.insert(inner[0][0],-1)) return true;
+		if(end&&isLoopStatement(end)&&!placement.mentionedFrom(end)&&placement.place(placement.block,placement.start,end,ifUsed)) return true; // (it can be uncomputed before the loop, see `forgetBeforeReturningLoop`)
+		if(end&&isLoopStatement(end)) foreach(b;inner) // (a `return` in a loop, whose earlier iterations can also have changed components, e.g., in `for i in 0..3{ if i=k{ return w; } w[1]⊕=t; }`; also before a change in an enclosing block that returns)
+			if(definitelyReturns(b[0])&&(placement.place(b[0],0,b[1],ifUsed)||placement.insert(b[0],-1))) return true;
 		return placement.placeInBranches(inner.length?inner[0][1]:end) // (e.g., where the analysis merges the branches of a conditional)
-			||inner.any!(b=>placement.place(b[0],0,b[1],ifUsed))||placement.place(placement.block,placement.start,end,ifUsed);
+			||inner.any!(b=>placement.place(b[0],0,b[1],ifUsed))||placement.place(placement.block,placement.start,end,ifUsed)
+			||inner.any!(b=>definitelyReturns(b[0])&&placement.insert(b[0],-1)); // (e.g., for `u:=!t; if k{ return (w,u); }` if the dependency of `t` is unknown before)
 	}
 	RefreshPlacement placement;
 	placement.fd=fd;
@@ -4895,12 +4910,17 @@ private void beginRefresh(Expression original,Scope sc){ // (after the analysis 
 		activeRefreshes~=r;
 	}
 }
-void noteRefreshConsumption(Declaration decl,Identifier use,Expression component,Scope sc){ // (see `Scope.consume`)
+private Expression[] swappedComponents; // (of the aggregate that a swap consumes, which only changes these)
+void noteRefreshConsumption(Declaration decl,Identifier use,Expression component,Scope sc,bool isForget){ // (see `Scope.consume`)
+	if(!component&&swappedComponents.length){
+		foreach(c;swappedComponents) noteRefreshConsumption(decl,use,c,sc,isForget);
+		return;
+	}
 	if(loweringDepth||refreshing||!decl.name) return;
 	if(use.scope_&&use.scope_.isNestedIn(sc)) sc=use.scope_; // (e.g., a branch that returns)
 	foreach(r;activeRefreshes){
 		const(char)* at=analyzedPositions.length?analyzedPositions[$-1][0].s[analyzedPositions[$-1][1]].loc.rep.ptr:null;
-		if(!component&&decl.name.id in r.sources_) if(!r.sourcesChanged.any!(x=>x[0] is sc&&x[1] is at)) r.sourcesChanged~=q(sc,at);
+		if(!component&&!isForget&&decl.name.id in r.sources_) if(!r.sourcesChanged.any!(x=>x[0] is sc&&x[1] is at)) r.sourcesChanged~=q(sc,at);
 		if(decl.name.id !in r.analyzed&&decl.name.id !in r.variables&&decl.name.id!=r.name) continue;
 		if(component&&decl.name.id in r.analyzed&&r.analyzed[decl.name.id].all!(x=>guaranteedDisjointComponents(x,component,use.loc,sc,InType.no))) continue;
 		if(decl.name.id==r.name) at=null; // (its value is still the same)
@@ -4922,7 +4942,8 @@ private bool reachesFrom(Scope csc,Scope sc){ // (whether a path leads from `csc
 }
 private bool sameSource(ComponentRefresh r,Declaration d,int depth=0){ // (whether `d` has the value that its variable had at the definition, see `ComponentRefresh.sources`)
 	if(r.sources.any!(s=>s[0].name.id==d.name.id&&(d is s[0]||d.canonicalSource is s[1]))) return true;
-	return d.mergedFrom.length&&depth<16&&d.mergedFrom.all!(m=>m.name&&sameSource(r,m,depth+1));
+	auto versions=d.mergedFrom.length?d.mergedFrom:d.canonicalSource.mergedFrom; // (also of a merged version that `d` is split from, e.g., in a loop within another one)
+	return versions.length&&depth<16&&versions.all!(m=>m.name&&sameSource(r,m,depth+1));
 }
 private bool sameValue(ComponentRefresh r,Scope sc){ // (whether the value is still the same)
 	if(!r.active||r.changed.any!(x=>reachesFrom(x[0],sc))) return false;
@@ -8210,6 +8231,8 @@ Expression swapSemantic(DefineExp be,Scope sc){
 		ArrayConsumer consumer;
 		consumer.recordReplacementsInto(&be.replacements);
 		//imported!"util.io".writeln("!!! ",idx2[0]," ",idx2[0].sstate);
+		swappedComponents=idx2[].map!(x=>cast(Expression)x).array;
+		scope(exit) swappedComponents=null;
 		consumer.consumeArray(idx2[0].copy(),econtext);
 		consumer.redefineArrays(be,sc);
 		if(consumer.failed) be.setSemForceError();
@@ -13235,6 +13258,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			if(!opened) return false;
 			if(retry()||explainOpened) return true;
 			if(bs) bs.facts=facts;
+			foreach(i,a;separate?tpl.e:[ce.arg]) if(a !is (separate?originals[i]:arg)) if(auto oe=cast(OpenExp)a) withdrawWitnesses(oe,sc); // (e.g., where the argument is coerced to the length of the parameter instead, see `coerceArguments`)
 			if(separate){
 				tpl.e=originals;
 				tpl.type=originalType;
