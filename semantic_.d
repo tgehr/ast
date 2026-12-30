@@ -2077,7 +2077,7 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 	return r;
 }
 static if(language==silq)
-bool mentionedAfter(Declaration decl,Scope sc,bool redefined){ // (whether the code that can run after the start of the update under analysis mentions `decl`, other than as a variable that a definition defines, before a definition of its name: an over-approximation of its later uses, which the analysis has not seen yet, see `decayTypeMentions`; `redefined`: also by a definition of its name, which redefines it, as the decay does not consume it)
+bool mentionedAfter(Declaration decl,Scope sc,bool redefined,Expression through=null){ // (`through`: a statement after which the scan goes on also if it does not continue, as the analysis checks the code after it; whether the code that can run after the start of the update under analysis mentions `decl`, other than as a variable that a definition defines, before a definition of its name: an over-approximation of its later uses, which the analysis has not seen yet, see `decayTypeMentions`; `redefined`: also by a definition of its name, which redefines it, as the decay does not consume it)
 	auto ids=only(decl.name.id,decl.getId); // (the later statements are not analyzed yet, and the declaration may be renamed)
 	bool named(Identifier y){ return ids.canFind(y.id)||y.meaning&&y.meaning.name&&ids.canFind(y.meaning.name.id); }
 	void collect(Expression lhs,ref SetX!Identifier defined){
@@ -2127,7 +2127,7 @@ bool mentionedAfter(Declaration decl,Scope sc,bool redefined){ // (whether the c
 			if(ce.blscope_||!ce.s.length) break;
 			u=ce.s[0];
 		}
-		if(definitelyReturns(e)||isFalseAssert(u)||!redefined&&defines(u)) return -1;
+		if((definitelyReturns(e)||isFalseAssert(u))&&e !is through||!redefined&&defines(u)) return -1;
 		return 0;
 	}
 	bool nextIteration(Expression loop,bool fromReset){ // (whether the rest of the iteration of the loop and the next one mention `decl`, before they define its name again at the top level or do not continue, as the later iterations mention their own variables of that name, e.g., `y` for `y:=dup(x)` in the body)
@@ -2461,12 +2461,13 @@ Expression statementSemanticImpl(IteExp ite,Scope sc,ref StmFlags flags,bool res
 	foreach(branch;only(ite.then,ite.othw)) branch.blscope_.returnsOnSomePath=containsReturn(branch);
 	if(continued) (continued is ite.then?ite.othw:ite.then).blscope_.returningBeforeContinuation=true;
 	static if(language==silq){
-		foreach(b;only(ite.then,ite.othw)) b.blscope_.abortsOnEveryPath=b.blscope_.returnsBeforeContinuation=false; // (of an earlier analysis)
+		foreach(b;only(ite.then,ite.othw)) b.blscope_.abortsOnEveryPath=b.blscope_.abortsInLoop=b.blscope_.returnsBeforeContinuation=false; // (of an earlier analysis)
 		if(continued&&!quantumControl&&!sc.quantumControlled) (continued is ite.then?ite.othw:ite.then).blscope_.returnsBeforeContinuation=true; // (not under quantum control, where the code generator merges the paths that return with the others)
 		if(!continued&&!quantumControl&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks()) foreach(i,b;[ite.then,ite.othw]){ // (as below, before the analysis of the branches, for a branch that aborts by `assert(false)` on every path, see `BlockScope.abortsOnEveryPath`; also under quantum control, without returns, see `Scope.passesThrough`; also where the other branch returns or aborts on every path as well, so that no path reaches the code after the conditional: its consumptions do not change the dependencies in the other branch either)
 			auto o=i?ite.then:ite.othw;
 			if(containsReturn(b)||!returnsOnEveryPath(b,true)||containsReturn(o)&&(insideLoopBody(sc)||sc.quantumControlled)) continue;
 			b.blscope_.abortsOnEveryPath=true;
+			b.blscope_.abortsInLoop=insideLoopBody(sc);
 			break;
 		}
 	}
@@ -2825,7 +2826,20 @@ private SetX!Id changedVariables(Expression e,Scope sc,bool restored=false){ // 
 	return r;
 }
 static if(language==silq)
-private SetX!Id changedBy(WithExp we,Scope sc){ // (the inverse writes changes in the body back, e.g., to `x` for `with { t:=x[1]; } do { t:=X(t); }`, or to `a` for `with { a+=b; } do { b+=1; }`)
+private void addConsumed(Expression s,ref SetX!Id names){ // (the variables that the statement moves or forgets, e.g., `m` for `a:=move(m);`)
+	void add(Expression e){ walkIdentifiers(e,(Identifier id){ names.insert(id.id); }); }
+	foreach(x;s.subexpressions){
+		if(auto fe=cast(ForgetExp)x) add(fe.var);
+		else if(auto ce=cast(CallExp)x){ if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") add(ce.arg); }
+		else if(cast(LambdaExp)x||cast(FunctionDef)x){ // (a moved capture)
+			bool moves=false;
+			walkIdentifiers(x,(Identifier id){ if(id.id==Id.s!"move") moves=true; });
+			if(moves) add(x);
+		}
+	}
+}
+static if(language==silq)
+private SetX!Id changedBy(WithExp we,Scope sc,bool arguments=false){ // (`arguments`: also the arguments of the calls and operators whose results the inverse consumes, e.g., `x` for `with { t:=X(x[1]); } do { t:=X(t); }`) (the inverse writes changes in the body back, e.g., to `x` for `with { t:=x[1]; } do { t:=X(t); }`, or to `a` for `with { a+=b; } do { b+=1; }`)
 	import ast.looplowering:visitStmSkip;
 	auto r=changedVariables(we.bdy,sc);
 	for(bool again=true;again;){
@@ -2835,14 +2849,26 @@ private SetX!Id changedBy(WithExp we,Scope sc){ // (the inverse writes changes i
 			walkIdentifiers(s,(Identifier id){ if(id.id in r) mentions=true; });
 			if(!mentions) continue;
 			auto writes=changedVariables(s,sc,true);
-			visitStmSkip(s,(Expression x){ if(auto de=cast(DefineExp)x) changeTargets(de.e2,(Id n){ writes.insert(n); }); return true; });
+			void operands(Expression e){ // (not the indices)
+				if(auto idx=cast(IndexExp)e) return operands(idx.e);
+				if(auto sl=cast(SliceExp)e) return operands(sl.e);
+				if(cast(Identifier)e||cast(LambdaExp)e||cast(LetExp)e) walkIdentifiers(e,(Identifier id){ writes.insert(id.id); });
+				else foreach(c;e.components) operands(c);
+			}
+			visitStmSkip(s,(Expression x){
+				if(auto de=cast(DefineExp)x){
+					if(arguments) operands(de.e2);
+					else changeTargets(de.e2,(Id n){ writes.insert(n); });
+				}
+				return true;
+			});
 			foreach(n;writes) if(n !in r){ r.insert(n); again=true; }
 		}
 	}
 	return r;
 }
 static if(language==silq)
-private void copyChangedVariables(WithExp with_,Scope sc){ // (the transformation and the body use copies of the classical variables from outside that the transformation changes, e.g., `with { n':=dup(n); while n'<3 { n'+=1; } } do { f(n'); }` for `with { while n<3 { n+=1; } } do { f(n); }`: the inverse need not undo the changes, and the variables keep their versions, e.g., for the merge after `if q { with { n+=1; } do { … } }`; not if the statement changes their values)
+private size_t copyChangedVariables(WithExp with_,Scope sc){ // (returns the number of copies at the start of the transformation) (the transformation and the body use copies of the classical variables from outside that the transformation changes, e.g., `with { n':=dup(n); while n'<3 { n'+=1; } } do { f(n'); }` for `with { while n<3 { n+=1; } } do { f(n); }`: the inverse need not undo the changes, and the variables keep their versions, e.g., for the merge after `if q { with { n+=1; } do { … } }`; not if the statement changes their values)
 	import ast.looplowering:visitStmSkip;
 	bool erroneous(){ // (an undefined variable, e.g., `tqx` for `x:=tqx(x);`: the erroneous version that the definition gives the variable from outside replaces the other one for the rest of the statement, see `declareVariable`)
 		SetX!Id bound=changedVariables(with_.trans,sc,true);
@@ -2867,22 +2893,34 @@ private void copyChangedVariables(WithExp with_,Scope sc){ // (the transformatio
 		auto type=typeForDecl(decl);
 		if(type&&type.isClassical()) outer~=n;
 	}
-	if(!outer.length||erroneous()) return;
+	if(!outer.length||erroneous()) return 0;
 	auto written=changedBy(with_,sc);
-	if(outer.any!(n=>n in written)) return;
+	if(outer.any!(n=>n in written)) return 0;
 	SetX!Id mentioned;
 	foreach(b;[with_.trans,with_.bdy]) walkIdentifiers(b,(Identifier id){ mentioned.insert(id.id); });
 	MapSX!(Id,Id) renames;
-	Expression[] copies;
-	foreach(n;outer.sort!((a,b)=>a.str<b.str)){
+	void rename(Expression e){ walkIdentifiers(e,(Identifier id){ if(auto p=renames.getPtr(id.id)) id.id=*p; },true); }
+	Expression copy(Id n){
 		auto name=n;
 		do name=name.apos; while(name in mentioned||!sc.canInsert(name));
 		renames[n]=name;
 		sc.copyNames~=q(name.str,n.str);
-		copies~=mk!DefineExp(loc,mk!Identifier(loc,name),mk!CallExp(loc,getDup(loc,sc),mk!Identifier(loc,n),false,false));
+		return mk!DefineExp(loc,mk!Identifier(loc,name),mk!CallExp(loc,getDup(loc,sc),mk!Identifier(loc,n),false,false));
 	}
-	foreach(b;[with_.trans,with_.bdy]) walkIdentifiers(b,(Identifier id){ if(auto p=renames.getPtr(id.id)) id.id=*p; },true);
-	with_.trans.s=copies~with_.trans.s;
+	outer.sort!((a,b)=>a.str<b.str);
+	Expression[] statements; // (each copy before the first statement that changes the variable: the statements before it use the variable from outside, whose components they can borrow, e.g., `t:=x[0];` in `with { t:=x[0]; x':=dup(x); x'[1]+=t; } do { … }`)
+	size_t leading=0;
+	foreach(i,s;with_.trans.s){
+		auto changed=changedVariables(s,sc,true);
+		static if(language==silq) addConsumed(s,changed);
+		foreach(n;outer) if(n in changed&&n !in renames) statements~=copy(n);
+		if(!i) leading=statements.length;
+		rename(s);
+		statements~=s;
+	}
+	rename(with_.bdy);
+	with_.trans.s=statements;
+	return leading;
 }
 static if(language==silq)
 Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool resetConst=true){
@@ -2918,13 +2956,13 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			setDefLhsByRef(idx);
 		}
 	}
-	static if(language==silq) if(!with_.isIndices&&!with_.trans.blscope_&&!with_.itrans) copyChangedVariables(with_,sc);
+	static if(language==silq) auto leadingCopies=!with_.isIndices&&!with_.trans.blscope_&&!with_.itrans?copyChangedVariables(with_,sc):0;
 	CompoundExp[] prologues,epilogues;
 	bool haveWithTransReplacements=false;
 	static if(language==silq){
 		Expression[] unsupported;
 		bool restructured=false;
-		haveWithTransReplacements=prepareWithTransReplacements(with_,sc,flags,prologues,epilogues,unsupported,restructured);
+		haveWithTransReplacements=prepareWithTransReplacements(with_,leadingCopies,sc,flags,prologues,epilogues,unsupported,restructured);
 		if(restructured){
 			assert(!haveWithTransReplacements);
 			return statementSemanticImpl(with_,sc,flags,resetConst);
@@ -3080,10 +3118,11 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		enum unchecked=false,noImplicitDup=true;
 		static if(language==silq) resolveForgets(with_.trans); // (the inverse recomputes the quantum variables that the transformation forgets)
 		auto nerrorsReversal=sc.handler.errorsHere;
+		bool unknownInverse=false; // (after an error in the body)
 		static if(language==silq){
 			Id[] classicalLocals;
 			foreach(local;transLocals) if(auto d=transLocal(local,sc)) if(auto type=typeForDecl(d)) if(type.isClassical()) classicalLocals~=local[0];
-			with_.itrans=new CompoundExp(reverseTransformation(with_,sc,unchecked,noImplicitDup,(Id n)=>!!(n in outerNames),classicalLocals));
+			with_.itrans=new CompoundExp(reverseTransformation(with_,sc,unchecked,noImplicitDup,(Id n)=>!!(n in outerNames),classicalLocals,unknownInverse));
 		}
 		else with_.itrans=new CompoundExp(reverseStatements(with_.trans.s,[],sc,unchecked,noImplicitDup)); // TODO: fix (this is incomplete)
 		with_.itrans.loc=with_.trans.loc;
@@ -3092,7 +3131,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		});
 		static if(language==silq){ sc.withTransInverse=true; scope(exit) sc.withTransInverse=false; }
 		auto nerrors=sc.handler.errorsHere;
-		bool reversalFailed=nerrors!=nerrorsReversal; // (the statements that it cannot reverse are erroneous copies, whose analysis would report follow-up errors, e.g., for the temporaries of a component replacement in a branch: it is analyzed without reporting them)
+		bool reversalFailed=nerrors!=nerrorsReversal||unknownInverse; // (the statements that it cannot reverse are erroneous copies, whose analysis would report follow-up errors, e.g., for the temporaries of a component replacement in a branch: it is analyzed without reporting them)
 		{
 			if(reversalFailed) sc.handler.suppress++;
 			scope(exit) if(reversalFailed) sc.handler.suppress--;
@@ -3152,6 +3191,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 	with_.setSemCompleted();
 	static if(language==silq)
 	if(haveWithTransReplacements){
+		if(with_.isSemError()) abandonWithTransReplacements(sc,prologues);
 		sc.resetLocalComponentReplacements();
 		if(!with_.isSemError())
 			foreach_reverse(prologue;prologues) // (as before the inverse of a `with` statement that a replacement is lowered to, see `isIndices`: e.g., the version of the aggregate that the body accesses keeps its type)
@@ -3255,7 +3295,100 @@ private void loopVariableFact(DefineExp de,Scope sc){ // (in the function of a `
 		vd.knownValue=null; // (the variable has no known value, as the variable of the loop in the analysis of the loop, see `forRangeFacts`: the facts mention the variable, e.g., `i=4` for `i:!𝔹` in `for i in 0..1`, whose class gives it the value of `4 coerce !𝔹`, see `FactClasses.representative`, and not the coercion of the parameter that defines it, which is not a value of the type of the parameter, see `unwrapValue`)
 	}
 }
+static if(language==silq)
+private Expression evaluatedFirst(ABinaryExp stm,Scope sc,ref StmFlags flags){ // (an assignment to or an update of components of classical aggregates whose value or indices read these aggregates in other ways than by the components of the value: with temporaries for these reads, as the statement replaces the components, e.g., `t:=sum(x); x[0]+=t;` for `x[0]+=sum(x);` and `i:=x[0]; x[i]=1;` for `x[x[0]]=1;`; otherwise `null`)
+	if(!sc.allowsLinear) return null;
+	SetX!Id roots; // (the names of the aggregates)
+	void collect(Expression lhs){
+		if(auto tpl=cast(TupleExp)lhs){ foreach(x;tpl.e) collect(x); return; }
+		if(auto tae=cast(TypeAnnotationExp)lhs) return collect(tae.e);
+		if(!cast(IndexExp)lhs&&!cast(SliceExp)lhs) return;
+		auto id=getIdFromComponent(lhs);
+		if(!id||id.id in roots) return;
+		auto decl=sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null);
+		auto type=decl&&!cast(DeadDecl)decl&&!decl.isSemError()?typeForDecl(decl):null;
+		if(type&&type.isClassical()) roots.insert(id.id);
+	}
+	collect(stm.e1);
+	if(!roots.length) return null;
+	bool reads(Expression e,bool components){ // (whether `e` reads one of the aggregates, not only its length; `components`: not only its components either, at indices that do not read them)
+		if(auto id=cast(Identifier)e) return id.id in roots;
+		if(auto fe=cast(FieldExp)e) if(fe.f.name=="length"&&cast(Identifier)fe.e) return false;
+		if(components&&(cast(IndexExp)e||cast(SliceExp)e)){
+			auto idx=cast(IndexExp)e;
+			auto sl=cast(SliceExp)e;
+			auto base=idx?idx.e:sl.e;
+			if(!cast(Identifier)base&&reads(base,true)) return true;
+			return idx?reads(idx.a,false):reads(sl.l,false)||reads(sl.r,false);
+		}
+		if(auto le=cast(LambdaExp)e) return le.fd.freeIdentifiers.any!(id=>id.id in roots);
+		foreach(c;e.components) if(reads(c,components)) return true;
+		return false;
+	}
+	static bool calls(Expression e){
+		if(cast(CallExp)e) return true;
+		foreach(c;e.components) if(calls(c)) return true;
+		return false;
+	}
+	bool needsFirst(Expression lhs){
+		if(auto tpl=cast(TupleExp)lhs) return tpl.e.any!needsFirst;
+		if(auto tae=cast(TypeAnnotationExp)lhs) return needsFirst(tae.e);
+		if(auto idx=cast(IndexExp)lhs) return reads(idx.a,false)||needsFirst(idx.e);
+		if(auto sl=cast(SliceExp)lhs) return reads(sl.l,false)||reads(sl.r,false)||needsFirst(sl.e);
+		return false;
+	}
+	bool isAssignment=!!cast(AssignExp)stm;
+	bool inTrial=!!sc.getWithTransConsumption(); // (which does not evaluate the components first that may be the replaced one, see `canHoistAliasedConstReads`)
+	bool value=isAssignment?cast(Identifier)stm.e2&&reads(stm.e2,true):!cast(AndThenAssignExp)stm&&!cast(OrElseAssignExp)stm&&reads(stm.e2,!inTrial); // (the values of the other assignments are evaluated first anyway, see `assignExpSemantic`)
+	bool index=needsFirst(stm.e1);
+	if(!value&&!index) return null;
+	Expression[] definitions;
+	Id[] temporaries;
+	Expression first(Expression e){
+		auto tmp=temporaryIdentifier(e.loc);
+		temporaries~=tmp.id;
+		if(cast(IndexExp)e||cast(SliceExp)e) e=mk!CallExp(e.loc,getDup(e.loc,sc),e,false,false); // (which the transformation of a `with` statement would borrow otherwise)
+		auto de=mk!DefineExp(e.loc,tmp,e);
+		definitions~=de;
+		return tmp.copy();
+	}
+	void indices(Expression lhs){ // (also those with calls, before the value of an update or after that of an assignment, as without the temporaries)
+		if(auto tpl=cast(TupleExp)lhs){ foreach(x;tpl.e) indices(x); return; }
+		if(auto tae=cast(TypeAnnotationExp)lhs) return indices(tae.e);
+		if(auto idx=cast(IndexExp)lhs){
+			indices(idx.e);
+			if(reads(idx.a,false)||calls(idx.a)) idx.a=first(idx.a);
+		}else if(auto sl=cast(SliceExp)lhs){
+			indices(sl.e);
+			if(reads(sl.l,false)||calls(sl.l)) sl.l=first(sl.l);
+			if(reads(sl.r,false)||calls(sl.r)) sl.r=first(sl.r);
+		}
+	}
+	auto lhs=stm.e1.copy(),rhs=stm.e2;
+	if(isAssignment&&(value||calls(rhs))) rhs=first(rhs);
+	indices(lhs);
+	if(!isAssignment&&value) rhs=first(rhs);
+	Expression copied=stm;
+	auto nstm=cast(ABinaryExp)copied.copy();
+	nstm.e1=lhs;
+	nstm.e2=rhs;
+	auto r=mk!CompoundExp(stm.loc,definitions~nstm);
+	foreach(ref x;r.s){
+		x=statementSemantic(x,sc,flags);
+		propErr(x,r);
+	}
+	r.type=unit;
+	if(!r.isSemError()) r.setSemCompleted();
+	else foreach(name;temporaries){ // (not reported as unconsumed, e.g., for a quantum value)
+		auto d=sc.peekSymtab(name,false);
+		if(!d||cast(DeadDecl)d) continue;
+		d.setSemForceError();
+		if(sc.rnsymtab.get(d.getId,null) is d) sc.symtabRemove(d);
+	}
+	return r;
+}
 Expression statementSemanticImpl(AAssignExp ae,Scope sc,ref StmFlags flags,bool resetConst=true){
+	static if(language==silq) if(auto r=evaluatedFirst(ae,sc,flags)) return r;
 	static if(language==silq) if(!cast(AssignExp)ae&&canHoistAliasedConstReads(sc)&&containsIndexLookup(ae.e1)&&containsIndexLookup(ae.e2))
 		return hoistingAliasedConstReads(ae,sc,flags,true,()=>assignSemantic(ae,sc,flags));
 	return assignSemantic(ae,sc,flags);
@@ -3296,6 +3429,7 @@ struct FixedPointIterState{
 	bool dummyAnalysisRan=false;
 	static if(language==silq) UnreachableCode unreachable=null; // (see `lowerLoop`)
 	SetX!Id loopChanged; // (see `BlockScope.loopChanged`)
+	static if(language==silq) SetX!Id loopRefreshed; // (see `BlockScope.loopRefreshed`)
 	static if(language==silq) SetX!Id liftedUnsliced; // (the lifted values that the loop carries or defines, where loop slicing does not lower it: the recursive function of the lowering returns them without their dependencies unless it is `qfree`, see `ast.looplowering.sliceLoop` and `ast.looplowering.lowerLoopImpl`)
 	static if(language==silq) Annotation[] annotationsBefore; // (see `inferredAnnotations`, at the start of the iteration)
 	static if(language==silq) bool annotationsWeakened=false; // (the iteration weakened an annotation that the analysis infers, of a loop that is lowered: it is not the last one, as the analysis of the copy of its body that the lowering makes would see the weaker annotation, while the iteration saw the earlier one, e.g., for a recursive call in a type, which is opened into a witness if the function is not `qfree`, see `witnessParts`, as the next iteration does)
@@ -3320,6 +3454,7 @@ struct FixedPointIterState{
 		static if(language==silq) loopScope.completesNoIteration=bdy&&definitelyReturns(bdy)&&!sc.quantumControlled&&!insideDoWhileBody(sc)&&sc.returnInBodyBlocks(); // (as `returningBeforeContinuation` after its analysis, see `finalizeLoopIteration`, e.g., for `while n>0 { y:=dup(o); x:=H(x); forget(y); assert(false); }` after `o:=dup(x);`, where the consumption of `x` made `o` unforgettable after the loop)
 		static if(language==silq) loopScope.returnsOnSomePath=loopScope.completesNoIteration&&containsReturn(bdy);
 		forgetScope.loopChanged=loopScope.loopChanged=loopChanged;
+		static if(language==silq) loopScope.loopRefreshed=loopRefreshed;
 		static if(language==silq) annotationsBefore=inferredAnnotations(sc);
 		return loopScope;
 	}
@@ -3343,15 +3478,26 @@ struct FixedPointIterState{
 	}
 }
 static if(language==silq)
-private void forgetBeforeReturningLoop(Expression loop,Scope sc){ // (the variables that neither a loop with returns nor the code after it mentions are forgotten at their last uses, not at the returns, as the loop can change what they depend on, e.g., `t` for `t:=!a; while k<3{ if k=n{ return a; } a:=H(a); k+=1; }`)
-	import ast.looplowering:containsReturn;
-	if(!containsReturn(loop)) return;
+private void forgetBeforeReturningLoop(Expression loop,Scope sc){ // (the variables that neither a loop with returns nor the code after it mentions are forgotten at their last uses, not at the returns, as the loop can change what they depend on, e.g., `t` for `t:=!a; while k<3{ if k=n{ return a; } a:=H(a); k+=1; }`; also for a loop with branches that abort, where `a:=H(a); assert(false);` can change it)
+	import ast.looplowering:containsReturn,containsAbort;
+	if(!containsReturn(loop)&&!containsAbort(loop)) return;
+	SetX!Declaration visited;
+	bool forgottenEarlier(Declaration d){ // (`d` depends on a variable that is forgotten before what it depends on changes, and is then forgotten there as well, e.g., `t2` for `t1:=!a; t2:=!t1; a:=X(a); if n=k{ for i in 0..2{ return a; } }`)
+		foreach(x;sc.getDependency(d).dependencies){
+			if(x in visited) continue;
+			visited.insert(x);
+			if(!sc.dependencyTracked(x)) continue;
+			if(sc.getDependency(x).isTop?!mentionedAfter(x,sc,false,loop):forgottenEarlier(x)) return true;
+		}
+		return false;
+	}
 	Declaration[] unused;
 	foreach(d;sc.rnsymtab.liveValues()){
 		if(!cast(VarDecl)d||!d.name||d.isSemError()||!d.scope_||d.scope_.getFunction() !is sc.getFunction()) continue;
 		auto type=typeForDecl(d);
 		if(!type||type.isClassical()||!sc.canSplit(d)||sc.isConst(d)||typeConstBlocked(d,sc)||!sc.dependencyTracked(d)||sc.getDependency(d).isTop) continue;
-		if(!mentionedAfter(d,sc,false)) unused~=d;
+		visited=SetX!Declaration.init;
+		if(!mentionedAfter(d,sc,false,loop)&&!forgottenEarlier(d)) unused~=d;
 	}
 	for(bool changed=true;changed;){ // (those that depend on others first)
 		changed=false;
@@ -3814,6 +3960,7 @@ bool lowersLoop(Expression loop,Scope sc){ // (`--remove-loops` lowers the loop 
 	if(auto fd=sc.getFunction()) if(fd.keepLoops||inReversalSource(fd)&&!ast.looplowering.containsReturn(loop)) return false;
 	for(auto s=sc;s;s=s.parentScope()) if(s.droppedCodeAnalysis) return false; // (code that the lowering drops, e.g., a loop with a quantum-controlled `return` at its end, which has no continuation there, see `unreachableSemantic`)
 	static if(language==silq) for(auto s=sc;s;s=s.parentScope()) if(s.copiedLengthAnalysis) return false; // (see `lengthWithoutUse`)
+	static if(language==silq) if(sc.getWithTransTrial()) return false; // (the trial finds the components that the transformation borrows by its statements, see `prepareWithTransReplacements`)
 	static if(language==silq){
 		bool inLet=false;
 		for(auto bs=cast(BlockScope)sc;bs&&!inLet;bs=cast(BlockScope)bs.parent) inLet=bs.isLetBody||!!bs.typeBoundary;
@@ -3886,6 +4033,7 @@ Expression statementSemanticImpl(ForExp fe,Scope sc,ref StmFlags flags,bool rese
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(fe,sc,flags);
 	state.loopChanged=loopChangedNames(fe.bdy);
+	static if(language==silq) state.loopRefreshed=loopRefreshedNames(fe.bdy);
 	int numTries=-1;
 	bool anyDeferredSpecificityCheck=false; // tracks across iterations
 	Declaration[] constForgets;
@@ -4038,6 +4186,7 @@ Expression statementSemanticImpl(WhileExp we,Scope sc,ref StmFlags flags,bool re
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(we,sc,flags);
 	state.loopChanged=loopChangedNames(we.bdy,we.cond);
+	static if(language==silq) state.loopRefreshed=loopRefreshedNames(we.bdy);
 	bool converged=false;
 	bool condSucceeded=false;
 	Expression ncond=null;
@@ -4177,6 +4326,7 @@ Expression statementSemanticImpl(RepeatExp re,Scope sc,ref StmFlags flags,bool r
 	CompoundExp bdy;
 	auto state=startFixedPointIteration(re,sc,flags);
 	state.loopChanged=loopChangedNames(re.bdy);
+	static if(language==silq) state.loopRefreshed=loopRefreshedNames(re.bdy);
 	int numTries=-1;
 	bool anyDeferredSpecificityCheck=false; // tracks across iterations
 	Declaration[] constForgets;
@@ -4225,6 +4375,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 	BlockScope lsc=null,xsc=null;
 	auto state=startFixedPointIteration(dw,sc,flags);
 	static if(language==silq) state.loopChanged=loopChangedNames(dw.bdy,dw.cond,dw.reset);
+	static if(language==silq) state.loopRefreshed=loopRefreshedNames(dw.bdy,dw.reset);
 	bool converged=false;
 	int numTries=-1;
 	bool anyDeferredSpecificityCheck=false; // tracks across iterations
@@ -4396,7 +4547,7 @@ Expression statementSemanticImpl(DoWhileExp dw,Scope sc,ref StmFlags flags,bool 
 	if(xsc) foreach(_,d;xsc.rnsymtab) // (the versions at the exit are only forgotten after the loop, the versions before it can still be forgotten before it, e.g., when the analysis of an enclosing loop continues without them)
 		if(d.scope_ is xsc) if(auto lu=xsc.lastUses.get(d,true)) lu.pinHere();
 	if(xsc&&sc.mergeLoopExit(xsc)) dw.setSemError();
-	static if(language==silq) auto exitFacts=xsc&&dw.cond.isSemCompleted()&&!loopContainsReturn(dw)?LoopExitFacts.make(rebasedFacts(conditionFacts(dw.cond,false,true).filter!(f=>f.sides[].all!(side=>side.freeIdentifiers.all!(id=>!id.meaning||!id.meaning.scope_||!id.meaning.scope_.isNestedIn(lsc)||lsc.splitVars.any!(h=>h.getId==id.meaning.getId)))).array,sc,(Declaration d)=>true),sc):LoopExitFacts.init; // (of the condition at the end of the body, whose versions have the values at the exit, with the versions after the loop; only about variables from outside of the loop, declared outside of its body or split into it: its lowering does not keep the others after the loop; not after a loop that returns, see `statementSemanticImpl(WhileExp)`)
+	static if(language==silq) auto exitFacts=xsc&&dw.cond.isSemCompleted()&&!loopContainsReturn(dw)?LoopExitFacts.make(rebasedFacts(conditionFacts(dw.cond,false,true).filter!(f=>f.sides[].all!(side=>side.freeIdentifiers.all!(id=>!id.meaning||!id.meaning.scope_||!id.meaning.scope_.isNestedIn(lsc)||lsc.splitVars.any!(h=>h.getId==id.meaning.getId)))).array,sc,(Declaration d)=>true)~definedAtExit(xsc,lsc,sc),sc):LoopExitFacts.init; // (of the condition at the end of the body, whose versions have the values at the exit, with the versions after the loop; only about variables from outside of the loop, declared outside of its body or split into it: its lowering does not keep the others after the loop; not after a loop that returns, see `statementSemanticImpl(WhileExp)`)
 	dw.exitScope=xsc;
 	if(xsc) xsc.forgottenVarsOnEntry=xsc.forgottenVarsOnEntry.filter!(d=>!exitDrops.canFind(d)).array; // (already forgotten in the body)
 	if(xsc) foreach(d;xsc.mergedVars){ // (variables defined in the loop are forgotten after it unless used later)
@@ -4839,18 +4990,24 @@ private bool refreshDefinition(Declaration source,Scope sc,ReturnExp earlyReturn
 	return true;
 }
 private bool postponeMore(FunctionDef fd){ // (whether `--remove-loops` has rewritten the loops with returns of `fd`, and can still rewrite them in another way when `fd` is analyzed again, see `ast.looplowering.erpPostponing`)
-	import ast.looplowering:erpPostponing,hasReturningLoop;
-	if(fd.erpStage!=2||!fd.erpOrigBody_) return false;
+	import ast.looplowering:erpPostponing,hasReturningLoop,hasAbortingLoop,startsPostponing;
 	auto key=fd.loc.rep.ptr;
+	if(startsPostponing(fd)){
+		erpPostponing[key]=1;
+		return true;
+	}
+	if(fd.erpStage!=2||!fd.erpOrigBody_) return false;
 	auto attempt=key?erpPostponing.get(key,0):2;
-	if(attempt>1||!hasReturningLoop(fd.erpOrigBody_)) return false;
+	if(attempt>1||!hasReturningLoop(fd.erpOrigBody_)&&!hasAbortingLoop(fd.erpOrigBody_)) return false;
 	erpPostponing[key]=attempt+1;
 	return true;
 }
 void postponeReturns(Scope sc){ // (an error in a function whose loops with returns `--remove-loops` has rewritten, while the analysis before that had none: the function is analyzed again, with returns that run after the loops, see `postponeMore`; the errors of the current statement are then suppressed)
 	if(refreshPending||sc.handler.suppress) return;
 	auto fd=sc.getFunction();
-	while(fd&&fd.erpStage!=2) fd=fd.scope_?fd.scope_.getFunction():null; // (e.g., for the function of a lowered loop)
+	import ast.looplowering:startsPostponing;
+	bool candidate(FunctionDef fd){ return fd.erpStage==2||fd.errorsBeforeAnalysis>=0&&sc.handler.errorsHere==fd.errorsBeforeAnalysis&&startsPostponing(fd); }
+	while(fd&&!candidate(fd)) fd=fd.scope_?fd.scope_.getFunction():null; // (e.g., for the function of a lowered loop)
 	if(!fd||fd.errorsBeforeAnalysis<0||sc.handler.errorsHere!=fd.errorsBeforeAnalysis||!postponeMore(fd)) return;
 	refreshPending=fd;
 	sc.handler.suppress++;
@@ -6857,7 +7014,18 @@ bool factMentions(Fact f,ref SetX!Id names){ // (one of the variables of `names`
 	foreach(side;f.sides) foreach(id;side.freeIdentifiers) if((id.meaning&&id.meaning.name?id.meaning.name.id:id.id) in names) return true;
 	return false;
 }
-SetX!Id loopChangedNames(Expression[] parts...){ // (the names of the variables that the parts of a loop may change, see `BlockScope.loopChanged`: that they define, assign, forget or move, not, e.g., those that the types of the definitions mention, e.g., `m` for `w:!𝔹^m:=x`)
+static if(language==silq)
+private SetX!Id loopRefreshedNames(Expression[] parts...){ // (those of `loopChangedNames` whose variables the loop only computes again with the same values, see `ComponentRefresh`)
+	SetX!Id r;
+	if(!refreshes.length) return r;
+	foreach(e;parts) if(e) visitStm(e,(Expression x){ if(auto fe=cast(ForgetExp)x) if(fe.refresh) r.insert(fe.refresh.name); });
+	if(!r.length) return r;
+	auto changed=changedNames!false(parts);
+	foreach(n;r.dup) if(n in changed) r.remove(n);
+	return r;
+}
+SetX!Id loopChangedNames(Expression[] parts...){ return changedNames!true(parts); }
+private SetX!Id changedNames(bool refreshes)(Expression[] parts){ // (the names of the variables that the parts of a loop may change, see `BlockScope.loopChanged`: that they define, assign, forget or move, not, e.g., those that the types of the definitions mention, e.g., `m` for `w:!𝔹^m:=x`)
 	SetX!Id r;
 	void target(Expression x){
 		if(auto id=cast(Identifier)x) r.insert(id.meaning&&id.meaning.name?id.meaning.name.id:id.id);
@@ -6872,8 +7040,10 @@ SetX!Id loopChangedNames(Expression[] parts...){ // (the names of the variables 
 		else foreach(c;x.components) target(c); // (conservatively)
 	}
 	foreach(e;parts) if(e) visitStm(e,(Expression x){
-		if(auto fe=cast(ForgetExp)x) target(fe.var);
-		else if(auto ae=cast(AAssignExp)x) target(ae.e1);
+		if(auto fe=cast(ForgetExp)x){
+			static if(language==silq&&!refreshes) if(fe.refresh) return;
+			target(fe.var);
+		}else if(auto ae=cast(AAssignExp)x) target(ae.e1);
 		else if(auto de=cast(DefineExp)x) target(de.e1);
 		else if(auto ce=cast(CallExp)x){ if(auto f=cast(Identifier)ce.e) if(f.id==Id.s!"move") target(ce.arg); }
 		else if(auto id=cast(Identifier)x){ if(id.moved) target(id); }
@@ -7026,6 +7196,20 @@ Fact[] rebasedFacts(Fact[] facts,Scope sc,scope bool delegate(Declaration) which
 		}
 		Expression[2] sides=[rebased(f.sides[0]),rebased(f.sides[1])];
 		r~=Fact(sides,f.equal,f.order,f.aliasOnly);
+	}
+	return r;
+}
+static if(language==silq)
+private Fact[] definedAtExit(BlockScope xsc,BlockScope lsc,Scope sc){ // (the known values of the classical integers that the last iteration of a `do`-`while` loop defines, in terms of variables that the loop does not change, e.g., `m=n` after `do{ m:=x.length; x:=g[m](x); }while c;` for `x:𝔹^n`; `xsc`: the scope of the exit, whose versions `sc` has merged, and `lsc`: of the body)
+	Fact[] r;
+	foreach(d;xsc.mergedVars){
+		auto m=d.mergedInto;
+		if(!m||m.isSemError()||cast(DeadDecl)d||cast(DeadDecl)m||!m.name||sc.rnsymtab.get(m.getId,null) !is m) continue;
+		auto value=knownValueOf(d);
+		if(!value||value.freeIdentifiers.any!(id=>!id.meaning||id.meaning.scope_&&id.meaning.scope_.isNestedIn(lsc))) continue;
+		auto use=factUse(m,m.loc,sc);
+		auto a=use&&hasKnownValueType(use)?factAtom(use,true):null,b=a?factAtom(sanitize(value,sc)):null;
+		if(b) r~=Fact([a,b],true);
 	}
 	return r;
 }
@@ -8295,6 +8479,16 @@ void abandonIndexReplacements(Scope sc,bool unknownValues){ // (error recovery: 
 	sc.resetLocalComponentReplacements();
 }
 
+void abandonWithTransReplacements(Scope sc,CompoundExp[] prologues){ // (error recovery: a `with` statement with an error does not write the components that its transformation borrows back: they and the aggregates are erroneous after it, and not reported as unconsumed, e.g., for `with { t:=q[0]; } do { with { u:=q[0]; } do { } }`)
+	abandonIndexReplacements(sc,true);
+	foreach(prologue;prologues) foreach(s;prologue.s) if(auto de=cast(DefineExp)s) if(auto id=cast(Identifier)unwrap(de.e1)){
+		auto d=sc.rnsymtab.get(id.meaning?id.meaning.getId:id.id,null);
+		if(!d||cast(DeadDecl)d) continue;
+		d.setSemForceError();
+		sc.symtabRemove(d);
+	}
+}
+
 void replacePromotedMeanings(Expression e,ref MapX!(Declaration,Declaration) replacements,Scope sc){
 	if(auto id=cast(Identifier)e){
 		if(!id.meaning) return; // (e.g., an unnested component replacement is analyzed when it is written back)
@@ -8578,7 +8772,7 @@ void blockConvertedAggregates(Scope sc,ConvertedAggregateBlock[] blocks){
 	foreach(block;blocks)
 		sc.blockConvertedAggregate(block.aggregate,block.convertedWrite,block.name);
 }
-bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref CompoundExp[] prologues,ref CompoundExp[] epilogues,ref Expression[] unsupported,ref bool restructured){
+bool prepareWithTransReplacements(WithExp with_,size_t leadingCopies,Scope sc,ref StmFlags flags,ref CompoundExp[] prologues,ref CompoundExp[] epilogues,ref Expression[] unsupported,ref bool restructured){
 	if(with_.isIndices||mayReturn(with_.trans)) return false; // (a `return` in the transformation is an error, and the trial analysis cannot undo what it does to the enclosing scopes, e.g., the forgets of their variables)
 	bool hasIndexExp=false;
 	foreach(e;with_.trans.subexpressions){
@@ -8637,6 +8831,7 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 	foreach(e;trans.subexpressions) trialSubexps~=e;
 	assert(origSubexps.length==trialSubexps.length);
 	auto trial=new WithTransTrial(sc);
+	trial.written=changedBy(with_,sc,true);
 	{ // mark the scope chain as belonging to the trial analysis (trial effects on scopes not belonging to the trial are rolled back)
 		foreach(s;chain) s.withTransTrial=trial;
 		scope(exit){
@@ -8731,11 +8926,18 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 			auto id=getIdFromComponent(idx);
 			if(id&&declaredInTrans(id.meaning)||indexIdentifiers(idx).any!(i=>declaredInTrans(i.meaning))) later.insert(crepl.name);
 		}
-		if(later.length){
+		while(later.length){
 			auto k=trans.s.countUntil!(s=>s.subexpressions.any!((e){
 				auto id=cast(Identifier)e;
 				return id&&id.id in later;
 			}));
+			if(k>0&&k==leadingCopies&&trans.s.length==with_.trans.s.length){ // (only the copies that `copyChangedVariables` made are declared before the statement, e.g., for `if x[0] { x[1]+=1; }`, which another `with` statement would copy again)
+				foreach(e;trans.s[k].subexpressions) if(auto id=cast(Identifier)e) if(id.id in later){
+					later.remove(id.id);
+					crepls=crepls.filter!(crepl=>crepl.name !is id.id).array;
+				}
+				continue;
+			}
 			if(k>0&&trans.s.length==with_.trans.s.length){ // split the transformation before the first statement borrowing such a component
 				// (`with{ A; B }do C` is equivalent to `with{ A }do{ with{ B }do C }`)
 				auto inner=new WithExp(new CompoundExp(with_.trans.s[k..$]),with_.bdy);
@@ -8749,6 +8951,7 @@ bool prepareWithTransReplacements(WithExp with_,Scope sc,ref StmFlags flags,ref 
 				return false;
 			}
 			crepls=crepls.filter!(crepl=>crepl.name !in later).array; // (declared within the same statement)
+			break;
 		}
 	}
 	static bool pathConverts(IndexExp idx){
@@ -15380,7 +15583,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 			Expression[] checks;
 			auto bid=access is idx?getIdFromIndex(idx):!imprecise&&cid&&!pathConverts(idx)&&throughSliceChecks(idx,checks,sc)?cid:null; // (through slices, the component that it accesses, see `componentThroughSlices`, after checking the bounds of the slices, see `buildIndexReplacements`)
 			if(auto id=bid)
-				if(id.meaning&&!idx.isSemError){
+				if(id.meaning&&!idx.isSemError&&!sc.getWithTransTrial().copiesComponents(id)){
 					if(access !is idx) sc.pushUp(dep,dependencyDecl(id,sc)); // (as for an index, above)
 					auto name=freshName();
 					wsc.nameIndex(access,name,access is idx?null:idx,checks);
@@ -15400,7 +15603,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 			sc.error("cannot move component that is not being replaced",idx.loc);
 			idx.setSemError();
 		}else if(dep.isTop&&(idx.isSemError()||idx.e.isSemError()||idx.a.isSemError())) idx.setSemForceError(); // (already an error)
-		else if(dep.isTop){
+		else if(dep.isTop&&!(idx.type&&idx.type.isClassical())){ // (a classical component is copied, as a classical variable, e.g., `n:=a[0];` for `a:!ℕ×𝔹`)
 			sc.error("cannot consume component of quantum aggregate",idx.loc);
 			if(auto id=getIdFromComponent(idx)) ComponentRegrouping.explainUnconsumed(id,idx.loc,sc);
 			if(!explainConsumedComponent(idx,discardedCall,sc))
@@ -15713,7 +15916,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 			Expression[] checks;
 			auto bid=access is sl?getIdFromComponent(sl):!imprecise&&!pathConverts(sl)&&throughSliceChecks(sl,checks,sc)?getIdFromComponent(access):null; // (through slices, the slice that it accesses, as for an index)
 			if(auto id=bid)
-				if(id.meaning&&!sl.isSemError&&!pathConverts(sl.e)){
+				if(id.meaning&&!sl.isSemError&&!pathConverts(sl.e)&&!sc.getWithTransTrial().copiesComponents(id)){
 					auto name=freshName();
 					wsc.nameIndex(access,name,access is sl?null:sl,checks);
 					if(auto trial=sc.getWithTransTrial()) trial.borrow(name,sc,wsc,!dep.isTop);
@@ -15732,7 +15935,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 			sc.error("cannot move slice of aggregate",sl.loc);
 			sl.setSemError();
 		}else if(dep.isTop&&(sl.isSemError()||sl.e.isSemError()||sl.l.isSemError()||sl.r.isSemError())) sl.setSemForceError(); // (as for an index)
-		else if(dep.isTop){
+		else if(dep.isTop&&!(sl.type&&sl.type.isClassical())){ // (as for an index)
 			sc.error("cannot consume components of quantum aggregate",sl.loc);
 			if(auto id=getIdFromComponent(sl)) ComponentRegrouping.explainUnconsumed(id,sl.loc,sc);
 			sc.note(format("did you mean to write `dup(%s)`?",imported!"ast.callfailure".stripParens(sl.loc).rep),sl.loc);
@@ -17550,6 +17753,9 @@ void resetFunction(FunctionDef fd,FunctionDef cause)in{
 	fd.deferredSpecificityCheck=false; // reset for re-analysis
 	foreach(p;fd.params){
 		p.splitInto=[];
+		p.earlyForgotten=null;
+		p.forgottenBeforeEarlyReturn=null;
+		static if(language==silq) p.outOfScopeCause=null;
 		assert(p.scope_ is fd.fscope_);
 		p.scope_=null;
 		newfscope_.insert(p);
@@ -17783,6 +17989,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 		scope(exit) if(separate) state.resume();
 	}
 	static if(language==silq) for(;;){
+		auto erroneousParameters=fd.params.map!(p=>p.isSemError()).array;
 		auto errorsBefore=fd.errorsBeforeAnalysis;
 		scope(exit) fd.errorsBeforeAnalysis=errorsBefore;
 		try{
@@ -17798,6 +18005,7 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 			}
 			fd.errorsBeforeBody=-1;
 			fd.sstate=SemState.started; // (the end of the analysis can have marked it as erroneous)
+			foreach(i,p;fd.params) if(p.isSemError()&&!erroneousParameters[i]) p.sstate=SemState.completed; // (by an error that was not reported, e.g., that it is not consumed)
 			resetFunction(fd,fd);
 		}
 	}else return functionDefSemanticImpl(fd,sc);

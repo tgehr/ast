@@ -5395,6 +5395,12 @@ class WithTransTrial{ // silq: token identifying one activation of the trial ana
 	SetX!Id liftedComponents; // replacement candidates for consumed components of lifted aggregates (which could be duplicated)
 	SetX!Id rereadComponents; // replacement candidates whose component is read again in the transformation
 	SetX!Id loopComponents; // replacement candidates that a loop of the transformation consumes
+	SetX!Id written; // the variables that the inverse may change (see `ast.semantic_.changedBy`)
+	bool copiesComponents(Identifier aggregate){ // (the components of a classical aggregate that the inverse would only write back unchanged are copied, not replaced, so that the body can read the aggregate, e.g., in `with { t:=x[0]; } do { y:=(x,t); }`)
+		import ast.semantic_:typeForDecl;
+		auto type=typeForDecl(aggregate.meaning);
+		return type&&type.isClassical()&&!(aggregate.meaning.name&&aggregate.meaning.name.id in written);
+	}
 	void borrow(Id name,Scope sc,Scope outer,bool lifted){ // a new replacement candidate that the transformation consumes in `sc` (`outer`: the scope of the `with` statement)
 		if(lifted) liftedComponents.insert(name);
 		for(auto s=sc;s&&s !is outer;s=s.parentScope())
@@ -6097,7 +6103,8 @@ class BlockScope: NestedScope{
 	bool returningConditional=false; // (in a loop body, a branch of the conditional returns on some path, and the code after the conditional does not continue the other branch: a `return` does not end the branch, see `dropsClassicalAtReturn`)
 	bool loweredReturns=false; // (`returningConditional`, but not in the body of a `do`-`while` loop: `--remove-loops` lowers the returns to assignments of the result, of a flag and of dummy values for what they consume, so that the branches reach the merge, see `erpLoopExplicit`)
 	bool returnsOnSomePath=false; // (no eager merges, see `eagerIds` in `Scope.merge`)
-	@property bool leavesByReturn(){ return (isBranch&&returnsBeforeContinuation||completesNoIteration)&&returnsOnSomePath; } // (also a loop body; it never reaches its end, and returns on some path, as decided before its analysis: in a loop, its consumptions do not come before the later iterations nor the code after the loop; not for a branch that only aborts, as `--remove-loops` keeps it in the function of the loop, see `ast.looplowering.erpCanPostpone`)
+	@property bool leavesByReturn(){ return (isBranch&&returnsBeforeContinuation||completesNoIteration)&&returnsOnSomePath||abortsInLoop; } // (also a loop body; it never reaches its end, and returns on some path, or aborts in a loop, as decided before its analysis: in a loop, its consumptions do not come before the later iterations nor the code after the loop)
+	bool abortsInLoop=false; // (`abortsOnEveryPath` for a branch in a loop body)
 	bool abortsOnEveryPath=false; // (by `assert(false)`, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`, or under quantum control, where the code generator does not split what only it consumes, see `Scope.passesThrough`: its consumptions of variables from outside do not change the dependencies in the other branch, as at its abort, see `splitForDivergingSibling`)
 	bool returnsBeforeContinuation=false; // (on every path, under classical control, decided before its analysis, where the code after the conditional continues the other branch, see `ast.semantic_.statementSemanticImpl(IteExp)`: as for `abortsOnEveryPath`, its consumptions of variables from outside do not change the dependencies in the other branch)
 	bool completesNoIteration=false; // (a loop body that aborts or returns on every path, decided before its analysis, not of a `do`-`while` loop, see `ast.semantic_.FixedPointIterState.makeScopes`: the loop runs it at most once, as the conditional for the first iteration that `--remove-loops` lowers it to; as for `abortsOnEveryPath`, its consumptions of variables from outside do not change the dependencies for the code after the loop, which only runs where the loop does not run its body, and a return in it forgets the variables from outside on entry of the body, as in a branch, see `LastUse.forgettableAtSplit`)
@@ -6108,6 +6115,7 @@ class BlockScope: NestedScope{
 	Fact[] facts; // (established for the code of this scope from where they are added on: by the condition of a branch or of the body of a `while` loop, by `assert`, or by the condition of a conditional in this scope whose other branch diverges, see `ast.semantic_.conditionFacts`; the types of the expressions analyzed in a scope where facts are visible have their uses of the variables that those facts relate at that scope, see `ast.semantic_.rescope`, and comparisons of types replace those variables by the representatives of their classes and compare the other values that the facts equate through their classes, see `ast.semantic_.factSubstitution`; where paths join, the types do not keep such uses, see `ast.semantic_.sanitize`)
 	Object factClasses; // (the classes of the facts that the last comparison at this scope used, for the next ones with the same facts, see `ast.semantic_.factClasses`)
 	SetX!Id loopChanged; // (of the body of a loop and of its entry scope: the names of the variables that the loop may change, see `ast.semantic_.loopChangedNames`, whose facts from outside of the loop do not hold in it, as its body sees the versions that it changes as those from before the loop, see `visibleFacts`)
+	static if(language==silq) SetX!Id loopRefreshed; // (of the body of a loop: those of `loopChanged` whose variables the loop only computes again with the same values, see `ast.expression.ComponentRefresh`)
 	bool loopFinalPass=false;
 	bool speculative=false,cutShort=false;
 	bool skipsNeverTaken=false,skippedNeverTaken=false,dropsNeverTaken=false; // (an iteration of the analysis of a loop body that can skip, or has skipped, branches that cannot run in it, see `ast.semantic_.skipNeverTaken`; one after those that analyze all branches, see `ast.semantic_.LoopIterations`)

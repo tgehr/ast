@@ -1303,9 +1303,10 @@ final class LastUse{
 		}
 		return true;
 	}
-	bool isLastSplitSibling(){
+	bool isLastSplitSibling(ReturnExp earlyReturn=null){
 		auto nsc=cast(NestedScope)scope_;
 		assert(!!nsc);
+		if(earlyReturn&&leavingBody(scope_)) return false; // (the code after a loop that surely runs once and returns still has the variable, e.g., `t` for `t:=!a; repeat 3{ return a; } b⊕=t;`, as it has `a`)
 		auto siblings=nsc.getSiblingScopes();
 		foreach(ssc;siblings){
 			if(ssc is nsc) continue;
@@ -1330,6 +1331,14 @@ final class LastUse{
 		auto type=typeForDecl(decl),merged=typeForDecl(decl.mergedInto);
 		return type&&type.isClassical()&&merged&&!merged.isClassical();
 	}
+	private bool keptByLoop(){ // (whether a loop around it does not define the variable again: the variable is from before the loop, and a later iteration or the code after the loop needs it, as it would have been forgotten before the loop otherwise)
+		static if(language==silq) if(decl.name) for(Scope s=scope_;s&&!cast(FunctionScope)s;s=s.parentScope())
+			if(auto bs=cast(BlockScope)s){
+				if(bs.leavesByReturn) return false; // (no later iterations come after it)
+				if(bs.isLoopBody&&(decl.name.id !in bs.loopChanged||decl.name.id in bs.loopRefreshed)) return true;
+			}
+		return false;
+	}
 	Forgettability getForgettability(bool forceConsumed,ReturnExp earlyReturn=null,bool enclosing=false){
 		import ast.semantic_:typeConstBlocked;
 		if(typeConstBlocked(decl,scope_)) return Forgettability.none;
@@ -1337,6 +1346,7 @@ final class LastUse{
 		//imported!"util.io".writeln("GETTING FORGETTABILITY: ",this);
 		if(kind.among(Kind.consumption,Kind.capture)) return Forgettability.none; // (their uses can be in nested scopes, e.g., the consumption of the version in a loop body)
 		if(use&&!scope_.canSplit(use.meaning)) return Forgettability.none;
+		if(earlyReturn&&enclosing&&kind!=Kind.lazySplit&&keptByLoop()) return Forgettability.none; // (e.g., for `t` after `t:=!w[0];` in `for i in 0..3{ if i=l{ return w; } w[1]:=X(w[1]); if i=k{ return w; } }`: the second `return` cannot forget it before the change)
 		final switch(kind)with(Kind){
 			case definition:
 				goto case constUse;
@@ -1348,7 +1358,7 @@ final class LastUse{
 			case lazySplit:
 				assert(!!splitFrom);
 				auto r=Forgettability.none;
-				if(forceConsumed||isLastSplitSibling()||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency(earlyReturn))||atLoopEntry())
+				if(forceConsumed||isLastSplitSibling(earlyReturn)||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency(earlyReturn))||atLoopEntry())
 					r=max(r,splitFrom.getForgettability(forceConsumed,earlyReturn,!!earlyReturn));
 				if(r==Forgettability.none&&(!dep.isTop||forgettableAtSplit(earlyReturn,enclosing))&&scope_.canSplit(decl)&&canForgetBeforeLoops(forceConsumed,earlyReturn))
 					r=Forgettability.forgettable; // (on entry, also at the split if the branch consumes what it depends on)
@@ -1467,7 +1477,7 @@ final class LastUse{
 				assert(0); // always forwarded
 			case lazySplit:
 				assert(!!splitFrom);
-				if(forceConsumed||isLastSplitSibling()||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency(earlyReturn))||atLoopEntry()){
+				if(forceConsumed||isLastSplitSibling(earlyReturn)||earlyReturn&&(dep.isTop&&!forgettableAtSplit(earlyReturn,enclosing)||loopConsumesDependency(earlyReturn))||atLoopEntry()){
 					if(splitFrom.canForget(forceConsumed,earlyReturn,!!earlyReturn)){
 						if(earlyReturn&&dep.isTop){ // (forgotten before the split because of the early return)
 							splitFrom.decl.forgottenBeforeEarlyReturn=earlyReturn;
@@ -2225,6 +2235,7 @@ struct LastUses{
 				keep=true;
 			}else if(prevLastUse.splitSource){
 				assert(!!prevLastUse.splitSource.splitFrom);
+				if(lastUse.kind!=LastUse.Kind.lazySplitSink) prevLastUse.splitSource.pin(); // (as without a nested statement before it that does not use the variable, e.g., for the capture of `k` in `if c { if p { } g:=(){ return k; }; return 0; }`)
 				lastUse.splitSource=prevLastUse.splitSource;
 			}
 			if(!keep){
