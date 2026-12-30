@@ -9606,7 +9606,19 @@ private bool erpCanPostpone(Expression loop,ERPVar[] after,bool permissive,out E
 			auto here=(first?erpForgettableAfter:erpForgettableBefore).getPtr(erpKey(all[first?first-1:0]));
 			if(here&&n in *here) return true;
 			Q!(CompoundExp,size_t)[] path;
-			if(enclosingBlocks(loop,ce,path)) foreach(p;path) if(auto before=erpForgettableBefore.getPtr(erpKey(p[0].s[p[1]]))) if(n in *before) return true;
+			if(!enclosingBlocks(loop,ce,path)) return false;
+			path~=q(ce,first);
+			SetX!Id changed; // (between the current position and `first`, e.g., `y` before the inner loop for `y:=0:𝔹; for j in 0..n{ y:=H(y); if j=k{ measure(x); assert(false); } }`)
+			foreach_reverse(k,p;path){
+				if(k+1<path.length){
+					auto s=p[0].s[p[1]]; // (contains the position)
+					if(!cast(IteExp)s&&!cast(CompoundExp)s) changedBefore(s,changed); // (a loop, with earlier iterations)
+					if(n in changed) return false;
+					if(auto before=erpForgettableBefore.getPtr(erpKey(s))) if(n in *before) return true;
+				}
+				foreach(s;p[0].s[0..p[1]]) changedBefore(s,changed);
+				if(n in changed) return false;
+			}
 			return false;
 		}
 		SetX!Id needed; // (the variables of the loop that the statements after it read)

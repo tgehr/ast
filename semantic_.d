@@ -3478,26 +3478,31 @@ struct FixedPointIterState{
 	}
 }
 static if(language==silq)
-private void forgetBeforeReturningLoop(Expression loop,Scope sc){ // (the variables that neither a loop with returns nor the code after it mentions are forgotten at their last uses, not at the returns, as the loop can change what they depend on, e.g., `t` for `t:=!a; while k<3{ if k=n{ return a; } a:=H(a); k+=1; }`; also for a loop with branches that abort, where `a:=H(a); assert(false);` can change it)
-	import ast.looplowering:containsReturn,containsAbort;
-	if(!containsReturn(loop)&&!containsAbort(loop)) return;
+bool dependsOnForgotten(ref Dependency dep,Scope sc,Scope at,Expression through=null){ // (whether a value with the dependency `dep` in `sc` depends on a variable that is forgotten before what it depends on changed, as the code after the statement of `at` does not mention it, see `mentionedAfter`: then the value is forgotten there as well, e.g., `t2` for `t1:=!a; t2:=!t1; a:=X(a); if n=k{ for i in 0..2{ return a; } }`)
 	SetX!Declaration visited;
-	bool forgottenEarlier(Declaration d){ // (`d` depends on a variable that is forgotten before what it depends on changes, and is then forgotten there as well, e.g., `t2` for `t1:=!a; t2:=!t1; a:=X(a); if n=k{ for i in 0..2{ return a; } }`)
-		foreach(x;sc.getDependency(d).dependencies){
+	bool visit(ref Dependency dep){
+		foreach(x;dep.dependencies){
 			if(x in visited) continue;
 			visited.insert(x);
 			if(!sc.dependencyTracked(x)) continue;
-			if(sc.getDependency(x).isTop?!mentionedAfter(x,sc,false,loop):forgottenEarlier(x)) return true;
+			auto xdep=sc.getDependency(x);
+			if(xdep.isTop?!mentionedAfter(x,at,false,through):visit(xdep)) return true;
 		}
 		return false;
 	}
+	return !dep.isTop&&visit(dep);
+}
+static if(language==silq)
+private void forgetBeforeReturningLoop(Expression loop,Scope sc){ // (the variables that neither a loop with returns nor the code after it mentions are forgotten at their last uses, not at the returns, as the loop can change what they depend on, e.g., `t` for `t:=!a; while k<3{ if k=n{ return a; } a:=H(a); k+=1; }`; also for a loop with branches that abort, where `a:=H(a); assert(false);` can change it)
+	import ast.looplowering:containsReturn,containsAbort;
+	if(!containsReturn(loop)&&!containsAbort(loop)) return;
 	Declaration[] unused;
 	foreach(d;sc.rnsymtab.liveValues()){
 		if(!cast(VarDecl)d||!d.name||d.isSemError()||!d.scope_||d.scope_.getFunction() !is sc.getFunction()) continue;
 		auto type=typeForDecl(d);
 		if(!type||type.isClassical()||!sc.canSplit(d)||sc.isConst(d)||typeConstBlocked(d,sc)||!sc.dependencyTracked(d)||sc.getDependency(d).isTop) continue;
-		visited=SetX!Declaration.init;
-		if(!mentionedAfter(d,sc,false,loop)&&!forgottenEarlier(d)) unused~=d;
+		auto dep=sc.getDependency(d);
+		if(!mentionedAfter(d,sc,false,loop)&&!dependsOnForgotten(dep,sc,sc,loop)) unused~=d;
 	}
 	for(bool changed=true;changed;){ // (those that depend on others first)
 		changed=false;

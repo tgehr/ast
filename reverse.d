@@ -5119,7 +5119,12 @@ private FunctionDef generateReversal(FunctionDef fd,FunctionDef bfd,ReverseCallR
 		Expression argExp;
 		if(isEmptyTupleTy(r.constType)) argExp=new TupleExp([]);
 		else if(cpname){ // TODO: would probably be better to not create the temporary at all in this case
-			argExp=new Identifier(cpname);
+			if(fd.isTuple&&!fd.ftype.isConst.all!(c=>c==fd.ftype.isConst[0])){ // (one by one: a tuple cannot be both `const` and consumed)
+				argExp=new TupleExp(iota(fd.params.length).map!((i){
+					Expression component=mk!IndexExp(fd.loc,mk!Identifier(fd.loc,cpname),LiteralExp.makeInteger(i));
+					return fd.params[i].isConst?component:mk!CallExp(fd.loc,getDup(fd.loc,sc),component,false,false);
+				}).array);
+			}else argExp=new Identifier(cpname);
 		}else{
 			argExp=isTuple?new TupleExp(fd.params.map!(p=>cast(Expression)p.name.copy()).array):fd.params[0].name.copy();
 		}

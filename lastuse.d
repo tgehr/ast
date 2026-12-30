@@ -745,7 +745,7 @@ final class LastUse{
 			}else for(start=this;start&&start.prev&&start.prev.splitFrom;)
 				start=start.prev; // TODO: this is a hack, would be better to insert lazy splits in dependency order
 		}
-		auto branch=cdep.isTop?splitBranch(consumption):null; // (the uncomputations before the consumption keep their dependencies, see `checkBranchOrder`)
+		auto branch=cdep.isTop||consumption.dep.isTop?splitBranch(consumption):null; // (the uncomputations before the consumption keep their dependencies, see `checkBranchOrder`; also if the dependency was lost between the split and the consumption, e.g., of `t2` at `e⊕=t2` for the consumption of `t1` in `t1:=!d; t2:=!t1; if k=1{ d:=X(d); e⊕=t2; return (d,e,t1); }`)
 		auto fromConditional=from&&(splitBranch(consumption)||leavesLoop(from,scope_))?from:null; // (not in loop bodies, whose next iterations come after the consumption, unless its branch returns)
 		bool before(LastUse lu){ return branch&&lu.time<consumption.consumedAt&&lu.scope_.isNestedIn(branch)&&!(lu.kind==Kind.consumption&&(lu.consumedAt>=consumption.consumedAt||lu.consumesConst(consumption.consumedAt)))&&!(lu.use&&lu.use.implicitDup); } // (not consumptions of `const` variables and implicit `dup`s, whose variables are forgotten later, and not consumptions in nested scopes after the consumption)
 		auto inNestedBranch=from&&(leavesLoop(from,scope_)||scope_.activeNestedScopes.any!(n=>isBranch(n)&&from.isNestedIn(n))); // (the consumption is in a branch of a nested conditional that is being analyzed, after the last uses of this scope and of its earlier nested scopes, or in a branch in a nested loop that returns)
@@ -2619,6 +2619,10 @@ struct LastUses{
 		if(!lastUse&&parent)
 			return parent.betterUnforgettableError(decl,sc);
 		return lastUse&&lastUse.betterUnforgettableError(sc);
+	}
+	void dropForgetAtSplit(Declaration decl){ // (the version from before the split is forgotten earlier now, after all branches have forgotten theirs at the split: the forget of `decl` there does not happen any more, so the variables that it depends on do not need to be available there, e.g., `u` for `v` in `u:=!z; v:=u⊕w; t:=v; if k=1{ z:=X(z); if k=2{ w:=X(w); } }`)
+		auto lu=here(decl);
+		if(lu&&lu.kind==LastUse.Kind.synthesizedForget&&lu.atSplit&&!lu.use&&!lu.forwardTo) lu.discarded=true;
 	}
 	void forget(Declaration decl,bool forceConsumed,ReturnExp earlyReturn=null)in{
 		assert(canForget(decl,false,forceConsumed,earlyReturn));

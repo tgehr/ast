@@ -2058,6 +2058,7 @@ abstract class Scope{
 		foreach(split;decl.splitInto){
 			// assert(split !in split.scope_.lastUses.lastUses,text(split," ",split.scope_.lastUses.lastUses[split]));
 			split.scope_.unsplit(split);
+			split.scope_.lastUses.dropForgetAtSplit(split);
 			if(split.scope_.consumedOuter.canFind(decl)){
 				split.scope_.consumedOuter=split.scope_.consumedOuter.filter!(d=>d!is decl).array; // TODO: make more efficient
 			}
@@ -2556,6 +2557,12 @@ abstract class Scope{
 			auto dep=getDependency(d);
 			bool r=dep.isTop;
 			foreach(e;dep.dependencies) if(check(e)) r=true;
+			auto lu=dep.isTop?lastUses.get(d,false):null;
+			while(lu&&(lu.forwardTo||lu.kind==LastUse.Kind.lazySplit&&lu.dep.isTop)) lu=lu.forwardTo?lu.forwardTo:lu.splitFrom;
+			if(lu) foreach(e;lu.dep.dependencies){ // (as for the dependency where it is forgotten, e.g., first `v`, then `w` for `v:=!y; w:=v⊕x; if c{ forget(v); }else{ y:=X(y); if d{ return (x,y); } }`, where the `return` consumes `x`)
+				auto version_=rnsymtab.get(e.getId,null);
+				if(version_&&version_ !is d&&(version_ is e||version_.isSplitFrom(e))) check(version_);
+			}
 			if(!r) return false;
 			unavailable.insert(d);
 			first~=d;
@@ -3234,7 +3241,8 @@ abstract class Scope{
 	}
 	private Q!(Declaration,Identifier)[] deferredDupCancels; // (the variables live at a conditional whose implicit `dup`s a consumption in one of its branches would cancel)
 	private Q!(Declaration,Identifier,Identifier,Identifier,bool)[] deadOnPaths; // (the variables that a consumption in a nested scope makes unavailable on its path, also through the variables that depend on them, with the uses whose implicit `dup`s it would cancel, as in straight-line code, e.g., `y0` after `x:=H(x)` in `y1:=y0; if c { x:=H(x); w:=!y0; }`)
-	private void forgetDeadSplits(){ // (the versions that this branch does not use and that its consumptions make unavailable on its path: forgotten at the split, also when the other branches return, e.g., `v` for `e:=v; if c { a:=X(a); } else { return (a,e); }`)
+	static if(language==silq) private void forgetDeadSplits(){ // (the versions that this branch does not use and that its consumptions make unavailable on its path: forgotten at the split, also when the other branches return, e.g., `v` for `e:=v; if c { a:=X(a); } else { return (a,e); }`)
+		import ast.semantic_:dependsOnForgotten; // (e.g., for `v` in `if k=2{ w:=X(w); }` after `u:=!z; v:=u⊕w; t:=v; z:=X(z);`: `u` is forgotten before `z` changes, so `v` is as well)
 		bool returned(Scope sc){ // (the consumption is on a path that returns before the end of this branch)
 			return divergesWithin(sc,this);
 		}
@@ -3251,7 +3259,7 @@ abstract class Scope{
 			auto lu=lastUses.here(cur);
 			while(lu&&lu.forwardTo&&lu.kind==LastUse.Kind.lazySplitSink) lu=lu.forwardTo; // (also after nested conditionals that do not use it)
 			if(!lu||lu.forwardTo||lu.kind!=LastUse.Kind.lazySplit&&lu.kind!=LastUse.Kind.lazyMerge||lu.use) continue;
-			if(dependsOnKept(lu.dep)||!lastUses.canForget(cur,false,false)){
+			if(dependsOnKept(lu.dep)||parentScope()&&dependsOnForgotten(lu.dep,this,parentScope())||!lastUses.canForget(cur,false,false)){
 				kept.insert(cur);
 				continue;
 			}
@@ -5412,6 +5420,7 @@ class NestedScope: Scope{
 	Scope parent;
 	private bool splitForDivergingSibling=false; // (a sibling that diverges consumes a variable from outside, see `closeUnreachable`: the variables of this scope keep depending on its split here, as merges ignore the sibling)
 	private bool splitForSibling=false; // (another branch consumes a variable from outside: without a known dependency, the variables of this branch keep depending on its version from before the split, see `checkBranchOrder`)
+	private bool splitForClassicalSibling=false; // (as `splitForSibling`, but under classical control: the variables of this branch also keep depending on its version if that one has a known dependency on other variables, which this branch can still consume before it consumes the version, e.g., `t2` on `t1` for `t1:=!d; t2:=!t1; if k=0{ return (d,t2); }else{ d:=X(d); y⊕=t2; return (d,t1); }`)
 	static if(language==silq) ContinuedLog continuedLog; // (of the conditionals in this scope whose other branch returns: the code after them runs as part of them, see `checkBranchOrder`)
 	static if(language==silq) override void noteInserted(Declaration decl){
 		if(continuedLog&&decl !in continuedLog.createdAt&&continuedLog.initial.get(decl.getId,null) !is decl) continuedLog.createdAt[decl]=continuedLog.branches.length;
@@ -5486,7 +5495,7 @@ class NestedScope: Scope{
 			if(type){
 				auto old=oldVersion(this);
 				symtabRemove(odecl);
-				if(dependencyTracked(old)&&!forking&&!splitForDivergingSibling&&!(splitForSibling&&getDependency(old).isTop)){
+				if(dependencyTracked(old)&&!forking&&!splitForDivergingSibling&&!(splitForSibling&&(getDependency(old).isTop||splitForClassicalSibling&&getDependency(old).dependencies.length))){
 					// if(odecl !is ndecl) dependencies.replace(odecl,ndecl); // reverse-inherit dependencies through split
 					auto prevConsumingUse=consumingUse;
 					consumingUse=use;
@@ -5575,8 +5584,9 @@ class NestedScope: Scope{
 					}
 					sc.splitForDivergingSibling=divergingPath;
 					sc.splitForSibling=LastUse.interleavable(sc);
+					sc.splitForClassicalSibling=!quantumControlled;
 					auto cdecl=sc.consumeImpl(odecl,ndecl,type,false,use,consumedComponent,splitting);
-					sc.splitForDivergingSibling=sc.splitForSibling=false;
+					sc.splitForDivergingSibling=sc.splitForSibling=sc.splitForClassicalSibling=false;
 					if(cdecl){
 						auto old=oldVersion(sc);
 						if(parent.getFunction() is sc.getFunction()){
