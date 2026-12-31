@@ -846,7 +846,7 @@ class VectorTy: Type, ITupleTy{
 		import ast.parser: rbp;
 		import ast.lexer: Tok;
 		bool p=cast(FunTy)next||cast(UnionTy)next||cast(VectorTy)next||next.isTupleTy&&next!=unit; // (`(𝔹^n)^2`, not `𝔹^n^2`, which is `𝔹^(n^2)`)
-		return (p?"("~next.toString()~")^":next.toString()~"^")~num.toStringImpl(rbp!(Tok!"^"),Expression.prNone);
+		return (p?"("~next.toString()~")^":next.toString()~"^")~(cast(PowExp)num?"("~num.toString()~")":num.toStringImpl(rbp!(Tok!"^"),Expression.prNone)); // (`𝔹^(2 ^ n)`, not `𝔹^2 ^ n`)
 	}
 	override bool isConstant(){ return next.isConstant() && num.isConstant(); }
 	override bool isTotal(){ return next.isTotal() && num.isTotal(); }
@@ -2128,6 +2128,17 @@ Expression typeOfUnionTy(Id name,Expression dom,Expression cod){ // (the values 
 }
 
 /// a witness `w:τ` with `lhs ⊆ ρ[w/x]` for `rhs=⋃[x:τ]. ρ`, from the bounds that unification determines, the least one first, e.g., `n` for `𝔹^n ⊆ ⋃[m:!ℕ]. 𝔹^m`, or `null`; `stated`: the type of the value that the program states, which unification tries first, see `statedType`
+/// the innermost scope of the uses of variables in `e`, whose facts hold for their values; `null` if it is unknown
+Scope scopeOfUses(Expression e){
+	Scope at=null;
+	foreach(id;e.freeIdentifiers){
+		auto s=id.scope_;
+		if(!s||s is at) continue;
+		if(!at||s.isNestedIn(at)) at=s;
+		else if(!at.isNestedIn(s)) return null;
+	}
+	return at;
+}
 Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,EqualityContext* ctx=null,Expression stated=null,Expression[] same=null){ // (`same`: the witnesses of the members at the same values for the layers of `rhs`, which it tries last, see `UnionTy.isSubtypeImpl`)
 	auto n=stated?rhs.freshName(lhs,stated):rhs.freshName(lhs);
 	auto u=rhs.relabel(n);
@@ -2143,7 +2154,9 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 	foreach(from;statedFirst(stated,lhs)?only(stated,lhs):only(lhs,stated)){
 		if(!from) continue;
 		MapSX!(Id,Expression.UnificationResult) subst;
-		subst[n]=Expression.UnificationResult(true,combiningTypes);
+		auto determined=Expression.UnificationResult(true,combiningTypes);
+		determined.scope_=scopeOfUses(from); // (e.g., `x sub 5` for `𝔹^x` and `⋃[k:!ℕ]. 𝔹^(k+5)` after `assert(x≥5)`)
+		subst[n]=determined;
 		u.cod.unify(from,subst,false,false); // (its bounds are candidates also where it fails, e.g., `𝔹` for `!𝔹 × (𝔹 !→ 𝔹)` and `⋃[a:*]. !a × (a !→ a)`, whose lower bound `!𝔹` from `!a` does not unify with `𝔹`; so it does not fall back to the subtype check, which gives no bounds and which would search the witnesses of the layers of a nested union again, see `Expression.unify`)
 		Expression[] candidates;
 		foreach(w;only(subst[n].bound(false),subst[n].bound(true))){
@@ -2158,7 +2171,7 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 		if(auto vt=cast(VectorTy)type) if(auto k=vt.num.asIntegerConstant(true)) if(k.get()==0) return true;
 		return type.subexpressions.any!((x){ if(auto vt=cast(VectorTy)x) if(auto k=vt.num.asIntegerConstant(true)) return k.get()==0; return false; });
 	}
-	if(!u.cod.hasFreeVar(n)||!tried.length&&hasNoElements(lhs)) if(auto w=anyWitness(u.dom)) if(witnesses(w)) return w; // (`0` for `⊥^0` and `⋃[j:!ℕ]. (!ℕ^j)[]`)
+	if(!u.cod.hasFreeVar(n)||!tried.length&&hasNoElements(lhs)||!combiningTypes&&cast(UnionTy)u.cod) if(auto w=anyWitness(u.dom)) if(witnesses(w)) return w; // (`0` for `⊥^0` and `⋃[j:!ℕ]. (!ℕ^j)[]`, or where the bound variables are not unique, e.g., for `!𝔹^3` and `⋃[n:!ℕ][m:!ℕ]. !𝔹^(((n+1)+n)+m)`)
 	return null;
 }
 /// the type of `e` as the program states it, before its evaluation, e.g., `[!ℕ,!ℚ[]][1]` for `v:[!ℕ,!ℚ[]][1]`, whose type is `!ℚ[]`: unification tries it first, as the evaluation can lose structure that it matches, see `unionWitness`; or `null`
@@ -2582,8 +2595,22 @@ MapSX!(Id,Expression) lengthsOfArguments(Expression cod,MapSX!(Id,Expression) su
 	return r;
 }
 /// a supertype of `type` that does not mention the variables for which `eliminated` holds, as the join with a type that does not mention them, or `null`
-Expression eliminateVariables(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) packed=null){ // (`packed`: the eliminated variables whose values are available where the type is weakened, which unions keep, see `packWitness`)
+Expression eliminateVariables(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) packed=null,scope bool delegate(Declaration) available=null){ // (`packed`: the eliminated variables whose values are available where the type is weakened, which unions keep, see `packWitness`; `available`: the variables that the known values of eliminated ones can mention instead, see `withKnownSizes`)
+	if(available) type=withKnownSizes(type,eliminated,available);
 	return weakenPartTypes(eliminateVariablesImpl(type,eliminated,packed),eliminated);
+}
+/// `type` with the known values of the variables for which `eliminated` holds, where those only mention variables for which `available` holds, e.g., `!ℕ^(n+1)` for `!ℕ^x` after `x:=n+1`, see `ast.declaration.knownValueOf`
+Expression withKnownSizes(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) available){
+	import ast.declaration:knownValueOf;
+	if(!type||type.isLeafType()) return type;
+	bool expressible(Declaration d){
+		auto v=eliminated(d)?knownValueOf(d):null;
+		if(!v||!v.isSemCompleted()) return false;
+		foreach(id;v.freeIdentifiers) if(!id.meaning||eliminated(id.meaning)||!available(id.meaning)) return false;
+		return !v.subexpressions.any!(x=>cast(CallExp)x||cast(IteExp)x); // (a type does not repeat calls)
+	}
+	foreach(id;type.freeIdentifiers) if(id.meaning&&expressible(id.meaning)) return knownForm(type,null,null,&expressible).eval();
+	return type;
 }
 /// `type` where the types of its parts do not mention variables for which `gone` holds and that the parts do not mention themselves, e.g., `!ℕ[]` instead of `!ℕ^(2·w.length)` for `x~x` in `⋃[x:!ℕ[]]. !ℕ^f(x~x).length`, a type of the result of a function with the parameter `w`: a substitution of `w` would not reach it, as the part does not change
 Expression weakenPartTypes(Expression type,scope bool delegate(Declaration) gone){
@@ -2610,6 +2637,26 @@ Expression weakenPartTypes(Expression type,scope bool delegate(Declaration) gone
 }
 /// a supertype of `type` that does not mention the bound variables called `names`, e.g., `!ℕ[]` for `!ℕ^n` and `n`, or `null` if none is known
 Expression eliminateNames(Expression type,Id[] names){
+	bool codeMentions(Expression e){ // (a `let` expression or a function in it, whose copy would define other variables)
+		foreach(x;e.subexpressions) if(cast(LetExp)x||cast(LambdaExp)x||cast(FunctionDef)x||cast(CompoundExp)x) return names.any!(n=>e.hasFreeIdentifier(n));
+		return false;
+	}
+	Expression withoutCode(Expression type){
+		if(!codeMentions(type)) return type;
+		if(auto vt=cast(VectorTy)type){
+			auto next=withoutCode(vt.next);
+			if(!next) return null;
+			return codeMentions(vt.num)?arrayTy(next):vectorTy(next,vt.num);
+		}
+		if(auto at=cast(ArrayTy)type){
+			auto next=withoutCode(at.next);
+			return next?arrayTy(next):null;
+		}
+		if(auto tt=cast(TupleTy)type) return mapComponents!withoutCode(tt);
+		return null;
+	}
+	type=withoutCode(type);
+	if(!type) return null;
 	MapSX!(Id,Expression) subst;
 	Declaration[] variables;
 	foreach(id;type.freeIdentifiers) if(names.canFind(id.id)&&id.id !in subst){

@@ -50,8 +50,12 @@ mixin template ForeignSyntax(){
 	void noteLexerError(ref const Token err){
 		if(err.str=="unsupported character '#'") handler.note("comments start with `//`",err.loc); // (see `Lexer.lexTo`)
 	}
-	/// note for a stray token, e.g., `1j` from Python
+	/// note for a stray token, e.g., `1j` from Python, or `print x` for `print(x)`
 	void noteStrayToken(){
+		if(!muteerr&&ptok.type==Tok!"i"&&util.among(ttype,Tok!"i",Tok!"0",Tok!".0",Tok!"true",Tok!"false")&&ptok.loc.line==tok.loc.line&&!adjacent(ptok,tok)){
+			handler.note(format("arguments are enclosed in parentheses: `%s(%s)`",ptok.loc.rep,tok.loc.rep),ptok.loc.to(tok.loc));
+			return;
+		}
 		if(muteerr||ttype!=Tok!"i"||!util.among(ptok.type,Tok!"0",Tok!".0")||!adjacent(ptok,tok)) return;
 		if(util.among(tok.name,"j","J")) handler.note(format("imaginary numbers are written with the suffix `i`, e.g., `%si`",ptok.loc.rep),ptok.loc.to(tok.loc));
 		else if(tok.name.length&&tok.name[0]=='_') handler.note("digit separators are not supported",ptok.loc.to(tok.loc));
@@ -314,6 +318,22 @@ mixin template ForeignSyntax(){
 			note=format("use `%s[%s..%s]` to take a slice",snippet(left),parts[0]?snippet(parts[0]):"0",parts[1]?snippet(parts[1]):snippet(left)~".length");
 		else note="use `x[a..b]` to take a slice";
 		pitfall("unsupported slice syntax",loc,note,left.loc.to(loc));
+		auto r=New!ErrorExp();
+		r.loc=left.loc.to(loc);
+		return r;
+	}
+
+	/// a slice without one of its bounds, e.g., `x[..2]` or `x[1..]` from Rust (at `..`; `start`: `null` if it is missing)
+	Expression parseOpenSlice(Expression left,Location begin,Expression start){
+		nextToken();
+		auto end=ttype==Tok!"]"?null:parseExpression();
+		auto loc=begin.to(tok.loc);
+		expect(Tok!"]");
+		auto what=start?"end":end?"start":"bounds";
+		string note="use `x[a..b]` to take a slice";
+		if(snippet(left)&&(!start||snippet(start))&&(!end||snippet(end)))
+			note=format("use `%s[%s..%s]`",snippet(left),start?snippet(start):"0",end?snippet(end):snippet(left)~".length");
+		pitfall(format("missing %s of slice",what),loc,note,left.loc.to(loc));
 		auto r=New!ErrorExp();
 		r.loc=left.loc.to(loc);
 		return r;

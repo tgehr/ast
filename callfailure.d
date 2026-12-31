@@ -408,7 +408,38 @@ bool explainAnnotationMismatch(TypeAnnotationExp tae,Scope sc){
 			return true;
 		}
 	}
+	if(explainSizes(sc,e.type,tae.type,tae.loc)) return true;
+	static if(language==silq) if(explainQuantum(sc,e,e.type,tae.type,tae.loc)) return true;
 	return explainNumericType(sc,e,integralKind(tae.type));
+}
+
+/// explains why the component `idx` cannot be consumed in the value of the assignment `ae`, e.g., `x[i] = H(x[i]);` instead of `x[i] := H(x[i]);` (returns whether it was explained)
+bool explainAssignedComponent(IndexExp idx,AssignExp ae,Scope sc){
+	if(!ae||!cast(IndexExp)ae.e1) return false;
+	auto l=sourceText(ae.e1), r=sourceText(ae.e2);
+	if(sourceText(idx)!=l) return false;
+	if(l.length+r.length<=60&&!r.canFind('\n')) sc.note(format("use `:=` to replace the component: `%s := %s`",l,r),ae.loc);
+	else sc.note("use `:=` to replace the component",ae.loc);
+	return true;
+}
+
+/// explains why the argument of `ce` for the parameter of `ft` with index `i`, which is `const`, has to be `lifted`, e.g., `CNOT(H(0:𝔹),y)`
+void explainConstArgument(CallExp ce,ProductTy ft,size_t i,Expression arg,Expression notLifted,Scope sc){ // (`notLifted`: the expression that is not `lifted`)
+	import ast.semantic_:isPreludeCall;
+	static bool isPart(Expression e,Expression part){ // (also a component of a tuple or vector)
+		if(e is part) return true;
+		if(auto tpl=cast(TupleExp)e) return tpl.e.any!(x=>isPart(x,part));
+		if(auto vec=cast(VectorExp)e) return vec.e.any!(x=>isPart(x,part));
+		if(auto tae=cast(TypeAnnotationExp)e) return isPart(tae.e,part);
+		return false;
+	}
+	if(!notLifted||!isPart(arg,notLifted)) return;
+	auto e=sourceText(arg);
+	if(isPreludeCall(ce)=="vector"&&i==1&&!e.canFind('\n')) if(auto tpl=cast(TupleExp)ce.arg) if(tpl.length==2){
+		sc.note(format("`vector` duplicates this value, use `[%s for _ in 0..%s]` for independent ones",e,sourceText(tpl.e[0])),notLifted.loc);
+		return;
+	}
+	sc.note(format("the %s of `%s` is `const`, so this value would have to be uncomputed after the call: define a variable for it first",describeParam(ft,parameterDecls(ce.e,ft),i),sourceText(ce.e)),notLifted.loc);
 }
 
 /// explains that `decl` (referred to by `id`) is not a type, e.g., `int` instead of `int[n]`
@@ -799,6 +830,11 @@ Parameter[] parameterDecls(Expression callee,ProductTy ft){
 	return fd.params;
 }
 
+/// whether the program gives no type for the parameter `p`, e.g., `n` in `def f(n)`
+bool isUntyped(Parameter p){
+	return p&&p.name&&p.loc.rep.length&&p.loc.rep==p.name.loc.rep;
+}
+
 /// whether notes should point to the parameter declarations `decls` (not for prelude functions)
 bool showDecls(Parameter[] decls){
 	return decls&&!decls.any!(p=>p.scope_&&isInPrelude(p));
@@ -879,7 +915,7 @@ bool explainArgumentMismatch(CallExp ce,ProductTy ft,Scope sc,string fun,string 
 		sc.error(format("cannot pass argument of type `%s` to %s of type `%s`",args[i].type,describeParam(ft,decls,i),pty),args[i].loc);
 		explainMismatch(sc,args[i].exp,args[i].type,pty,args[i].loc,!pty.hasAnyFreeVar(ft.names));
 		noteInferred();
-		if(showDecls(decls)) sc.note(format("%s declared here",describeParam(ft,decls,i)),decls[i].loc);
+		if(showDecls(decls)) sc.note(format("%s declared here%s",describeParam(ft,decls,i),isUntyped(decls[i])?format(" without a type, so its type is `%s`",pty):""),decls[i].loc);
 	}
 	noteSwapped(sc,ft,decls,args,failing);
 	return true;
@@ -941,6 +977,34 @@ bool getSizes(Expression from,Expression to,out Expression fromSize,out Expressi
 	return false;
 }
 
+/// notes how the sizes of `from` and `to` differ by the known values of variables, e.g., for `𝔹^n` and `𝔹^4` after `n := 3` (returns whether it was explained)
+bool explainSizes(Scope sc,Expression from,Expression to,Location loc){
+	Expression fromSize,toSize;
+	string what;
+	if(!from||!to||!getSizes(from,to,fromSize,toSize,what)) return false;
+	auto f=knownForm(fromSize,null).eval(),t=knownForm(toSize,null).eval();
+	if(f==fromSize&&t==toSize||compareValues(f,t)!=0) return false;
+	static string describe(Expression size,Expression value){ return value==size?format("`%s`",display(size)):format("`%s` (`%s`)",display(size),display(value)); }
+	sc.note(format("%s %s differs from expected %s %s",what,describe(fromSize,f),what,describe(toSize,t)),loc);
+	return true;
+}
+
+/// notes that a classical value is needed instead of the quantum value `e`, e.g., `measure(x)` for `x:!𝔹` (returns whether it was explained)
+static if(language==silq) bool explainQuantum(Scope sc,Expression e,Expression from,Expression to,Location loc){
+	if(!from||!to||!to.isClassical()||from.isClassical()) return false;
+	static bool mayMeasure(Scope sc){
+		for(auto s=sc;s;s=s.parentScope()){
+			if(auto bs=cast(BlockScope)s) if(bs.restriction_>=Annotation.mfree) return false; // (e.g., under quantum control)
+			if(auto fsc=cast(FunctionScope)s) return fsc.fd.inferAnnotation||fsc.fd.annotation<Annotation.mfree;
+		}
+		return true;
+	}
+	auto c=from.getClassical();
+	auto measurable=e&&c&&isSubtype(c,to)&&mayMeasure(sc);
+	sc.note(format("a classical value is required, but this value is quantum%s",measurable?format(", use `measure(%s)`",sourceText(e)):""),loc);
+	return true;
+}
+
 /// (as `getSizes`, for residues)
 bool getModuli(Expression from,Expression to,out Expression fromSize,out Expression toSize,out string what){
 	auto fm=isℤmodTy(from), tm=isℤmodTy(to);
@@ -990,6 +1054,7 @@ void explainMismatch(Scope sc,Expression e,Expression from,Expression to,Locatio
 			sc.note(format("%s `%s` differs from expected %s `%s`",what,display(fromSize),what,display(toSize)),loc);
 			return;
 		}
+		if(explainSizes(sc,from,to,loc)) return;
 		if(equal==-1) sc.note(format("%s `%s` is not known to be equal to `%s`",what,display(fromSize),display(toSize)),loc);
 	}
 	if(auto ff=isFixedIntTy(from)) if(auto tf=isFixedIntTy(to)) if(ff.isSigned!=tf.isSigned){
@@ -1034,6 +1099,7 @@ void explainMismatch(Scope sc,Expression e,Expression from,Expression to,Locatio
 	}
 	if(e&&isType(e)&&!isTypeTy(to)){
 		sc.note(format("`%s` is a type, not a value",sourceText(e)),loc);
+		if(auto id=cast(Identifier)unwrap(e)) if(auto p=cast(Parameter)id.meaning) if(isUntyped(p)) sc.note(format("parameter `%s` is declared without a type, so it is a type itself: use `%s:!ℕ` for a number",p.getName,p.getName),p.loc);
 		return;
 	}
 	if(auto ffun=cast(ProductTy)from) if(auto tfun=cast(ProductTy)to){
@@ -1062,12 +1128,7 @@ void explainMismatch(Scope sc,Expression e,Expression from,Expression to,Locatio
 			return;
 		}
 	}
-	static if(language==silq){
-		if(to.isClassical()&&!from.isClassical()){
-			sc.note("a classical value is required, but this value is quantum",loc);
-			return;
-		}
-	}
+	static if(language==silq) if(explainQuantum(sc,e,from,to,loc)) return;
 	import ast.semantic_:explainChangedCaptures;
 	if(explainChangedCaptures(e,sc)) return;
 	if(e&&explainNumericType(sc,e,integralKind(to))) return;

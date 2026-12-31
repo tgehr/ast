@@ -9220,6 +9220,7 @@ bool erpRewrite(FunctionDef fd){
 	fd.keepLoops=false;
 	fd.erpStage=2;
 	if(fd.isSemError()||!fd.origBody_) return false;
+	static if(language==silq) fd.provedReturnType=fd.ret&&!isEmpty(fd.ret)&&(fd.ftypeFinal||!fd.tainted&&!usesOwnType(fd))?fd.ret:null;
 	auto nb=fd.origBody_.copy();
 	if(nb.s.length&&!endsWithReturn(nb)){
 		// make the implicit `return` at the end explicit, so that loops can absorb it as part of their continuation

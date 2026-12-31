@@ -239,7 +239,7 @@ class Checker {
 				expectMoved(e.s[$-1], causeType);
 			}
 		}
-		foreach(decl; e.blscope_.forgottenVars) {
+		if(!diverges) foreach(decl; e.blscope_.forgottenVars) { // (they can be defined by the value, e.g., the witness of a union in `fail(f(x))`)
 			getVar(decl, false, "forgottenVars ("~causeType~")", e);
 		}
 		return !diverges;

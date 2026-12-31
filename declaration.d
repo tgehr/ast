@@ -649,6 +649,8 @@ class FunctionDef: FixedPointDeclaration{
 		sealed=true;
 	}
 	bool inferringReturnType;
+	static if(language==silq) bool returnTypeNarrowed=false; // (the analysis found a return type that the values of earlier `return`s only have under their facts, e.g., `!ℕ^n` for `if n=0{ return []; } return vector(n,0);`: the function is analyzed again with it, as with a declared one, e.g., so that `n` is available at these `return`s, see `ast.semantic_.returnExpSemantic`)
+	static if(language==silq) Expression provedReturnType=null; // (the return type from before the early-return elimination, see `ast.looplowering.erpRewrite`: the rewritten code can lose the facts for it, so its returns coerce their values to it)
 	CompoundExp origBody_=null;
 	// (a return type annotation whose value depends on types that are not final yet, e.g., on the return type of the function itself through the functions that it calls: it is evaluated again in each analysis, and the return type is inferred from its value and from the returned values, but it must be the value of the annotation once the types are final, see `annotationMismatch`)
 	Expression annotationSource=null;

@@ -3369,6 +3369,7 @@ abstract class Scope{
 			auto bs=cast(BlockScope)s;
 			if(!bs) break;
 			foreach(f;bs.facts) if(!changed.length||!factMentions(f,changed)) r~=f;
+			static if(language==silq) if(bs.isReturnFacts) break;
 			if(bs.isLoopBody||bs.isLoopEntry) foreach(n;bs.loopChanged) changed.insert(n);
 		}
 		return r;
@@ -3381,6 +3382,7 @@ abstract class Scope{
 			auto bs=cast(BlockScope)s;
 			if(!bs) return null;
 			if(bs.facts.any!equality) break;
+			static if(language==silq) if(bs.isReturnFacts) return null;
 		}
 		return visibleFacts().filter!equality.array;
 	}
@@ -6081,6 +6083,12 @@ static if(language==silq) Node signatureMention(FunctionDef fd,Declaration decl)
 	if(fd.rret&&fd.ret&&mentions(fd.ret,decl)) return fd.ret;
 	return null;
 }
+static if(language==silq) struct ReturnedValue{ // (of a `return`, for the return type that the analysis infers, see `ast.semantic_.returnExpSemantic`)
+	Expression type; // (at `facts`)
+	Expression visible; // (without local variables and facts, if it can be written like that)
+	BlockScope facts; // (those visible at the `return`)
+	Declaration[] gone; // (the parameters and captures that are not available there)
+}
 class FunctionScope: CapturingScope!FunctionDef{
 	alias fd=decl;
 	static if(language==silq) bool returnAnalyzed=false; // (a capture consumed afterwards requires another analysis)
@@ -6088,6 +6096,7 @@ class FunctionScope: CapturingScope!FunctionDef{
 	bool valueReturned=false; // (a `return` whose value has no error)
 	bool endByError=false; // (the inferred return type `𝟙` is only from the end of the body, which it may not reach but for an error, see `returnTypeUnknown`)
 	static if(language==silq) Q!(Scope,BlockScope[])[] pendingBranchOrders; // (of the conditionals of the function, see `checkBranchOrder`)
+	static if(language==silq) ReturnedValue[] returned; // (if the analysis started without a return type)
 	this(Scope parent,FunctionDef fd){
 		super(parent,fd);
 	}
@@ -6173,6 +6182,7 @@ class BlockScope: NestedScope{
 	bool returns=false; // (on every path, see `returnsOnEveryPath`)
 	static if(language==silq) AbortingBranchEnd loweredLoopEnd; // (the end of the branch after a loop that does not exit normally, as without its lowering, see `restoreBeforeLoop` and `abortingBranchEnd`)
 	bool keepConstLocals=false; // (not forgotten when merging, e.g., for a `with` transformation)
+	static if(language==silq) bool isReturnFacts=false; // (without code: `facts` are all facts that are visible at a `return`, see `ReturnedValue`)
 	Fact[] facts; // (established for the code of this scope from where they are added on: by the condition of a branch or of the body of a `while` loop, by `assert`, or by the condition of a conditional in this scope whose other branch diverges, see `ast.semantic_.conditionFacts`; the types of the expressions analyzed in a scope where facts are visible have their uses of the variables that those facts relate at that scope, see `ast.semantic_.rescope`, and comparisons of types replace those variables by the representatives of their classes and compare the other values that the facts equate through their classes, see `ast.semantic_.factSubstitution`; where paths join, the types do not keep such uses, see `ast.semantic_.sanitize`)
 	Object factClasses; // (the classes of the facts that the last comparison at this scope used, for the next ones with the same facts, see `ast.semantic_.factClasses`)
 	SetX!Id loopChanged; // (of the body of a loop and of its entry scope: the names of the variables that the loop may change, see `ast.semantic_.loopChangedNames`, whose facts from outside of the loop do not hold in it, as its body sees the versions that it changes as those from before the loop, see `visibleFacts`)

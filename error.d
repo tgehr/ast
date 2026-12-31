@@ -51,19 +51,55 @@ abstract class ErrorHandler{
 	final void error(lazy string msg, Location loc) {
 		if(nerrorsAt.length<=suppress) nerrorsAt.length=suppress+1;
 		nerrorsAt[suppress]++;
-		return report(ErrorType.error, msg, loc);
+		return reportOrHold(ErrorType.error, msg, loc);
 	}
 	final void run_error(lazy string msg, Location loc) {
-		return report(ErrorType.run_error, msg, loc);
+		return reportOrHold(ErrorType.run_error, msg, loc);
 	}
 	final void warning(lazy string msg, Location loc) {
-		return report(ErrorType.warning, msg, loc);
+		return reportOrHold(ErrorType.warning, msg, loc);
 	}
 	final void note(lazy string msg, Location loc) {
-		return report(ErrorType.note, msg, loc);
+		return reportOrHold(ErrorType.note, msg, loc);
 	}
 	final void message(lazy string msg, Location loc) {
-		return report(ErrorType.message, msg, loc);
+		return reportOrHold(ErrorType.message, msg, loc);
+	}
+
+	struct Held{ // (see `hold`)
+		private size_t start;
+		private int nerrors, nerrorsHere;
+	}
+	private struct Message{
+		ErrorType ty;
+		string msg;
+		Location loc;
+	}
+	private Message[] held;
+	private int holding=0;
+	final Held hold() { // (the messages from here on are reported at the corresponding `release`, or never, with `drop`)
+		holding++;
+		return Held(held.length, nerrors, errorsHere());
+	}
+	final void release(Held h) {
+		if(--holding) return; // (an enclosing `hold` can still drop them)
+		auto messages=held;
+		held=null;
+		foreach(m;messages) {
+			if(m.ty <= ErrorType.run_error) nerrors--;
+			report(m.ty, m.msg, m.loc);
+		}
+	}
+	final void drop(Held h) {
+		holding--;
+		held=held[0..h.start];
+		nerrors=h.nerrors;
+		if(suppress<nerrorsAt.length) nerrorsAt[suppress]=h.nerrorsHere;
+	}
+	private final void reportOrHold(ErrorType ty, lazy string msg, Location loc) {
+		if(suppress||!holding) return report(ty, msg, loc);
+		if(ty <= ErrorType.run_error) nerrors++;
+		held~=Message(ty, msg, loc);
 	}
 
 	int getTabsize(){ return tabsize; }

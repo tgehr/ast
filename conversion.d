@@ -918,8 +918,7 @@ Ret!witness typeExplicitConversion(bool witness=false)(Expression from,Expressio
 	return typeof(return).init;
 }
 private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabeled){ // (for a coercion of a vector to a union of vectors: the value of the bound variable of its first layer for which the lengths are the same if those of the other layers are `0`, e.g., `m sub n` for `𝔹^m` and `⋃[k:!ℕ]. 𝔹^(n+k)`, which fails if `m<n`)
-	auto fv=cast(VectorTy)from;
-	if(!fv||to.dom!=ℕt(true)) return null;
+	if(to.dom!=ℕt(true)||!cast(VectorTy)from&&!cast(TupleTy)from) return null;
 	auto n=to.freshName(from);
 	auto u=to.relabel(n);
 	relabeled=u;
@@ -932,11 +931,10 @@ private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabe
 		others~=m;
 		member=ut.relabel(m).cod;
 	}
-	auto tv=cast(VectorTy)member;
-	if(!tv) return null;
+	enum maxComponents=64;
 	bool found=false;
 	ℤ factor=1; // (e.g., `2` for `2·i+1`)
-	Expression w=fv.num;
+	Expression w;
 	void subtract(Expression e){ // (`false` if another summand mentions the variable)
 		if(auto ae=cast(AddExp)e){
 			subtract(ae.e1);
@@ -963,8 +961,22 @@ private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabe
 		r.setSemCompleted();
 		w=r.eval();
 	}
-	subtract(tv.num);
-	if(found&&w&&factor!=1){
+	bool solve(Expression from,Expression member){ // (the first length in `member` that determines the variable, e.g., of the second component for `⋃[k:!ℕ]. 𝔹[]×𝔹^(k+1)`)
+		auto fv=cast(VectorTy)from,tv=cast(VectorTy)member;
+		if(fv&&tv){
+			w=fv.num;
+			found=false;
+			factor=1;
+			subtract(tv.num);
+			return found&&w||solve(fv.next,tv.next);
+		}
+		if(cast(ArrayTy)member) return false;
+		auto ft=from.isTupleTy(),tt=member.isTupleTy();
+		if(!ft||!tt||ft.length!=tt.length||ft.length>maxComponents) return false;
+		return iota(ft.length).any!(i=>solve(ft[i],tt[i]));
+	}
+	if(!solve(from,member)) return null;
+	if(factor!=1){
 		auto c=LiteralExp.makeInteger(factor);
 		c.loc=w.loc;
 		auto r=new IDivExp(w,c);

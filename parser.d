@@ -820,8 +820,10 @@ struct Parser{
 					scope(success) (cast(IndexExp)res).isArraySyntax=true;
 					mixin(rule!(IndexExp,Existing,q{left,empty}));
 				}
+				if(ttype==Tok!"..") return res=parseOpenSlice(left,iloc,null); // e.g., `x[..2]`
 				auto l=parseExpression(rbp!(Tok!","));
 				if(ttype==Tok!".."){
+					if(peek().type==Tok!"]") return res=parseOpenSlice(left,iloc,l); // e.g., `x[1..]`
 					nextToken();
 					auto r=parseExpression();
 					expect(Tok!"]");
@@ -1033,7 +1035,7 @@ struct Parser{
 		loop: try left = led(left,statement); catch(PEE err){error(err.msg);}
 		if(clbp() == -2 && rbp<lbp!(Tok!"==")){
 			try left = led(left,statement); catch(PEE err){error(err.msg);}
-			if(rbp<arrLbp[ttype]) goto loop;
+			if(rbp<clbp()) goto loop;
 		}
 		if(isPythonConditional()) left=parsePythonConditional(left); // e.g., `a if c else b`
 		return left;

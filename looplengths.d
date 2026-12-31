@@ -50,11 +50,16 @@ private struct Range{ // (values of a loop variable: `lows[k]≤i<highs[k]` for 
 	Polynomial[] lows,highs;
 	bool[] residues=[true];
 	Expression stride; // (if it is not `null`: every such value from the first or from the last one, whose remainder is not known)
-	Range dup(){ return Range(lows.dup,highs.dup,residues.dup,stride); }
+	bool aligned; // (the values before another one of the range, whose distance is a multiple of the step, see `LengthAnalysis.atIteration`)
+	Range dup(){ return Range(lows.dup,highs.dup,residues.dup,stride,aligned); }
 }
 
 Expression lengthAfterLoop(Expression loop,AppendedVector v,ref SetX!Id changed,Scope sc){ // (the length of `v` after the analyzed `loop`, which changes the variables `changed`, in terms of other variables, or `null` if it is not known)
 	return (new LengthAnalysis(v,changed,sc)).result(loop);
+}
+
+Expression lengthInLoop(ForExp loop,AppendedVector v,ref SetX!Id changed,Scope sc,bool end){ // (the length of `v` at the start (or at the `end`) of an iteration of the analyzed `loop`, in terms of its variable and of other variables from outside, or `null` if it is not known, e.g., `i` for `v` in `v:=[]; for i in 0..n{ v~=[i]; }`)
+	return (new LengthAnalysis(v,changed,sc)).atIteration(loop,end);
 }
 
 private final class LengthAnalysis{
@@ -94,6 +99,57 @@ private final class LengthAnalysis{
 		if(ar.failed) return null;
 		auto r=natural(total);
 		return r&&known(r)&&!r.freeIdentifiers.any!(id=>id.name.startsWith("__"))?r:null;
+	}
+
+	Expression atIteration(ForExp fe,bool end){ // (the sum over the earlier iterations, and over the current one if `end`)
+		auto range=fe.aggr.isRange;
+		auto var=fe.loopVar;
+		if(!range||!var||!var.name||!fe.bdy||var.name.name=="_"||var.name.name.startsWith("__")||!known(vector.length)) return null;
+		auto total=polynomial(vector.length);
+		auto current=new VarDecl(new Identifier(Id.intern("__current")));
+		current.loc=var.loc;
+		current.vtype=typeForDecl(var);
+		current.scope_=var.scope_;
+		current.setSemCompleted();
+		variables~=current;
+		facts~=forRangeFacts(range,use(current));
+		Range earlier;
+		if(ar.failed||!bounds(range,earlier)) return null;
+		ℤ step=1;
+		if(range.step){
+			auto s=simplified(range.step).asIntegerConstant(true);
+			if(s) step=s.get();
+		}
+		auto position=polynomial(use(current));
+		earlier.aligned=!end;
+		auto next=sum(position,constant(ℤ(1)));
+		if(step>0) earlier.highs=[end?next:position];
+		else earlier.lows=[end?position:next];
+		auto numFacts=facts.length;
+		variables~=var;
+		facts~=forRangeFacts(range,use(var));
+		Term[] inner,terms;
+		auto ok=appended(fe.bdy,inner);
+		variables=variables[0..$-1];
+		facts=facts[0..numFacts];
+		if(!ok||ar.failed||!appends) return null;
+		foreach(e;only(range.left,range.right)) facts~=naturalFact(e);
+		variables~=var;
+		foreach(t;inner) if(!summed(var,earlier.dup,t.guards,null,t.weight,0,terms)) return null;
+		variables=variables[0..$-1];
+		if(ar.failed||terms.any!(t=>t.guards.length!=0)) return null;
+		foreach(t;terms) Arithmetic.add(total,t.weight,ℚ(1));
+		auto r=natural(total);
+		if(ar.failed||!r||!known(r)||r.freeIdentifiers.any!(id=>id.id!=current.getId&&id.name.startsWith("__"))) return null;
+		MapSX!(Id,Expression) subst;
+		subst[current.getId]=mk!Identifier(var.loc,var.name.id);
+		Expression.CopyArgs args;
+		r=r.copy(args); // (without the analysis)
+		args.mapExp=(Expression x,ref Expression.CopyArgs args){
+			auto id=cast(Identifier)x;
+			return id&&id.id==current.getId?cast(Expression)mk!Identifier(id.loc,var.name.id):null;
+		};
+		return r.copy(args);
 	}
 
 	// constant ranges
@@ -433,6 +489,7 @@ private final class LengthAnalysis{
 			bool[] residues;
 			if(periodic(c,var,residues)){
 				if(!restrict(r.residues,residues,g.holds)) return false;
+				r.aligned=false;
 				continue;
 			}
 			bool equality=cast(EqExp)c||cast(NeqExp)c;
@@ -651,7 +708,7 @@ private final class LengthAnalysis{
 		if(r.stride){
 			if(mentions(weight,var)) return false;
 			auto distance=sum(high,low,ℚ(-1));
-			if(auto step=r.stride.asIntegerConstant(true)) total=quotient(sum(distance,constant(step.get()-1)),step.get());
+			if(auto step=r.stride.asIntegerConstant(true)) total=r.aligned?sum(Polynomial.init,distance,ℚ(1)/ℚ(step.get())):quotient(sum(distance,constant(step.get()-1)),step.get());
 			else{ // (as `vectorForLength`)
 				auto d=distance.byValue.any!(c=>c.den!=1)?null:natural(distance);
 				if(!d) return false;
@@ -677,7 +734,7 @@ private final class LengthAnalysis{
 			if(asConstant(low,constantLow)&&constantLow.den==1){ // (`(high+n-1-f) div n` values from the first one, `f`, below `high`)
 				foreach(k;0..n){
 					auto first=constantLow.num+k;
-					if(r.residues[cast(size_t)floormod(first,ℤ(n)).toLong()]) Arithmetic.add(count,quotient(sum(high,constant(ℤ(n)-1-first)),ℤ(n)),ℚ(1));
+					if(r.residues[cast(size_t)floormod(first,ℤ(n)).toLong()]) Arithmetic.add(count,r.aligned&&r.highs.length==1&&r.residues[0..n].count!(x=>x)==1?sum(Polynomial.init,sum(high,constant(-first)),ℚ(1)/ℚ(n)):quotient(sum(high,constant(ℤ(n)-1-first)),ℤ(n)),ℚ(1));
 				}
 			}else foreach(k;0..n) if(r.residues[k]) foreach(s;0..2){ // (`(x+n-1-k) div n` values below `x` for `x=high` and `x=low`)
 				Arithmetic.add(count,quotient(sum(s?low:high,constant(ℤ(n-1-k))),ℤ(n)),ℚ(s?-1:1));
