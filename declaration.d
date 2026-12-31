@@ -353,6 +353,7 @@ string notConsumedMessage(Declaration d){ // (a parameter could also be `const`)
 	import std.format:format;
 	auto p=cast(Parameter)d;
 	static if(language==silq) if(!p) p=openedParameter(d);
+	if(p&&p.scope_) if(auto fd=p.scope_.getFunction()) if(fd.elementOf) return describe(d)~" is not consumed"; // (not a parameter in the source, e.g., `x` in `[dup(x) for x in xs]`)
 	if(p) return format("%s `%s` is not consumed (perhaps return it or annotate it `const`)",p.kind,p.getName);
 	static if(language==silq) if(d.name&&componentName(d.name.id)) return describe(d)~" is not consumed";
 	return describe(d,d.kind)~" is not consumed (perhaps return it)";
@@ -1103,6 +1104,7 @@ class DeadMerge: DeadDecl{
 	bool quantumControl;
 	size_t numBranches=2;
 	bool declaredBefore=true; // (before the statement whose paths are merged)
+	bool unconsumed=false; // (reported by the merge, e.g., `q` for `if c{ measure(q); }`: not again for the statements around it)
 	Declaration goneMention; // (a `const` local of a branch that the type mentions)
 	private Declaration localDeclaration(out string where){ // (of a variable that only the statement declares, on some path or in a loop, whose name is `where`, e.g., `x` for `for i in 0..3 { x:=i; }`, or `null`)
 		import ast.scope_:BlockScope;
@@ -1150,6 +1152,7 @@ class DeadMerge: DeadDecl{
 		return consumedByErrorImpl(visited);
 	}
 	private bool consumedByErrorImpl(ref SetX!DeadDecl visited){
+		if(unconsumed) return true;
 		foreach(d;mergedFrom){
 			auto dd=cast(DeadDecl)d;
 			if(!dd||dd in visited) continue;

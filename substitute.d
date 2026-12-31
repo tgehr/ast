@@ -1693,7 +1693,7 @@ private void rescopeImpl(FunctionDef r,FunctionDef fd,LetRescope* let,ref BlockS
 			return r;
 		}
 		if(auto ve=cast(VectorForExp)e){
-			auto r=new VectorForExp(cast(ForExp)mapExp(ve.fe,args));
+			auto r=new VectorForExp(cast(ForExp)mapExp(ve.fe,args),ve.clauses);
 			r.fd=ve.fd?cast(FunctionDef)mapExp(ve.fd,args):null;
 			r.len=ve.len?rescopeCopy(ve.len):null;
 			fixup(r,ve);

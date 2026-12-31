@@ -1306,7 +1306,17 @@ class ProductTy: Type{
 		r=r.relabelAll(iota(names.length).map!(i=>names[i]?names[i]:r.names[i]).array);
 		MapSX!(Id,UnificationResult) nsubst;
 		foreach(k,v;subst) if(!names.canFind(k)) nsubst[k]=v;
+		MapSX!(Id,UnificationResult) before;
+		auto bound=r.names; // (`null` for those of a type without them, e.g., `a !→ b`)
+		auto dependent=!meet&&r.cod.hasAnyFreeVar(bound);
+		if(dependent) foreach(k,v;nsubst) before[k]=v;
 		auto res=dom.unify(r.dom,nsubst,!meet)&&cod.unify(r.cod,nsubst,meet);
+		bool escapes(ref MapSX!(Id,UnificationResult) result){ // (a variable stands for a type that mentions a parameter, e.g., `b:=!ℕ^n` for `a !→ b` and `∏(n:!ℕ). !ℕ^n`)
+			foreach(k,v;result) foreach(high;0..2) if(auto t=v.bound(!!high)) if(t.hasAnyFreeVar(bound)&&!(k in before&&before[k].bound(!!high) is t)) return true;
+			return false;
+		}
+		if(res&&dependent&&escapes(nsubst)) if(auto weak=eliminateNames(r.cod,bound)) // (`b:=!ℕ[]`)
+			if(dom.unify(r.dom,before,!meet)&&cod.unify(weak,before,meet)&&!before.byValue.any!(v=>only(false,true).any!(high=>v.bound(high)&&v.bound(high).hasAnyFreeVar(bound)))) nsubst=before;
 		foreach(k,v;nsubst) subst[k]=v;
 		return res;
 	}
@@ -1450,13 +1460,22 @@ class ProductTy: Type{
 	}
 	private Expression applyUnchecked(Expression arg,Scope target){
 		MapSX!(Id,Expression) subst;
+		static Expression value(Expression e){ // (e.g., `n` for an implicit duplicate of `n`)
+			e=e.eval();
+			if(!cast(Identifier)e||!e.implicitDup) return e;
+			Expression.CopyArgs cargs={preserveSemantic: true};
+			e=e.copy(cargs);
+			e.implicitDup=false;
+			e.constLookup=true;
+			return e;
+		}
 		if(isTuple){
 			auto targTy=arg.type.isTupleTy();
 			if(!targTy) return null; // (arg.type may be ⊥)
 			assert(!!tdom);
 			auto targ=cast(TupleExp)arg;
 			if(targ&&targ.length==names.length){
-				foreach(i,n;names) subst[n]=targ.e[i].eval();
+				foreach(i,n;names) subst[n]=value(targ.e[i]);
 			}else{
 				foreach(i,n;names){
 					auto exp=new IndexExp(arg,LiteralExp.makeInteger(i));
@@ -1467,7 +1486,7 @@ class ProductTy: Type{
 			}
 		}else{
 			assert(names.length==1);
-			subst[names[0]]=arg.eval();
+			subst[names[0]]=value(arg);
 		}
 		// the codomain moves from the expression context of the callee into a
 		// type used at the call site; transition it to the type context first
@@ -2135,7 +2154,11 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 		foreach(w;candidates) if(witnesses(w)) return w;
 	}
 	if(same.length&&witnesses(same[0])) return same[0];
-	if(!u.cod.hasFreeVar(n)) if(auto w=anyWitness(u.dom)) if(witnesses(w)) return w;
+	static bool hasNoElements(Expression type){ // (e.g., `⊥^0`, the type of `[]`, also as a part, e.g., of `⊥^0 × !ℕ`)
+		if(auto vt=cast(VectorTy)type) if(auto k=vt.num.asIntegerConstant(true)) if(k.get()==0) return true;
+		return type.subexpressions.any!((x){ if(auto vt=cast(VectorTy)x) if(auto k=vt.num.asIntegerConstant(true)) return k.get()==0; return false; });
+	}
+	if(!u.cod.hasFreeVar(n)||!tried.length&&hasNoElements(lhs)) if(auto w=anyWitness(u.dom)) if(witnesses(w)) return w; // (`0` for `⊥^0` and `⋃[j:!ℕ]. (!ℕ^j)[]`)
 	return null;
 }
 /// the type of `e` as the program states it, before its evaluation, e.g., `[!ℕ,!ℚ[]][1]` for `v:[!ℕ,!ℚ[]][1]`, whose type is `!ℚ[]`: unification tries it first, as the evaluation can lose structure that it matches, see `unionWitness`; or `null`
@@ -2584,6 +2607,27 @@ Expression weakenPartTypes(Expression type,scope bool delegate(Declaration) gone
 		if(stale(x)) if(auto w=eliminateVariables(x.type,gone)) c.type=w;
 	};
 	return type.copy(args).eval();
+}
+/// a supertype of `type` that does not mention the bound variables called `names`, e.g., `!ℕ[]` for `!ℕ^n` and `n`, or `null` if none is known
+Expression eliminateNames(Expression type,Id[] names){
+	MapSX!(Id,Expression) subst;
+	Declaration[] variables;
+	foreach(id;type.freeIdentifiers) if(names.canFind(id.id)&&id.id !in subst){
+		auto name=new Identifier(id.id);
+		name.loc=id.loc;
+		auto d=new VarDecl(name);
+		d.vtype=id.type;
+		d.loc=id.loc;
+		variables~=d;
+		auto use=new Identifier(id.id);
+		use.loc=id.loc;
+		use.meaning=d;
+		use.type=id.type;
+		use.constLookup=true;
+		use.setSemEvaluated();
+		subst[id.id]=use;
+	}
+	return variables.length?eliminateVariables(type.substitute(subst),(Declaration d)=>variables.canFind!(v=>v is d)):type;
 }
 private Expression eliminateVariablesImpl(Expression type,scope bool delegate(Declaration) eliminated,scope bool delegate(Declaration) packed){
 	bool mentions(Expression e){

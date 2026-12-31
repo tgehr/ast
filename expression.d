@@ -927,6 +927,7 @@ Expression makeIntConstant(ℤ v,Expression type){
 
 struct Id {
 	static __gshared MapSX!(string,Id) interned;
+	static __gshared SetX!Id primed; // (the names in the source that end with `'`: other such names are those of renamed variables, see `apos` and `ast.scope_.withoutPrimes`)
 	size_t raw = 0;
 
 	@property
@@ -3349,8 +3350,10 @@ class IteExp: Expression{
 		r.mergeWitnessNames=mergeWitnessNames;
 		r.mergeWitnessVars=mergeWitnessVars;
 		r.neverTaken=neverTaken;
+		r.filter=filter;
 		return r;
 	}
+	bool filter=false; // (of a vector comprehension, see `VectorForExp.clauses`: its condition has to be classical)
 	override string toString(){
 		bool othwForgets=othw&&othw.blscope_&&(othw.blscope_.forgottenVars.length||othw.blscope_.forgottenVarsOnEntry.length);
 		return _brk("if "~cond.toString() ~ " " ~ then.toString() ~ (othw&&othw.s.length||othwForgets?" else " ~ (!othwForgets&&othw.s.length==1&&cast(IteExp)othw.s[0]?othw.s[0].toString():othw.toString()):""));
@@ -3518,12 +3521,14 @@ class RepeatExp: Expression{
 	Expression num;
 	CompoundExp bdy;
 	bool noSplit=false;
+	bool lengthsKept=false; // (see `ForExp.lengthsKept`)
 	this(Expression num, CompoundExp bdy){
 		this.num=num; this.bdy=bdy;
 	}
 	override RepeatExp copyImpl(CopyArgs args){
 		auto r=new RepeatExp(num.copy(args),bdy.copy(args));
 		r.noSplit=noSplit;
+		r.lengthsKept=lengthsKept;
 		return r;
 	}
 	override string toString(){ return _brk("repeat "~num.toString()~" "~bdy.toString()); }
@@ -3751,7 +3756,12 @@ class ForExp: Expression{
 	override ForExp copyImpl(CopyArgs args){
 		auto r=new ForExp(var?var.copy(args):null,pattern?pattern.copy(args):null,aggr.copy(args),bdy.copy(args));
 		r.noSplit=noSplit;
-		static if(language==silq) r.container=container;
+		r.lengthsKept=lengthsKept;
+		r.comprehension=comprehension;
+		static if(language==silq){
+			r.container=container;
+			r.elementNames=elementNames;
+		}
 		if(args.preserveSemantic){
 			enforce(!fescope_&&!loopVar,"TODO");
 		}
@@ -3768,6 +3778,9 @@ class ForExp: Expression{
 	override bool isTotal(){ return aggr.isTotal()&&bdy.isTotal(); }
 
 	bool noSplit=false;
+	bool comprehension=false; // (of a vector comprehension, see `ast.semantic_.comprehensionLoops`)
+	bool lengthsKept=false; // (statements after the loop give the vectors to which it appends their exact lengths, see `ast.semantic_.keepLengths`)
+	static if(language==silq) Id[] elementNames; // (of a loop over the components of a vector: its variables)
 	static if(language==silq) Id container; // (the temporary from which each iteration of a loop over the components of a value takes the next one, see `ast.reverse.PreparedStatements`)
 	// semantic information
 	BlockScope fescope_;
@@ -4097,6 +4110,7 @@ class LetExp: Expression{
 	bool analyzed=false; // (a copy of an analyzed `let` expression renames its variables whose names are taken where it is analyzed again)
 	bool reanalyzing=false; // (a substituted copy of it is being analyzed again, see `ast.substitute.rescopeLet`)
 	LetExp original_; // (of a copy, also of a substituted one: the `let` expression of the source, see `ast.semantic_.generalLetExpSemantic`)
+	VectorForExp comprehension; // (the vector comprehension that it stands for, see `ast.semantic_.comprehensionLoops`)
 	bool forgetWrapper=false; // (made by the analysis around an expression for the forgets after it, see `ast.lastuse.LastUses`)
 	@property LetExp original(){ return original_?original_:this; }
 	private static void scopeOpenings(Expression x,scope void delegate(OpenExp) dg){ // (the openings that declare witnesses where `x` is, see `evalImpl`, not those within nested `let` expressions and functions, whose blocks bind them)
@@ -4226,6 +4240,7 @@ class LetExp: Expression{
 		auto r=new LetExp(ns,ne);
 		r.analyzed=analyzed;
 		r.original_=original;
+		r.comprehension=comprehension;
 		r.forgetWrapper=forgetWrapper;
 		return r;
 	}
@@ -4253,6 +4268,7 @@ class LetExp: Expression{
 	}
 	override string toString(){
 		//if(auto fwd=isForward()) return fwd.toString()~"/+*+/";
+		if(comprehension) return _brk(comprehension.toString());
 		numPrintedBlocks++;
 		scope(exit) numPrintedBlocks--;
 		if(s.s.length==1) return _brk(text("let ",s.s[0]," in ",e));
@@ -4662,10 +4678,32 @@ class VectorExp: Expression{
 
 class VectorForExp: Expression{
 	ForExp fe;
-	this(ForExp fe)in{
+	int clauses; // (the number of clauses after the first `for`: further `for`s and filters, which are nested statements around the element, e.g., `for i in 0..n{ if i%2=0{ for j in 0..i{ (i,j) } } }` for `[(i,j) for i in 0..n if i%2=0 for j in 0..i]`; the analysis replaces a comprehension with such clauses, see `ast.semantic_.comprehensionLoops`)
+	this(ForExp fe,int clauses=0)in{
 		assert(fe.bdy&&fe.bdy.s.length==1);
 	}do{
 		this.fe=fe;
+		this.clauses=clauses;
+	}
+	private static CompoundExp blockOf(Expression clause){
+		if(auto fe=cast(ForExp)clause) return fe.bdy;
+		return (cast(IteExp)clause).then;
+	}
+	static Expression[] clauseStatements(ForExp fe,int clauses){ // (the nested statements for all clauses, the outermost first)
+		Expression[] r=[fe];
+		foreach(_;0..clauses) r~=blockOf(r[$-1]).s[0];
+		return r;
+	}
+	static CompoundExp innermost(ForExp fe,int clauses){ // (the block with the element)
+		return blockOf(clauseStatements(fe,clauses)[$-1]);
+	}
+	private string clausesToString(){
+		string r=innermost(fe,clauses).s[0].toString();
+		foreach(x;clauseStatements(fe,clauses)){
+			if(auto ite=cast(IteExp)x) r~=" if "~ite.cond.toString();
+			else r~=" "~(cast(ForExp)x).toStringNoBody();
+		}
+		return "["~r~"]";
 	}
 	override VectorForExp copyImpl(CopyArgs args){
 		if(args.preserveSemantic&&fd&&isSemCompleted()){ // (an analyzed comprehension that is not analyzed again, e.g., the components of a variadic type whose element `checkIndex` evaluates: as for a lambda, the copy refers to the synthesized function, see `LambdaExp.copyImpl`)
@@ -4689,11 +4727,11 @@ class VectorForExp: Expression{
 			nfe.noSplit=fe.noSplit;
 			return new VectorForExp(nfe);
 		}
-		return new VectorForExp(fe.copy(args));
+		return new VectorForExp(fe.copy(args),clauses);
 	}
 	override string toString(){
 		if(fd) if(auto r=analyzedToString()) return _brk(r);
-		return _brk("["~fe.bdy.s[0].toString()~" "~fe.toStringNoBody()~"]");
+		return _brk(clausesToString());
 	}
 	private Expression[] analyzedStatements(){
 		if(!fd.body_||fd.params.length!=1||!fd.params[0].name) return null;
@@ -4767,7 +4805,7 @@ class VectorForExp: Expression{
 
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto vfe=cast(VectorForExp)rhs;
-		if(!vfe) return false;
+		if(!vfe||clauses!=vfe.clauses) return false;
 		if(fd&&vfe.fd){
 			if(!ctx.functionDefEquals(fd,vfe.fd)) return false;
 			auto a=fe.aggr,b=vfe.fe.aggr;
@@ -4822,7 +4860,7 @@ class VectorForExp: Expression{
 		auto nlen=len?len.substitute(subst,tt):null;
 		auto nlowered=lowered?lowered.substitute(subst,tt):null;
 		if(nfe is fe&&nfd is fd&&nlen is len&&nlowered is lowered) return this;
-		auto r=mk!VectorForExp(loc,nfe);
+		auto r=mk!VectorForExp(loc,nfe,clauses);
 		r.fd=nfd;
 		r.len=nlen;
 		r.lowered=nlowered;
@@ -4867,7 +4905,7 @@ class VectorForExp: Expression{
 	}
 	override Expression evalImpl(){
 		if(fd) if(auto r=evalElements()) return r;
-		if(fd) return this;
+		if(fd||clauses) return this;
 		auto naggr=fe.aggr.eval();
 		auto ns=fe.bdy.s[0].eval();
 		if(naggr is fe.aggr&&ns is fe.bdy.s[0])

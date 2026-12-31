@@ -7030,55 +7030,60 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 				auto stepInit=range.step;
 				stepDef=new DefineExp(stepName,stepInit);
 				stepDef.loc=range.step.loc;
-				if(range.leftExclusive==range.rightExclusive){
-					auto two=LiteralExp.makeInteger(2);
-					two.loc=range.step.loc;
-					auto add=mk!AddExp(range.step.loc,leftName.copy(cargsDefault),rightName.copy(cargsDefault));
-					modMatchName=new Identifier(freshName());
-					modMatchName.loc=range.step.loc;
-					auto modMatchInit=mk!IDivExp(range.step.loc,add,two);
-					modMatchDef=new DefineExp(modMatchName,modMatchInit);
-					modMatchDef.loc=range.step.loc;
-				}else{ // (see `LoweredForRange.leftStrict`)
-					bool isOne=false;
-					if(auto v=range.step.eval().asIntegerConstant())
-						isOne=util.among(v.get(),-1,1);
-					if(!isOne) modMatchName=range.leftExclusive?rightName:leftName;
-					else modMatchName=leftName;
+			}
+			auto aligns=alignsFirstValue(range);
+			if(range.step||aligns){
+				auto stepLoc=range.step?range.step.loc:range.loc;
+				Expression step(){
+					if(stepName) return stepName.copy(cargsDefault);
+					auto one=LiteralExp.makeInteger(1);
+					one.loc=stepLoc;
+					return one;
 				}
+				if(!aligns) modMatchName=leftName;
+				else if(range.leftExclusive==range.rightExclusive){
+					auto two=LiteralExp.makeInteger(2);
+					two.loc=stepLoc;
+					auto add=mk!AddExp(stepLoc,leftName.copy(cargsDefault),rightName.copy(cargsDefault));
+					modMatchName=new Identifier(freshName());
+					modMatchName.loc=stepLoc;
+					auto modMatchInit=mk!IDivExp(stepLoc,add,two);
+					modMatchDef=new DefineExp(modMatchName,modMatchInit);
+					modMatchDef.loc=stepLoc;
+				}else modMatchName=rightName;
 				Expression adjName=null;
 				if(modMatchName !is leftName){
 					auto sub=new SubExp(modMatchName.copy(cargsDefault),leftName.copy(cargsDefault));
 					sub.brackets++;
-					sub.loc=range.step.loc;
+					sub.loc=stepLoc;
 					adjName=new Identifier(freshName());
-					adjName.loc=range.step.loc;
-					auto adjInit=new ModExp(sub,stepName.copy(cargsDefault));
+					adjName.loc=stepLoc;
+					auto adjInit=new ModExp(sub,step());
 					adjDef=new DefineExp(adjName,adjInit);
-					adjDef.loc=range.step.loc;
+					adjDef.loc=stepLoc;
 				}
 				if(range.leftExclusive){
 					if(adjName){
 						auto zero=LiteralExp.makeInteger(0);
-						zero.loc=range.step.loc;
-						auto adjCond=mk!EqExp(range.step.loc,adjName.copy(cargsDefault),zero);
-						auto setAdj=mk!AssignExp(range.step.loc,adjName.copy(cargsDefault),stepName.copy(cargsDefault));
+						zero.loc=stepLoc;
+						auto adjCond=mk!EqExp(stepLoc,adjName.copy(cargsDefault),zero);
+						auto setAdj=mk!AssignExp(stepLoc,adjName.copy(cargsDefault),step());
 						auto setAdjBdy=new CompoundExp([setAdj]);
-						setAdjBdy.loc=range.step.loc;
+						setAdjBdy.loc=stepLoc;
 						adjIte=new IteExp(adjCond,setAdjBdy,null);
-						adjIte.loc=range.step.loc;
+						adjIte.loc=stepLoc;
 					}else{
-						adjUpd=new AddAssignExp(leftName.copy(cargsDefault),stepName.copy(cargsDefault));
-						adjUpd.loc=range.step.loc;
+						adjUpd=new AddAssignExp(leftName.copy(cargsDefault),step());
+						adjUpd.loc=stepLoc;
 					}
 				}
 				if(adjName){
 					startName=new Identifier(freshName());
-					startName.loc=range.step.loc;
+					startName.loc=stepLoc;
 					auto start=new AddExp(leftName.copy(cargsDefault),adjName.copy(cargsDefault));
-					start.loc=range.step.loc;
+					start.loc=stepLoc;
 					adjUpd=new DefineExp(startName,start);
-					adjUpd.loc=range.step.loc;
+					adjUpd.loc=stepLoc;
 				}
 			}else if(range.leftExclusive){
 				auto one=LiteralExp.makeInteger(1);

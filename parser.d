@@ -308,12 +308,14 @@ struct Parser{
 		handler.error(err,loc);
 	}
 	mixin ForeignSyntax; // (diagnostics for syntax from other languages)
-	static struct SavedState{ Anchor anchor; bool displayExpectErr; int mutedErrors; }
-	auto saveState(){muteerr++; return SavedState(code.pushAnchor(),displayExpectErr,mutedErrors);} // saves the state and mutes all error messages until the state is restored
+	immutable(char)* keptToken=null; // (that `missingExpression` did not skip)
+	static struct SavedState{ Anchor anchor; bool displayExpectErr; int mutedErrors; immutable(char)* keptToken; }
+	auto saveState(){muteerr++; return SavedState(code.pushAnchor(),displayExpectErr,mutedErrors,keptToken);} // saves the state and mutes all error messages until the state is restored
 	void restoreState(SavedState state){
 		muteerr--; code.popAnchor(state.anchor);
 		displayExpectErr=state.displayExpectErr;
 		mutedErrors=state.mutedErrors;
+		keptToken=state.keptToken;
 		ttype=tok.type;
 	}
 	Token peek(int x=1){
@@ -387,6 +389,15 @@ struct Parser{
 		if(ttype!=Tok!")" && ttype!=Tok!"}" && ttype!=Tok!"]" && ttype!=Tok!";") nextToken();
 		displayExpectErr = false;
 	}
+	Expression missingExpression(){ // (error recovery: a token that ends or separates expressions is left to the code around the missing one, e.g., `]` for `[1,2+]`, but skipped where it is found again)
+		bool again=tok.loc.rep.ptr is keptToken;
+		if(!again) error("found \""~tok.toString()~"\" when expecting expression");
+		if(!again&&util.among(ttype,Tok!")",Tok!"]",Tok!"}",Tok!"{",Tok!",",Tok!";")){
+			keptToken=tok.loc.rep.ptr;
+			displayExpectErr=false;
+		}else nextToken();
+		return new ErrorExp();
+	}
 	bool skip(TokenType type){
 		if(ttype != type) return false;
 		nextToken(); return true;
@@ -399,6 +410,7 @@ struct Parser{
 		else if(ttype==Tok!"λ") name="λ";
 		else{expectErr!"identifier"(); auto e=New!Identifier(string.init); e.loc=tok.loc; return e;}
 		displayExpectErr=true;
+		if(name.length&&name[$-1]=='\'') Id.primed.insert(Id.intern(name));
 		auto e=New!Identifier(name);
 		e.loc=tok.loc;
 		e.isTemporary=ttype==Tok!"_";
@@ -649,9 +661,11 @@ struct Parser{
 						auto ae=parseExpression(rbp!(Tok!","));
 						if(ttype==Tok!"for"){
 							auto fe=parseForNoBody();
-							fe.bdy=new CompoundExp([ae]);
-							fe.bdy.loc=ae.loc;
-							res=New!VectorForExp(fe);
+							int clauses=0;
+							fe.bdy=parseComprehensionClauses(ae,clauses);
+							res=New!VectorForExp(fe,clauses);
+						}else if(isMisplacedFilter()){
+							res=parseMisplacedFilter(ae);
 						}else{
 							res=New!VectorExp(parseArgumentList(Tok!"]",ae)[0]);
 						}
@@ -995,7 +1009,7 @@ struct Parser{
 			default: break;
 		}
 		Expression left;
-		try left = nud(allowLambda);catch(PEE err){error("found \""~tok.toString()~"\" when expecting expression");nextToken();return new ErrorExp();}
+		try left = nud(allowLambda);catch(PEE err) return missingExpression();
 		return parseExpression2(left, rbp, statement);
 	}
 	auto parseType(bool statement=false){ return parseExpression(rbp!(Tok!":"),false,statement); }
@@ -1373,6 +1387,28 @@ struct Parser{
 		return res=New!WhileExp(num,bdy);
 	}
 
+	CompoundExp parseComprehensionClauses(Expression element,ref int clauses){ // (the further clauses of a vector comprehension, as nested statements around its element, see `VectorForExp.clauses`)
+		Expression stm=element;
+		if(ttype==Tok!"for"){
+			clauses++;
+			auto fe=parseForNoBody();
+			fe.bdy=parseComprehensionClauses(element,clauses);
+			stm=fe;
+		}else if(ttype==Tok!"if"){
+			clauses++;
+			auto begin=tok.loc;
+			nextToken();
+			auto cond=parseExpression(rbp!(Tok!","));
+			auto loc=begin.to(cond.loc);
+			auto ite=New!IteExp(cond,parseComprehensionClauses(element,clauses),null);
+			ite.filter=true;
+			stm=ite;
+			stm.loc=loc;
+		}
+		auto r=new CompoundExp([stm]);
+		r.loc=stm.loc;
+		return r;
+	}
 	ForExp parseForNoBody(){
 		mixin(SetLoc!ForExp);
 		auto pythonHeader=isPythonForHeader(); // e.g., `for i in range(n):`

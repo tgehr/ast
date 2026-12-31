@@ -935,6 +935,7 @@ private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabe
 	auto tv=cast(VectorTy)member;
 	if(!tv) return null;
 	bool found=false;
+	ℤ factor=1; // (e.g., `2` for `2·i+1`)
 	Expression w=fv.num;
 	void subtract(Expression e){ // (`false` if another summand mentions the variable)
 		if(auto ae=cast(AddExp)e){
@@ -946,6 +947,15 @@ private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabe
 			if(id.id==n&&!found){ found=true; return; }
 			if(others.canFind(id.id)) return;
 		}
+		if(auto me=cast(MulExp)e) foreach(k;0..2){
+			auto x=k?me.e2:me.e1,y=k?me.e1:me.e2;
+			auto id=cast(Identifier)x;
+			auto c=y.asIntegerConstant();
+			if(id&&c&&c.get()>0&&(id.id==n&&!found||others.canFind(id.id))){
+				if(id.id==n){ found=true; factor=c.get(); }
+				return;
+			}
+		}
 		if(!w||e.hasFreeVar(n)||others.any!(m=>e.hasFreeVar(m))||!e.type||!isSubtype(e.type,ℕt(true))){ w=null; return; }
 		auto r=new NSubExp(w,e);
 		r.loc=e.loc;
@@ -954,6 +964,15 @@ private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabe
 		w=r.eval();
 	}
 	subtract(tv.num);
+	if(found&&w&&factor!=1){
+		auto c=LiteralExp.makeInteger(factor);
+		c.loc=w.loc;
+		auto r=new IDivExp(w,c);
+		r.loc=w.loc;
+		r.type=ℕt(true);
+		r.setSemCompleted();
+		w=r.eval();
+	}
 	return found&&w&&w.type&&isSubtype(w.type,ℕt(true))?w:null;
 }
 private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null,Expression[] same=null){

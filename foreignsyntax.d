@@ -247,6 +247,34 @@ mixin template ForeignSyntax(){
 		r.loc=then.loc.to(othw.loc);
 		return r;
 	}
+	/// whether the current token starts a filter before the `for` of a vector comprehension, e.g., `[i if i>2 for i in 0..n]`
+	bool isMisplacedFilter(){
+		if(foreignSyntaxDisabled||ttype!=Tok!"if") return false;
+		auto state=saveState();
+		scope(exit) restoreState(state);
+		nextToken();
+		for(int depth=0;;nextToken()){
+			switch(ttype){
+				case Tok!"(",Tok!"[": depth++; break;
+				case Tok!")",Tok!"]": if(--depth<0) return false; break;
+				case Tok!"for": if(!depth) return true; break;
+				case Tok!"{",Tok!"}",Tok!";",Tok!",",Tok!"then",Tok!"else",Tok!"if",Tok!"EOF": if(!depth||ttype!=Tok!",") return false; break;
+				default: break;
+			}
+		}
+	}
+	Expression parseMisplacedFilter(Expression element){
+		auto ifLoc=tok.loc;
+		nextToken();
+		auto cond=parseExpression(rbp!(Tok!","));
+		auto fe=parseForNoBody();
+		int clauses=0;
+		fe.bdy=parseComprehensionClauses(element,clauses);
+		string note="a filter follows the `for`, e.g., `[i for i in 0..n if i%2=0]`";
+		if(!clauses&&snippet(element)&&snippet(cond)&&fe.loc.rep.length<=60) note=format("a filter follows the `for`: `[%s %s if %s]`",snippet(element),fe.loc.rep,snippet(cond));
+		pitfall("unexpected `if`",ifLoc,note,element.loc.to(ptok.loc));
+		return New!ErrorExp();
+	}
 	/// whether the index at the current token is a slice as in Python, e.g., `x[:3]`, `x[1:]` or `x[::2]` (but not `x[1:3]`, which is an index with a type annotation)
 	bool isPythonSlice(){
 		if(foreignSyntaxDisabled) return false;

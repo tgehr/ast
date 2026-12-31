@@ -316,6 +316,39 @@ struct DummyWitnessContext{
 }
 
 import ast.lastuse;
+string withoutPrimes(string msg){ // (the names of renamed variables in backquotes as in the source, e.g., `n` for `n'`, unless the message also mentions another variable of that name)
+	import std.string: indexOf;
+	import std.uni: isAlphaNum;
+	import std.utf: decode;
+	if(msg.indexOf('\'')==-1) return msg;
+	MapSX!(string,string) names; // (without and with the primes, or the empty string if they are ambiguous)
+	string replaced(bool search){
+		string r;
+		size_t copied=0;
+		bool code=false;
+		for(size_t i=0;i<msg.length;){
+			auto start=i;
+			bool isWord(dchar c){ return isAlphaNum(c)||c=='_'||c>='₀'&&c<='₎'; }
+			auto c=decode(msg,i);
+			if(c=='`') code=!code;
+			if(!code||!isWord(c)) continue;
+			for(auto next=i;next<msg.length;i=next) if(!isWord(decode(msg,next))) break;
+			auto end=i;
+			while(i<msg.length&&msg[i]=='\'') i++;
+			auto name=msg[start..end],full=msg[start..i];
+			if(search){
+				auto known=names.getPtr(name);
+				names[name]=known&&*known!=full?"":full;
+			}else if(i!=end&&names[name].length&&Id.intern(full) !in Id.primed){
+				r~=msg[copied..end];
+				copied=i;
+			}
+		}
+		return r~msg[copied..$];
+	}
+	replaced(true);
+	return replaced(false);
+}
 enum Lookup{
 	consuming,
 	constant,
@@ -2537,9 +2570,9 @@ abstract class Scope{
 				}
 				msg=r~msg;
 			}
-			return msg;
+			return withoutPrimes(msg);
 		}
-	}else private static string sourceNames(string msg){ return msg; }
+	}else private static string sourceNames(string msg){ return withoutPrimes(msg); }
 	void error(lazy string err, Location loc){
 		static if(language==silq) imported!"ast.semantic_".postponeReturns(this);
 		handler.error(sourceNames(err),loc);
@@ -3678,6 +3711,20 @@ abstract class Scope{
 		return merge(false,exitScope);
 	}
 
+	struct Unconsumed{ // (a variable that the last merge into this scope reported)
+		Declaration decl;
+		bool missing; // (on another path, which consumes it or does not declare it)
+	}
+	Unconsumed[] unconsumed;
+	private void reportUnconsumed(Declaration sym,bool missing){
+		error(describe(sym)~" is not consumed", sym.loc);
+		unconsumed~=Unconsumed(sym,missing);
+	}
+	final bool declaredBeforeMerge(Declaration decl){ // (before the statement whose paths the last merge into this scope joined)
+		auto d=peekSymtab(decl.name.id,false);
+		auto dm=cast(DeadMerge)d;
+		return d&&(!dm||dm.declaredBefore);
+	}
 	bool merge(bool quantumControl,bool isLoop,NestedScope[] scopes...)in{
 		assert(scopes.length);
 		//debug assert(allowMerge);
@@ -3685,6 +3732,7 @@ abstract class Scope{
 		// scope(exit) writeln("MERGING\n",this,"\n",scopes.map!(sc=>text("nested: ",sc,"\nconsumed: ",sc.consumedOuter,"\nsplit: ",sc.splitVars,"\nmergedVars: ",sc.mergedVars,"\nproducedOuter: ",producedOuter)).join("\n"),"\nEND MERGE\n");
 		// imported!"util.io".writeln("MERGING: ",scopes.map!(sc=>sc.rnsymtab));
 		// imported!"util.io".writeln("MERGING: ",scopes.map!(sc=>sc.dependencies));
+		unconsumed=[];
 		if(!allowsLinear()){
 			assert(activeNestedScopes.empty);
 			return false; // (no nesting, so no merge)
@@ -4077,7 +4125,7 @@ abstract class Scope{
 					splitSym();
 					if(!scopes[0].canForgetAppend(sym)&&!consumedByError(sym.getId)&&!scopes[0].dependencyLostByError(sym)&&!unreachableMerge){
 						static if(language==silq) imported!"ast.semantic_".refreshAfterChange(sym,scopes[0]);
-						error(describe(sym)~" is not consumed", sym.loc);
+						reportUnconsumed(sym,true);
 						scopes[0].explainUnforgettable(sym);
 						errors=true;
 					}
@@ -4125,8 +4173,8 @@ abstract class Scope{
 								if(sym.isSemCompleted()&&osym.isSemCompleted()){
 									auto symOk=scopes[0].canForgetAppend(sym)||scopes[0].dependencyLostByError(sym),osymOk=sc.canForgetAppend(osym)||sc.dependencyLostByError(osym);
 									if((!symOk||!osymOk)&&!unreachableMerge){
-										error(describe(sym)~" is not consumed", sym.loc);
-										if(!nt) note(format("declared with incompatible types `%s` and `%s` in different branches",ot,st), osym.loc);
+										reportUnconsumed(sym,false);
+										if(!nt) note(format("declared with incompatible types `%s` and `%s` %s",ot,st,isLoop?"after and before an iteration":"in different branches"), osym.loc);
 										else if(!symOk) scopes[0].explainUnforgettable(sym);
 										else sc.explainUnforgettable(osym);
 										errors=true;
@@ -4148,7 +4196,7 @@ abstract class Scope{
 				if(auto gone=goneMention(type)) if(!visibleType(type)){ // (not merged, as for incompatible types on different paths)
 					splitSym();
 					if(!scopes[0].canForgetAppend(sym)&&!consumedByError(sym.getId)&&!scopes[0].dependencyLostByError(sym)&&!unreachableMerge){
-						error(describe(sym)~" is not consumed", sym.loc);
+						reportUnconsumed(sym,false);
 						scopes[0].explainUnforgettable(sym);
 						note(format("its type `%s` mentions `const` variable `%s`, which is not visible after its block",type,gone.getName),gone.loc);
 						errors=true;
@@ -4277,7 +4325,7 @@ abstract class Scope{
 					forgotten.insert(sym);
 					if(!sc.canForgetAppend(sym)&&!consumedByError(sym.getId)&&!sc.dependencyLostByError(sym)&&!unreachableMerge){
 						static if(language==silq) imported!"ast.semantic_".refreshAfterChange(sym,sc);
-						error(describe(sym)~" is not consumed", sym.loc);
+						reportUnconsumed(sym,true);
 						sc.explainUnforgettable(sym);
 						errors=true;
 					}
@@ -4370,6 +4418,7 @@ abstract class Scope{
 		foreach(sc;scopes){
 			mergeDeclProps(sc.declProps,sc.componentConstBlocks);
 		}
+		foreach(u;unconsumed) if(auto dm=deadMerges.getPtr(u.decl.name.id)) dm.unconsumed=true;
 		foreach(_,dm;deadMerges){
 			if(dm.mergedFrom.empty) continue;
 			if(cast(DeadDecl)dm.mergedFrom[0]&&this.isNestedIn(dm.mergedFrom[0].scope_)&&dm.mergedFrom.all!(d=>d is dm.mergedFrom[0])){ // TODO: avoid making dm in the first place?
