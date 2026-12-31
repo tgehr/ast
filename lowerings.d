@@ -173,11 +173,13 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 		args=annotateEmpty(args,(aggregate(args[0].type)?args[0]:args[1]).type,context);
 	auto e0=args[0],e1=args[1];
 	auto ty0=unfoldTypeVariables(e0.type),ty1=unfoldTypeVariables(e1.type); // (see `shape`)
-	if(!cast(TupleTy)ty0&&!cast(ArrayTy)ty0&&!cast(VectorTy)ty0){
+	auto conditional=conditionalType(ty0);
+	if(!conditional) conditional=conditionalType(ty1);
+	if(!conditional&&!cast(TupleTy)ty0&&!cast(ArrayTy)ty0&&!cast(VectorTy)ty0){
 		assert(!cast(TupleTy)ty1&&!cast(ArrayTy)ty1&&!cast(VectorTy)ty1);
 		return makeFunctionCall(OB.comparison,name,original,args,loc,context);
 	}
-	auto type0=e0.type,type1=e1.type;
+	auto type0=conditionalTypes?ty0:e0.type,type1=conditionalTypes?ty1:e1.type; // (the parameters do not depend on the facts at the comparison)
 	static if(language==silq){
 		ty0=withoutArrayLengths(ty0),ty1=withoutArrayLengths(ty1);
 		type0=withoutArrayLengths(type0),type1=withoutArrayLengths(type1);
@@ -557,10 +559,28 @@ Expression makeComparisonCall(string name,Expression original,Expression[] args,
 			}
 		}
 	}
-	auto ev=events(p0.type,p1.type);
+	auto ev=conditional?Events.init:events(p0.type,p1.type);
 	Expression[] body_;
 	Count none;
-	if(isEq){
+	if(conditional){ // (compared at the types for each value of the condition of a conditional type, see `ast.expression.conditionalType`)
+		CompoundExp compare(){
+			Expression operation(){
+				auto a=p0.copy(cargs),b=p1.copy(cargs);
+				if(cast(EqExp)original) return mk!EqExp(loc,a,b);
+				if(cast(NeqExp)original) return mk!NeqExp(loc,a,b);
+				if(cast(LtExp)original) return mk!LtExp(loc,a,b);
+				if(cast(LeExp)original) return mk!LeExp(loc,a,b);
+				if(cast(GtExp)original) return mk!GtExp(loc,a,b);
+				assert(!!cast(GeExp)original);
+				return mk!GeExp(loc,a,b);
+			}
+			Expression[] s;
+			ret(s,operation());
+			return compound(s);
+		}
+		auto choice=mk!IteExp(loc,paramType(conditional.cond,conditional.cond),compare(),compare());
+		body_~=choice;
+	}else if(isEq){
 		if(!ev.classical||!walk(body_,p0,p1,Pass.classical,none)){
 			if(ev.quantum) walk(body_,p0,p1,Pass.quantum,none);
 			ret(body_,makeMismatch(null,null));
@@ -708,7 +728,8 @@ Expression makeFunctionCall(OperatorBehavior behavior,string name,Expression ori
 	Expression fun=null;
 	string fullName="";
 	if(!fun){
-		auto suffix=getSuffix(behavior,name,args.map!(x=>x.type));
+		import ast.semantic_:rescope;
+		auto suffix=getSuffix(behavior,name,args.map!(x=>operandType(rescope(x.type,sc))));
 		fullName=name~(suffix!=""?"_"~suffix:"");
 		if(behavior==OB.genericPrelude){
 			fun=getPreludeSymbol(fullName,loc,sc);

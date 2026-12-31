@@ -2342,6 +2342,11 @@ abstract class Scope{
 					if(forget) meaning.earlyForgotten=null; // (the program forgets it: a later use is a use after the `forget`, not a sign that the early forget of its dependents was wrong, see `IllegalConsumedDecl`)
 					return true;
 				}
+				import ast.semantic_:openBeforeDependents,copyForTypes,liveTypeDependents;
+				if(!meaning.isSemError()){
+					auto dependents=liveTypeDependents(meaning,this);
+					if(!openBeforeDependents(meaning,dependents,this)) copyForTypes(meaning,id.loc,dependents,this);
+				}
 			}
 			if(!meaning.isSemError()){
 				error(format("cannot consume `const` %s `%s`",meaning.kind,id.displayName), id.loc);
@@ -3360,15 +3365,21 @@ abstract class Scope{
 			return !ite.cond.type.isClassical()||bs.returns||passesThrough(bs);
 		}else return true;
 	}
-	final Fact[] visibleFacts(){ // (of this scope and of the enclosing ones in the same function, also around loop bodies, but not those that mention the variables that the loops may change, whose versions in the bodies count as those before the loops, see `BlockScope.loopChanged`; the function of a loop of `--remove-loops` gets the facts at the loop for the variables that it captures or passes on unchanged, see `ast.semantic_.loopFunctionFacts`)
+	final Fact[] visibleFacts(size_t[]* ends=null){ // (`ends`: gets the numbers of the facts up to each scope, the innermost first; of this scope and of the enclosing ones in the same function, also around loop bodies, but not those that mention the variables that the loops may change, whose versions in the bodies count as those before the loops, see `BlockScope.loopChanged`; the function of a loop of `--remove-loops` gets the facts at the loop for the variables that it captures or passes on unchanged, see `ast.semantic_.loopFunctionFacts`)
 		import ast.semantic_:factMentions;
 		Fact[] r;
+		auto numFacts=size_t.max; // (of `s`)
+		bool first=true;
 		SetX!Id changed; // (by the loops whose bodies are around this scope, below `s`)
 		for(Scope s=this;s;s=s.parentScope()){
 			if(cast(RawProductScope)s) continue;
 			auto bs=cast(BlockScope)s;
 			if(!bs) break;
-			foreach(f;bs.facts) if(!changed.length||!factMentions(f,changed)) r~=f;
+			if(first&&BlockScope.outerFactsOnly) numFacts=bs.numCurrentFacts;
+			first=false;
+			foreach(f;bs.facts[0..min($,numFacts)]) if(!changed.length||!factMentions(f,changed)) r~=f;
+			if(ends) *ends~=r.length;
+			if(BlockScope.outerFactsOnly) numFacts=bs.numOuterFacts;
 			static if(language==silq) if(bs.isReturnFacts) break;
 			if(bs.isLoopBody||bs.isLoopEntry) foreach(n;bs.loopChanged) changed.insert(n);
 		}
@@ -3529,6 +3540,8 @@ abstract class Scope{
 		foreach(d;dependents)
 			if(!lastUses.canForget(d,true,false))
 				return false;
+		import ast.semantic_:neededByInverse,copyForTypes;
+		if(dependents.any!(d=>neededByInverse(d,this))&&copyForTypes(decl,use.loc,dependents,this)) return false; // (the inverse of a `with` transformation uses them, e.g., `y` for `n+=1` in `with{ const y:=dup(x); }do{ n+=1; }`)
 		Q!(BlockScope,CompoundExp[])[] continued;
 		foreach(d;dependents)
 			for(auto s=cast(NestedScope)this;s&&!cast(FunctionScope)s;s=cast(NestedScope)s.parent)
@@ -4041,8 +4054,9 @@ abstract class Scope{
 		// (the locals of the branches that the types of several merged variables mention become `const` locals of this scope, witnesses whose values each branch gives, so that the merge keeps the relations between the variables, e.g., the same length of `x:!ℕ^n` and `y:!ℕ^n` for a local `n` of a branch; also the lengths of vectors that differ between the branches, e.g., of `x:!ℕ^2` and `y:!ℕ^2` in one branch and `x:!ℕ^3` and `y:!ℕ^3` in the other)
 		MapSX!(Id,Expression) jointTypes;
 		VarDecl[] jointWitnesses;
+		import ast.semantic_:hasConditionalJoin;
 		if(!isLoop&&!quantumControl&&scopes.length<=2&&scopes.all!(sc=>LastUse.isBranch(sc)&&cast(BlockScope)sc))
-			jointTypes=mergeWitnesses(scopes,keys,&packs,&visibleType,&unfoldBranchTypeVariables,(Id id)=>!!(id in eagerIds)||!!(id in commonTypes)||!!(id in knownTypes),jointWitnesses);
+			jointTypes=mergeWitnesses(scopes,keys,&packs,&visibleType,&unfoldBranchTypeVariables,(Id id)=>!!(id in eagerIds)||!!(id in commonTypes)||!!(id in knownTypes)||hasConditionalJoin(id,[cast(Scope)scopes[0],cast(Scope)scopes[$-1]]),jointWitnesses);
 		SetX!Id mergedIds; // (the variables merged so far, see `mergedLater`)
 		auto byMentions=!isLoop&&scopes.all!(s=>LastUse.isBranch(s)); // (not the iterations of a loop, whose analysis compares the types of its states, which would mention the versions of its merges, see `ScopeState`)
 		bool mergedLater(Declaration psym){ // (the types of the versions of `psym` in the branches mention versions of other variables that are merged as well, but after it, whose merged versions the type of its merged version mentions instead, see `mergeTypeSubst`, which only joins the types where those are merged first, e.g., `v` for `if c { forget(v); n+=1; v:=vector(n,1:!𝔹); } else { forget(v); n+=2; v:=vector(n,1:!𝔹); }`, which has the type `!𝔹^n` after the conditional, not `!𝔹[]`)
@@ -4151,12 +4165,23 @@ abstract class Scope{
 						bool trivialSplit=sym.canonicalSource is osym.canonicalSource;
 						if(ot&&st){
 							if(auto kt=knownTypes.get(sym.getId,null)) ot=st=mergeTypeSubst.length?kt.substitute(mergeTypeSubst):kt; // (promoted as the types of the versions, with the merged versions of the variables that they mention, see `mergedVersion`)
+							static if(language==silq) if(quantumControl&&!trivialSplit&&conditionalTypes){ // (the types that the values have here, e.g., `𝔹^2` for `if c then 𝔹^2 else !ℕ` in the branch of `if c`)
+								import ast.semantic_:rescope;
+								ot=withKnownConditions(rescope(ot,this));
+								st=withKnownConditions(rescope(st,this));
+							}
 							if(quantumControl&&!trivialSplit){ // automatically promote to quantum if possible
 								if(auto qt=ot.getQuantum)
 									ot=qt;
 								if(isEmpty(ot)) if(auto qt=st.getQuantum) st=qt; // (e.g., the version after an erroneous assignment)
 							}
-							if(auto ct=commonTypes.get(sym.getId,null)) ot=st=ct;
+							if(auto ct=commonTypes.get(sym.getId,null)){
+								ot=st=ct;
+								static if(language==silq) if(quantumControl&&!trivialSplit&&conditionalTypes){
+									import ast.semantic_:rescope;
+									ot=st=withKnownConditions(rescope(ct,this));
+								}
+							}
 							Expression join(Expression ot,Expression st){ // (the type of each branch is a subtype under the facts of its own branch, e.g., not `!ℕ^n` for `!ℕ^n` in the branch of `if n=0` and `⋃[m:!ℕ]. !ℕ^0` in the other one)
 								import ast.semantic_:sanitize,rescope;
 								auto r=joinTypes(ot,st);
@@ -4165,9 +4190,22 @@ abstract class Scope{
 								if(p is r||isSubtype(ot,rescope(p,sc))&&isSubtype(st,rescope(p,scopes[0]))) return r;
 								return joinTypes(sanitize(ot,this),sanitize(st,this));
 							}
-							auto nt=ot&&st?join(ot,st):null;
-							if((goneConstLocals.length||goneLocals.length)&&(packs(ot)||packs(st))) // (the join of the types without the locals of the branches keeps the relations between their components, which the locals are packed into unions for, see `ast.type.eliminateVariables`)
+							import ast.semantic_:conditionalJoin;
+							Expression nt=null;
+							if(!isLoop&&!quantumControl&&ot&&st&&scopes.length==2){
+								auto vst=visibleType(st),vot=visibleType(ot); // (without the locals of the branches, e.g., `!ℕ[]` for an array with a witness)
+								nt=conditionalJoin(sym.getId,[vst?vst:st,vot?vot:ot],[cast(Scope)scopes[0],cast(Scope)sc],this);
+							}
+							auto conditional=!!nt;
+							if(!conditional) nt=ot&&st?join(ot,st):null;
+							if(!conditional&&(goneConstLocals.length||goneLocals.length)&&(packs(ot)||packs(st))) // (the join of the types without the locals of the branches keeps the relations between their components, which the locals are packed into unions for, see `ast.type.eliminateVariables`)
 								if(auto vot=visibleType(ot)) if(auto vst=visibleType(st)) if(auto vnt=join(vot,vst)) nt=vnt;
+							static if(language==silq) if(!nt&&ot&&st){ // (e.g., for values of the type `⋃[k:!ℕ]. !uint[k]`, or for `!uint[n]` in a loop that changes `n`)
+								import ast.type:joinMembers;
+								import ast.semantic_:sanitize;
+								bool changes(Declaration d){ return isLoop&&d.name&&scopes.any!(s=>s.rnsymtab.get(d.getId,null) is d)&&!scopes.all!(s=>s.rnsymtab.get(d.getId,null) is d); }
+								nt=joinMembers(sanitize(ot,this),sanitize(st,this),null,&changes);
+							}
 							if(isLoop) nt=widenUnions(nt,st); // (`st`: at the start of the iteration)
 							if(auto jt=jointTypes.get(sym.getId,null)) nt=jt;
 							if(!nt||quantumControl&&!trivialSplit&&nt.hasClassicalComponent()){
@@ -5916,6 +5954,8 @@ class CapturingScope(T): NestedScope{
 			parent.tryUncomputeTypeDependents(meaning,id); // (an update of the variable: its dependents that do not decay before the statement are forgotten early, as for an update there, see `ast.semantic_.closureUpdates` and `checkConsumable`)
 		static if(language==silq&&is(T==FunctionDef)) if(kind!=Lookup.constant&&!id.isSemError()&&(meaning.isLinear()||id.byRef||id.moved||meaning.name&&meaning.name.id in decl.consumingCaptures)){
 			if(auto mention=signatureMention(decl,meaning)){ // (the type of the function would mention the consumed variable, e.g., `t` for `λ(x:!𝔹^t){ t=3; return t; }`)
+				import ast.semantic_:copyForTypes;
+				copyForTypes(meaning,id.loc,cast(Parameter)mention?[cast(Declaration)mention]:null,origin);
 				origin.error(format("cannot consume `const` %s `%s`",meaning.kind,id.displayName),id.loc);
 				import ast.semantic_:typeDependency;
 				if(auto p=cast(Parameter)mention) origin.note(format("`%s` cannot be consumed because the %s of parameter `%s` depends on it",meaning.name,typeDependency(p,meaning),p.getName),p.loc);
@@ -6097,6 +6137,7 @@ class FunctionScope: CapturingScope!FunctionDef{
 	bool endByError=false; // (the inferred return type `𝟙` is only from the end of the body, which it may not reach but for an error, see `returnTypeUnknown`)
 	static if(language==silq) Q!(Scope,BlockScope[])[] pendingBranchOrders; // (of the conditionals of the function, see `checkBranchOrder`)
 	static if(language==silq) ReturnedValue[] returned; // (if the analysis started without a return type)
+	static if(language==silq) Expression[2][] uncheckedDifferences; // (`n` and `4` for the length `n sub 4` of `[i for i in 4..n]`, see `ast.semantic_.lengthMayFail`)
 	this(Scope parent,FunctionDef fd){
 		super(parent,fd);
 	}
@@ -6136,8 +6177,50 @@ class BlockScope: NestedScope{
 	this(Scope parent,Annotation restriction_=Annotation.none,RestrictionCause restrictionCause_=RestrictionCause.init){
 		super(parent);
 		if(parent&&parent.allowsLinear()) parent.nest(this);
+		if(auto bs=enclosingBlock()) numOuterFacts=bs.facts.length;
 		this.restriction_=restriction_;
 		this.restrictionCause_=restrictionCause_;
+	}
+	size_t numOuterFacts=0; // (the facts of the enclosing block that hold at the start of this one, which come before those that it establishes later, see `outerFactsOnly`)
+	BlockScope enclosingBlock(){
+		auto s=parentScope();
+		while(cast(RawProductScope)s) s=s.parentScope();
+		return cast(BlockScope)s;
+	}
+	static bool outerFactsOnly=false; // (after the analysis: the blocks have the facts of all of their statements, also of those after the current one, e.g., that `x` is false after `if x { return y; }`)
+	size_t numEntryFacts=size_t.max; // (those that hold before its first statement)
+	size_t numCurrentFacts=size_t.max; // (and at its current statement, for the code generator, see `outerFactsOnly`)
+	static if(language==silq){
+		private IdMapSX!(Expression,Q!(size_t,size_t)) factPositions; // (the numbers of the facts before and after its statements, from the first one with new facts)
+		final void startAnalysis(){
+			numEntryFacts=facts.length;
+			factPositions=typeof(factPositions).init;
+		}
+		final void recordPosition(Expression statement,size_t numBefore){ // (just analyzed; `numBefore`: the facts before it)
+			if(facts.length==numEntryFacts&&!factPositions.length) return;
+			size_t record(Expression statement,size_t numAfter){ // (returns the number before it)
+				auto ce=cast(CompoundExp)statement;
+				if(!ce||ce.blscope_){
+					factPositions[statement]=q(numBefore,numAfter);
+					return numBefore;
+				}
+				foreach_reverse(s;ce.s){ // (statements of this block, most of which were analyzed on their own)
+					auto p=factPositions.getPtr(s);
+					numAfter=p?(*p)[0]:record(s,numAfter);
+				}
+				return numAfter;
+			}
+			record(statement,facts.length);
+		}
+		final void enter(Expression statement){ // (the code generator reaches it)
+			if(!factPositions.length) return;
+			auto later=cast(IteExp)statement||cast(AssertExp)statement||cast(ObserveExp)statement||cast(ForExp)statement||cast(WhileExp)statement||cast(RepeatExp)statement||cast(DoWhileExp)statement; // (the facts that it establishes only hold after it; a definition uses them, e.g., the lengths of the arrays that it opens)
+			if(auto p=factPositions.getPtr(statement)) numCurrentFacts=later?(*p)[0]:(*p)[1];
+		}
+		final void leave(Expression statement){
+			if(!factPositions.length) return;
+			if(auto p=factPositions.getPtr(statement)) numCurrentFacts=(*p)[1];
+		}
 	}
 	Annotation restriction_;
 	RestrictionCause restrictionCause_;

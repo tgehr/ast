@@ -53,6 +53,33 @@ bool isNoOpConversion(Expression from,Expression to)in{
 	return isEqual(from,to,null); // (judgmental equality, e.g., `!uint[n]` and `!uint[3]` after `n:=3`)
 }
 
+private bool convertsToItself(Expression from,Expression to){ // (as `isNoOpConversion`, but the facts do not decide the conditions of conditional types: the code generator converts the representation of a value also in code before the statement that establishes them, see `ConditionalConversion`)
+	auto keeps=keepsConditions;
+	keepsConditions=true;
+	scope(exit) keepsConditions=keeps;
+	return isNoOpConversion(from,to);
+}
+class ConditionalConversion: Conversion{ // (to or from a type that depends on the condition `cond`, see `ast.expression.conditionalType`)
+	Expression cond;
+	Conversion[2] cases; // (for the values `false` and `true` of the condition, `null` for one that the known values and the facts exclude)
+	override string toString(){ return text(typeid(this),"(",cond,",",cases[1],",",cases[0],")"); }
+	this(Expression from,Expression to,Expression cond,Conversion[2] cases)in{
+		assert(cond&&(cases[0]||cases[1]));
+	}do{
+		this.cond=cond;
+		this.cases=cases;
+		super(from,to);
+	}
+}
+private Ret!witness conditionalConversion(bool witness)(IteExp ite,Expression from,Expression to,TypeAnnotationType annotationType,Expression[] same){ // (for each value of the condition of `ite`, one of the types)
+	import ast.semantic_:conditionValue;
+	Ret!witness[2] cases;
+	foreach(k,ref c;cases) c=typeExplicitConversion!witness(underCondition(from,ite.cond,!!k),underCondition(to,ite.cond,!!k),annotationType,null,same);
+	if(!cases[0]&&!cases[1]) return typeof(return).init;
+	if(!cases[0]||!cases[1]) if(conditionValue(ite.cond)!=(cases[1]?1:0)) return typeof(return).init;
+	static if(witness) return new ConditionalConversion(from,to,ite.cond,cases);
+	else return true;
+}
 class NoOpConversion: Conversion{
 	this(Expression type){
 		super(type,type);
@@ -912,6 +939,10 @@ class ParameterizedSubtypeConversion: Conversion{
 Ret!witness typeExplicitConversion(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null,Expression[] same=null){ // (`stated`: the type of the value that the program states, see `statedType`; `same`: the witnesses of the members at the same values, see `typeExplicitConversionImpl`)
 	if(auto r=typeExplicitConversionImpl!witness(from,to,annotationType,stated,same)) return r;
 	if(from&&to){ // (through the values of type variables, see `unfoldTypeVariables`)
+		if(conditionalTypes){
+			auto vfrom=withTypeVariableValues(from),vto=withTypeVariableValues(to);
+			if(vfrom !is from||vto !is to) if(auto r=typeExplicitConversionImpl!witness(vfrom,vto,annotationType,stated,same)) return r;
+		}
 		auto ufrom=unfoldTypeVariables(from),uto=unfoldTypeVariables(to);
 		if(ufrom !is from||uto !is to) return typeExplicitConversionImpl!witness(ufrom,uto,annotationType,stated,same);
 	}
@@ -944,6 +975,15 @@ private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabe
 		if(auto id=cast(Identifier)e){
 			if(id.id==n&&!found){ found=true; return; }
 			if(others.canFind(id.id)) return;
+		}
+		if(auto se=cast(NSubExp)e) if(w&&!se.e2.hasFreeVar(n)&&!others.any!(m=>se.e2.hasFreeVar(m))&&se.e2.type&&isSubtype(se.e2.type,ℕt(true))){ // (e.g., for `⋃[n:!ℕ]. 𝔹^4×𝔹^(n sub 3)`)
+			auto r=new AddExp(w,se.e2);
+			r.loc=e.loc;
+			r.type=ℕt(true);
+			r.setSemCompleted();
+			w=r.eval();
+			subtract(se.e1);
+			return;
 		}
 		if(auto me=cast(MulExp)e) foreach(k;0..2){
 			auto x=k?me.e2:me.e1,y=k?me.e1:me.e2;
@@ -990,9 +1030,10 @@ private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabe
 private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null,Expression[] same=null){
 	static if(witness){
 		if(isEmpty(from)) return new ExplosionConversion(from,to);
-		if(isNoOpConversion(from,to)) return new NoOpConversion(from,to);
+		if(conditionalTypes?convertsToItself(from,to):isNoOpConversion(from,to)) return new NoOpConversion(from,to);
 		if(isTypeTy(from)&&isTypeTy(to)&&isSubtype(from,to)) return new TypeConversion(from,to);
 	}else if(isEmpty(from)||isSubtype(from,to)) return true; // (as the conversion, also to a union whose witness a value of an empty type does not give, e.g., `⋃[t:!ℕ^2]. 𝔹^t[0]`)
+	if(auto ite=conditionalType(to)) return conditionalConversion!witness(ite,from,to,annotationType,same);
 	{ // (also where the check for a conversion does not compute it, e.g., for `x coerce !ℕ^k` with `x:⋃[n:!ℕ]. !ℕ^(n+1)`)
 		if(auto fu=cast(UnionTy)from){ // (each member, whose bound variables are the witnesses of the members of the layers of `to` at the same values, as for `UnionTy.isSubtypeImpl`)
 			auto n=fu.freshName([to]~same);
@@ -1033,6 +1074,7 @@ private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression fr
 			}
 		}
 	}
+	if(auto ite=conditionalType(from)) return conditionalConversion!witness(ite,from,to,annotationType,same);
 	static if(witness){
 		if(from.isClassical()&&!to.isClassical()){
 			auto cto=to.getClassical();
@@ -1202,6 +1244,7 @@ auto dispatchConversion(alias f,alias default_=unknownConvError,T...)(Conversion
 	if(auto tconv=cast(TransitiveConversion)conv) return f(tconv,forward!args);
 	if(auto tconv=cast(TypeConversion)conv) return f(tconv,forward!args);
 	if(auto uconv=cast(UnionPackConversion)conv) return f(uconv,forward!args);
+	if(auto cconv=cast(ConditionalConversion)conv) return f(cconv,forward!args);
 	if(auto uconv=cast(UnionUnpackConversion)conv) return f(uconv,forward!args);
 	if(auto qprom=cast(QuantumPromotion)conv) return f(qprom,forward!args);
 	if(auto nconv=cast(NumericConversion)conv) return f(nconv,forward!args);

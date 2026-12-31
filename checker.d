@@ -202,6 +202,9 @@ class Checker {
 
 	// Check statement, return true iff it definitely returns
 	StmtResult visStmt(ast_exp.Expression e) {
+		auto block = cast(ast_scope.BlockScope) nscope; // (as the code generator, see `ast.scope_.BlockScope.outerFactsOnly`)
+		if(block) block.enter(e);
+		scope(exit) if(block) block.leave(e);
 		return ast_exp.dispatchStm!((auto ref e)=>this.implStmt(e))(e);
 	}
 
@@ -298,6 +301,8 @@ class Checker {
 	}
 
 	StmtResult visCompoundStmt(ast_exp.CompoundExp e) {
+		if(e.blscope_ && e.blscope_ is nscope) e.blscope_.numCurrentFacts = e.blscope_.numEntryFacts;
+		scope(exit) if(e.blscope_ && e.blscope_ is nscope) e.blscope_.numCurrentFacts = size_t.max;
 		if(e.blscope_ && e.blscope_ is nscope) {
 			foreach(decl; e.blscope_.forgottenVarsOnEntry) {
 				getVar(decl, false, "forgottenVarsOnEntry", e);
@@ -950,6 +955,12 @@ class Checker {
 		visExpr(e.r);
 	}
 
+	private static bool anyCase(ast_exp.Expression type, scope bool delegate(ast_exp.Expression) holds) { // (for one of the types that a conditional type stands for, as the facts of its use decide, e.g., `!ℕ^2` for `y[0]` with `y:if x then !ℕ else !ℕ^2` in the `else` branch of `if x`, see `ast.expression.conditionalType`)
+		type = ast_exp.withTypeVariableValues(type);
+		auto ite = ast_exp.conditionalType(type);
+		if(!ite) return holds(type);
+		return anyCase(ast_exp.branchType(ite, true), holds) || anyCase(ast_exp.branchType(ite, false), holds);
+	}
 	void implExpr(ast_exp.IndexExp e) {
 		if(auto comp = e.componentCapture) if(holdsComponent(comp)) { // (as for a slice)
 			getVar(comp, true, "component capture", e);
@@ -969,7 +980,7 @@ class Checker {
 		visExpr(e.a);
 		auto expectedType = ast_ty.isEmpty(e.e.type) ? ast_ty.bottom : ast_sem.indexType(e.e.type, e.a); // (indexing an aggregate that diverges)
 		if(e.isClassical_ && expectedType) expectedType = ast_ty.getClassicalTy(expectedType);
-		assert(e.type == expectedType, format("index type mismatch: %s has type %s, indexed with %s results in %s instead of %s at %s", e.e, e.e.type, e.a, expectedType, e.type, e.loc));
+		assert(e.type == expectedType || anyCase(e.e.type, (ast_exp.Expression type) => e.type == ast_sem.indexType(type, e.a)), format("index type mismatch: %s has type %s, indexed with %s results in %s instead of %s at %s", e.e, e.e.type, e.a, expectedType, e.type, e.loc));
 	}
 
 	void getFunc(ast_decl.FunctionDef fd, ast_decl.Declaration[] capturedDecls, bool isBorrow, ast_exp.Expression causeExpr, ast_exp.Identifier[] recaptures = null) {
@@ -1597,6 +1608,12 @@ class Checker {
 			}
 			sc.strictScope = true;
 			sc.visConv(c.payload);
+		} else if(auto c = cast(ast_conv.ConditionalConversion)conv) {
+			auto prevInType = inType;
+			inType = true; // (as for the witness of a union)
+			visExpr(c.cond);
+			inType = prevInType;
+			foreach(sub; c.cases) if(sub) visConv(sub);
 		} else if(auto c = cast(ast_conv.TupleConversion)conv) {
 			foreach(sub; c.elements) {
 				visConv(sub);
@@ -1630,6 +1647,9 @@ class Checker {
 
 void checkFunction(ast_decl.FunctionDef fd) {
 	assert(fd.sstate == ast_exp.SemState.completed);
+	auto outerFactsOnly = ast_scope.BlockScope.outerFactsOnly;
+	ast_scope.BlockScope.outerFactsOnly = true;
+	scope(exit) ast_scope.BlockScope.outerFactsOnly = outerFactsOnly;
 	auto sc = new Checker(fd.fscope_, null);
 
 	foreach(decl; ast_sem.contextDecls(fd)) { // (with the component captures that the context holds instead of their aggregates, see `ast.semantic_.captureComponent`)

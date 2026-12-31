@@ -407,8 +407,13 @@ Expression evalNumericBinop(TokenType op)(Location loc, Expression ne1, Maybe!�
 			static if(op == Tok!"&&") return v1.get() != 0 ? ne2 : make(0);
 			else return v1.get() != 0 ? make(1) : ne2;
 		}
+		if(v2 && ne1.type && ne1.type.isClassical() && v2.get() == (op == Tok!"&&" ? 1 : 0)) return ne1;
 		return null;
 	} else {
+		static if(op == Tok!"∧" || op == Tok!"∨") if(!v1 != !v2 && ne1.type && ne1.type.isClassical() && ne2.type && ne2.type.isClassical()) {
+			auto v = v1 ? v1.get() : v2.get();
+			if(v == (op == Tok!"∧" ? 1 : 0)) return v1 ? ne2 : ne1;
+		}
 		if(!v1 || !v2) return null;
 		bool b1 = v1.get() != 0, b2 = v2.get() != 0;
 		static if(op == Tok!"∧") return make(b1 && b2);

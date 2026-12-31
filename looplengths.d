@@ -32,7 +32,7 @@ AppendedVector[] appendedVectors(CompoundExp bdy,Scope sc){ // (the variables wi
 		auto d=cast(VarDecl)sc.lookup(mk!Identifier(bdy.loc,n),false,true,Lookup.probing,null);
 		if(!d||d.isSemError()||d.isToplevelDeclaration()) continue;
 		auto vt=cast(VectorTy)unfoldTypeVariable(typeForDecl(d));
-		if(!vt||!vt.num.isSemCompleted()||vt.num.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))) continue; // (the latter for an array whose length the analysis opens, e.g., `r` after `r:=[]:!ℕ[];`)
+		if(!vt||!vt.num.isSemCompleted()||lengthMayFail(vt.num,sc)||vt.num.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))) continue; // (the latter for an array whose length the analysis opens, e.g., `r` after `r:=[]:!ℕ[];`)
 		r~=AppendedVector(n,vt.num);
 	}
 	return r;

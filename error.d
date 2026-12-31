@@ -68,21 +68,26 @@ abstract class ErrorHandler{
 
 	struct Held{ // (see `hold`)
 		private size_t start;
-		private int nerrors, nerrorsHere;
+		private int nerrors, nerrorsHere, separate;
 	}
 	private struct Message{
 		ErrorType ty;
 		string msg;
 		Location loc;
+		int separate;
 	}
+	int separate=0; // (the depth of analyses of other top-level definitions within the current one, which report their errors only once, see `drop`)
 	private Message[] held;
 	private int holding=0;
 	final Held hold() { // (the messages from here on are reported at the corresponding `release`, or never, with `drop`)
 		holding++;
-		return Held(held.length, nerrors, errorsHere());
+		return Held(held.length, nerrors, errorsHere(), separate);
 	}
 	final void release(Held h) {
 		if(--holding) return; // (an enclosing `hold` can still drop them)
+		reportHeld();
+	}
+	private final void reportHeld() {
 		auto messages=held;
 		held=null;
 		foreach(m;messages) {
@@ -90,16 +95,20 @@ abstract class ErrorHandler{
 			report(m.ty, m.msg, m.loc);
 		}
 	}
-	final void drop(Held h) {
-		holding--;
-		held=held[0..h.start];
-		nerrors=h.nerrors;
-		if(suppress<nerrorsAt.length) nerrorsAt[suppress]=h.nerrorsHere;
+	final void drop(Held h) { // (except for the messages of other top-level definitions, e.g., the errors in a function that a loop calls first)
+		import std.algorithm:filter,count;
+		import std.array:array;
+		auto kept=held[h.start..$].filter!(m=>m.separate>h.separate).array;
+		auto errors=cast(int)kept.count!(m=>m.ty<=ErrorType.run_error);
+		held=held[0..h.start]~kept;
+		nerrors=h.nerrors+errors;
+		if(suppress<nerrorsAt.length) nerrorsAt[suppress]=h.nerrorsHere+errors;
+		if(!--holding) reportHeld();
 	}
 	private final void reportOrHold(ErrorType ty, lazy string msg, Location loc) {
 		if(suppress||!holding) return report(ty, msg, loc);
 		if(ty <= ErrorType.run_error) nerrors++;
-		held~=Message(ty, msg, loc);
+		held~=Message(ty, msg, loc, separate);
 	}
 
 	int getTabsize(){ return tabsize; }

@@ -1227,6 +1227,10 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 	}
 	if(knownValuesEqual(a,b,*ctx)) return true;
 	if(!ctx.syntactic&&a.isSemCompleted()&&b.isSemCompleted()&&a.type&&b.type&&(isTypeTy(a.type)||isQNumeric(a))&&(isTypeTy(b.type)||isQNumeric(b))){ // (through the values of type variables, but not for judgmental equality, which distinguishes the variables, see `unfoldTypeVariables`)
+		if(conditionalTypes&&!keepsConditions){
+			auto va=withTypeVariableValues(a),vb=withTypeVariableValues(b);
+			if((va !is a||vb !is b)&&isEqual(va,vb,ctx)) return true;
+		}
 		auto ua=unfoldTypeVariables(a),ub=unfoldTypeVariables(b);
 		if(ua !is a||ub !is b) return isEqual(ua,ub,ctx);
 	}
@@ -1371,7 +1375,183 @@ Expression typeVariableValue(Declaration decl){ // (the value of a local type va
 	if(!vd.isSemFinal()) return null; // (e.g., being analyzed)
 	return definitionValue(decl,true);
 }
+bool keepsConditions=false; // (compare conditional types only for each value of their conditions, not by what is known about them, see `ast.conversion.ConditionalConversion`)
+bool conditionalTypes=false; // (the program has types that depend on a condition, see `conditionalType`)
+IteExp conditionalType(Expression type){ // (`type` if it is a type that depends on a classical condition, e.g., `if x then !ℕ else ⊥`, or `null`)
+	auto ite=conditionalTypes?cast(IteExp)type:null;
+	return ite&&ite.isSemCompleted()&&isType(ite)&&ite.cond.type&&ite.cond.type.isClassical()&&ite.then.s.length==1&&ite.othw&&ite.othw.s.length==1?ite:null;
+}
+bool hasConditionalType(Expression type){ return conditionalTypes&&type.subexpressions.any!(x=>!!conditionalType(x)); }
+Expression branchType(IteExp type,bool value){ return (value?type.then:type.othw).s[0]; } // (of a conditional type where its condition has this value)
+Expression conditionalTy(Expression cond,Expression then,Expression othw){ // (`if cond then then else othw` for types)
+	import ast.type:joinTypes;
+	static CompoundExp branch(Expression type){
+		auto r=mk!CompoundExp(type.loc,[type]);
+		r.type=type.type;
+		r.setSemCompleted();
+		return r;
+	}
+	if(then==othw) return then;
+	import ast.semantic_:unwrap;
+	if(auto ne=cast(UNotExp)unwrap(cond)) return conditionalTy(ne.e,othw,then);
+	auto r=mk!IteExp(cond.loc,cond,branch(then),branch(othw));
+	r.type=joinTypes(then.type,othw.type);
+	r.setSemCompleted();
+	return r.eval();
+}
+private Expression decideConditions(Expression type,scope int delegate(Expression) value){ // (`type` with the branches of the conditional types in it whose conditions have the value `1` or `0` by `value`, not `-1`)
+	if(!conditionalTypes||!type||type.isLeafType()||!type.isSemCompleted()) return type;
+	if(auto ite=conditionalType(type)){
+		auto v=value(ite.cond);
+		if(v>=0) return decideConditions(branchType(ite,v>0),value);
+		auto then=decideConditions(branchType(ite,true),value),othw=decideConditions(branchType(ite,false),value);
+		return then is branchType(ite,true)&&othw is branchType(ite,false)?type:conditionalTy(ite.cond,then,othw);
+	}
+	if(auto vt=cast(VectorTy)type){ // (with the kinds of the new components, see `withKnownKinds`)
+		auto next=decideConditions(vt.next,value);
+		return next is vt.next?type:vectorTy(next,vt.num);
+	}
+	if(auto at=cast(ArrayTy)type){
+		auto next=decideConditions(at.next,value);
+		return next is at.next?type:arrayTy(next);
+	}
+	if(auto tt=cast(TupleTy)type) return mapChanged!(t=>decideConditions(t,value))(tt);
+	bool decided(Expression x){ auto ite=conditionalType(x); return ite&&value(ite.cond)>=0; }
+	if(!type.subexpressions.any!decided||type.subexpressions.any!(x=>cast(LambdaExp)x||cast(LetExp)x||cast(FunctionDef)x)) return type;
+	Expression.CopyArgs args={preserveSemantic: true};
+	args.mapExp=(Expression x,ref Expression.CopyArgs args)=>decided(x)?decideConditions(x,value):null;
+	return type.copy(args).eval();
+}
+Expression joinUnderCondition(Expression cond,Expression then,Expression othw){ // (the type of a value with the type `then` where `cond` holds and `othw` where it does not, e.g., `(if x then !ℕ else 𝟙)^n` for `!ℕ^n` and `𝟙^n`)
+	if(then==othw) return then;
+	auto vt=cast(VectorTy)then,vo=cast(VectorTy)othw;
+	auto at=cast(ArrayTy)then,ao=cast(ArrayTy)othw;
+	if(vt&&vo&&isEqual(vt.num,vo.num,null)) return vectorTy(joinUnderCondition(cond,vt.next,vo.next),vt.num);
+	if(at&&ao) return arrayTy(joinUnderCondition(cond,at.next,ao.next));
+	auto tt=then.isTupleTy(),to=othw.isTupleTy();
+	if(tt&&to&&tt.length==to.length) return mapComponents!((a,b)=>joinUnderCondition(cond,a,b))(tt,to);
+	return conditionalTy(cond,then,othw);
+}
+bool sameCondition(Expression a,Expression b){ // (for all values of the variables that they mention, not only by the facts where they are used, e.g., not `x` and `y` in the branch of `if x&&y`)
+	EqualityContext ctx;
+	ctx.syntactic=true;
+	return isEqual(a,b,&ctx)||isEqual(knownForm(a,&ctx),knownForm(b,&ctx),&ctx);
+}
+Expression underCondition(Expression type,Expression cond,bool holds){ // (`type` where the condition `cond` has the value `holds`, see `conditionalType`)
+	import ast.semantic_:unwrap;
+	Expression[] conds;
+	bool[] values;
+	void add(Expression e,bool holds){ // (also the conditions that it is composed of, e.g., `x` and `y` for `x&&y` where it holds)
+		e=unwrap(e);
+		if(auto ne=cast(UNotExp)e) return add(ne.e,!holds);
+		conds~=e;
+		values~=holds;
+		if(holds){
+			if(auto ae=cast(AndExp)e){ add(ae.e1,true); add(ae.e2,true); }
+			if(auto ae=cast(AndThenExp)e){ add(ae.e1,true); add(ae.e2,true); }
+		}else{
+			if(auto oe=cast(OrExp)e){ add(oe.e1,false); add(oe.e2,false); }
+			if(auto oe=cast(OrElseExp)e){ add(oe.e1,false); add(oe.e2,false); }
+		}
+	}
+	add(cond,holds);
+	int value(Expression c){
+		c=unwrap(c);
+		foreach(i,x;conds) if(sameCondition(c,x)) return values[i];
+		if(auto ne=cast(UNotExp)c){ auto r=value(ne.e); return r<0?r:1-r; }
+		int both(Expression a,Expression b){ auto r=value(a),s=value(b); return !r||!s?0:r<0||s<0?-1:1; }
+		int either(Expression a,Expression b){ auto r=value(a),s=value(b); return r==1||s==1?1:r<0||s<0?-1:0; }
+		if(auto ae=cast(AndExp)c) return both(ae.e1,ae.e2);
+		if(auto ae=cast(AndThenExp)c) return both(ae.e1,ae.e2);
+		if(auto oe=cast(OrExp)c) return either(oe.e1,oe.e2);
+		if(auto oe=cast(OrElseExp)c) return either(oe.e1,oe.e2);
+		return -1;
+	}
+	return decideConditions(type,&value);
+}
+private Expression withKind(IteExp type,Expression then,Expression othw,Expression kind){
+	static CompoundExp branch(Expression type){
+		auto r=mk!CompoundExp(type.loc,[type]);
+		r.type=type.type;
+		r.setSemEvaluated();
+		return r;
+	}
+	auto r=mk!IteExp(type.loc,type.cond,branch(then),branch(othw));
+	r.type=kind;
+	r.setSemEvaluated();
+	return r;
+}
+private Expression withKind(Identifier type,Expression kind){
+	Expression.CopyArgs args={preserveSemantic: true};
+	auto r=type.copy(args);
+	r.type=kind;
+	r.setSemEvaluated();
+	return r;
+}
+Expression withKindsOf(Expression type,Expression other){ // (`type` with the kinds of the conditional types and type variables in `other`, which is the same type, see `withKnownKinds`)
+	if(!conditionalTypes||type is other||type.isLeafType()) return type;
+	auto ia=conditionalType(type),ib=conditionalType(other);
+	if(ia&&ib) return withKind(ia,withKindsOf(branchType(ia,true),branchType(ib,true)),withKindsOf(branchType(ia,false),branchType(ib,false)),ib.type);
+	if(cast(Identifier)type&&cast(Identifier)other) return type.type==other.type?type:withKind(cast(Identifier)type,other.type);
+	auto va=cast(VectorTy)type,vb=cast(VectorTy)other;
+	if(va&&vb) return vectorTy(withKindsOf(va.next,vb.next),va.num);
+	auto aa=cast(ArrayTy)type,ab=cast(ArrayTy)other;
+	if(aa&&ab) return arrayTy(withKindsOf(aa.next,ab.next));
+	auto ta=cast(TupleTy)type,tb=cast(TupleTy)other;
+	if(ta&&tb&&ta.length==tb.length) return mapComponents!withKindsOf(ta,tb);
+	return type;
+}
+Expression withKnownKinds(Expression type){ // (`type`, whose conditional types have the kinds of the branches that are known to be selected where they are used, see `withKnownConditions`, e.g., `if x then !𝔹 else 𝔹` is classical in the branch of `if x`; also type variables with such values)
+	import ast.type:joinTypes;
+	import ast.semantic_:conditionValue;
+	if(!conditionalTypes||!type||type.isLeafType()) return type;
+	if(auto ite=conditionalType(type)){
+		auto then=withKnownKinds(branchType(ite,true)),othw=withKnownKinds(branchType(ite,false));
+		auto v=conditionValue(ite.cond);
+		auto kind=v<0?joinTypes(then.type,othw.type):(v?then:othw).type;
+		if(!kind||kind==ite.type&&then is branchType(ite,true)&&othw is branchType(ite,false)) return type;
+		return withKind(ite,then,othw,kind);
+	}
+	if(auto id=cast(Identifier)type){
+		static if(language==silq) if(id.classical) return type;
+		auto value=id.typeVariableValue();
+		auto kind=value?withKnownKinds(value).type:null;
+		return !kind||kind==id.type||!value.subexpressions.any!(x=>!!conditionalType(x))?type:withKind(id,kind);
+	}
+	if(auto vt=cast(VectorTy)type){
+		auto next=withKnownKinds(vt.next);
+		return next is vt.next?type:vectorTy(next,vt.num);
+	}
+	if(auto at=cast(ArrayTy)type){
+		auto next=withKnownKinds(at.next);
+		return next is at.next?type:arrayTy(next);
+	}
+	if(auto tt=cast(TupleTy)type) return mapChanged!withKnownKinds(tt);
+	return type;
+}
+Expression withKnownConditions(Expression type){ // (`type` with the branches of the conditional types in it whose conditions the known values of variables and the facts where the type is used decide, e.g., `!ℕ` for `if x then !ℕ else ⊥` in the branch of `if x`)
+	import ast.semantic_:conditionValue;
+	return keepsConditions?type:decideConditions(type,(Expression c)=>conditionValue(c));
+}
+Expression withTypeVariableValues(Expression type){ // (as `unfoldTypeVariables`, but with the conditional types as they are for each value of their conditions: two types can be the same without the facts, which are visible only where one of them is used)
+	auto keeps=keepsConditions;
+	keepsConditions=true;
+	scope(exit) keepsConditions=keeps;
+	return unfoldTypeVariables(type);
+}
+Expression operandType(Expression type){ // (at which an operator uses a value of type `type`: the structure of the value of a type variable, or a common type of the branches of a conditional type whose condition is not known, if there is one, e.g., `!ℕ` for `if x then !𝔹 else !ℕ`)
+	type=unfoldTypeVariables(type);
+	auto ite=conditionalType(type);
+	if(!ite) return type;
+	import ast.type:joinTypes;
+	auto r=joinTypes(operandType(branchType(ite,true)),operandType(branchType(ite,false)));
+	return r?r:type;
+}
 Expression unfoldTypeVariable(Expression e){ // (the value of `e` if it is a local type variable, for the structure of the type, through the type variables that it mentions, e.g., `𝔹^n` for `t` after `s:=𝔹; t:=s^n;`, see `typeVariableValue`)
+	if(conditionalType(e)){ // (as the value of a type variable)
+		auto known=withKnownConditions(e);
+		return known is e?e:unfoldTypeVariable(known);
+	}
 	auto id=cast(Identifier)e;
 	if(!id) return e;
 	auto v=id.typeVariableValue();
@@ -1383,6 +1563,7 @@ Expression unfoldTypeVariable(Expression e){ // (the value of `e` if it is a loc
 Expression unfoldTypeVariables(Expression e,scope bool delegate(Declaration) which=null){ // (`e` with the values of the local type variables that it mentions, e.g., `𝔹^n` for `t` after `t:=𝔹^n`, see `typeVariableValue`; `which`: only those)
 	import ast.type:freeIdentifiers;
 	if(!e||e.isLeafType()||!e.isSemCompleted()) return e;
+	if(conditionalTypes&&!which) e=withKnownConditions(e);
 	bool any=false; // (usually, there is no type variable: then nothing is allocated)
 	foreach(id;e.freeIdentifiers) if((!which||id.meaning&&which(id.meaning))&&id.typeVariableValue()){ any=true; break; }
 	if(!any) return e;
@@ -1613,6 +1794,7 @@ class Identifier: Expression{
 				if(!ctx.lookup(meaning,r.meaning)) return false;
 				if(ctx.isBound(meaning)||ctx.isBound(r.meaning)) return true; // (the types of bound variables are determined by their definitions, e.g., more precisely in a substituted copy that is analyzed again)
 				if(ctx.byName&&meaning.getId!=r.meaning.getId) return false;
+				static if(language==silq) if(conditionalTypes&&classical==r.classical&&isType(this)&&isType(r)) return true; // (a type variable whose kinds can differ where they are known, see `withKnownKinds`)
 				return isEqual(valueType,r.valueType,&ctx);
 			}
 			if(id==r.id && isClassical(this)==isClassical(r) && meaning==r.meaning) {
@@ -1696,9 +1878,12 @@ class Identifier: Expression{
 	final Expression typeFromMeaning(Declaration meaning){
 		if(!meaning) return null;
 		import ast.semantic_:typeForDecl;
+		import ast.semantic_:rescope;
 		auto r=typeForDecl(meaning);
 		if((isType(r)||isQNumeric(r))&&classical) return getClassicalTy(r);
-		return r;
+		if(!conditionalTypes||!r||!scope_) return r;
+		r=rescope(r,scope_);
+		return type&&type==r?withKindsOf(r,type):r; // (a use that has a type keeps its kinds, as its scope can have the facts of later statements by now, see `withKnownKinds`)
 	}
 	final Expression typeFromMeaning(){
 		return typeFromMeaning(meaning);
@@ -1748,7 +1933,9 @@ class Identifier: Expression{
 	}
 	Expression typeVariableValue(){ // (the value of a local type variable, e.g., `𝔹^n` for `t` after `t:=𝔹^n`: the variable keeps it at run time, the analysis looks through it, see `unfoldTypeVariables`)
 		if(opaqueTypeVariable) return null;
-		return definitionValue(true);
+		auto r=definitionValue(true);
+		import ast.semantic_:rescope;
+		return conditionalTypes&&r&&scope_?rescope(r,scope_):r; // (the facts where it is used decide its conditions, e.g., `!ℕ` for `T` in the branch of `if x` after `T:=if x then !ℕ else 𝟙;`)
 	}
 	private Expression definitionValue(bool typeVariable){
 		if(byRef) return null; // TODO: why is this suddenly needed?
@@ -3354,7 +3541,15 @@ class IteExp: Expression{
 		return r;
 	}
 	bool filter=false; // (of a vector comprehension, see `VectorForExp.clauses`: its condition has to be classical)
-	override string toString(){
+	private @property bool isExpression(){ // (`if x then a else b`, not a statement)
+		if(!isSemCompleted()||!type||isUnit(type)||isEmpty(type)) return false;
+		return only(then,othw).all!(b=>b&&b.s.length==1&&!(b.blscope_&&(b.blscope_.forgottenVars.length||b.blscope_.forgottenVarsOnEntry.length)));
+	}
+	override @property int lprec(){ return isExpression?0:prInf; }
+	override @property int rprec(){ return isExpression?0:prInf; }
+	override string toString(){ return toStringImpl(prNone,prNone); }
+	override string toStringImpl(int cl,int cr){
+		if(isExpression) return _brk(text("if ",cond," then ",then.s[0]," else ",othw.s[0]),cl,cr);
 		bool othwForgets=othw&&othw.blscope_&&(othw.blscope_.forgottenVars.length||othw.blscope_.forgottenVarsOnEntry.length);
 		return _brk("if "~cond.toString() ~ " " ~ then.toString() ~ (othw&&othw.s.length||othwForgets?" else " ~ (!othwForgets&&othw.s.length==1&&cast(IteExp)othw.s[0]?othw.s[0].toString():othw.toString()):""));
 	}
@@ -3380,7 +3575,10 @@ class IteExp: Expression{
 	}
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		auto ite=cast(IteExp)rhs;
-		if(!ite) return false;
+		if(!conditionalType(this)) return ite&&unifyParts(ite,subst,meet);
+		return ite&&attempt(subst,(ref MapSX!(Id,UnificationResult) subst)=>unifyParts(ite,subst,meet))||unifyBranches(rhs,subst,meet);
+	}
+	private bool unifyParts(IteExp ite,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		return cond.unify(ite.cond,subst,meet)&&then.unify(ite.then,subst,meet)
 			&&(!othw&&!ite.othw||othw&&ite.othw&&othw.unify(ite.othw,subst,meet));
 	}
@@ -3389,6 +3587,22 @@ class IteExp: Expression{
 		if(!ite) return false;
 		return isEqual(cond,ite.cond,&ctx)&&isEqual(then,ite.then,&ctx)
 			&&isEqual(othw,ite.othw,&ctx);
+	}
+	private bool unifyBranches(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){ // (a type for each value of the condition, or only the known one)
+		import ast.semantic_:conditionValue;
+		if(!conditionalType(this)) return false;
+		auto v=conditionValue(cond);
+		return only(true,false).all!(k=>v>=0&&v!=k||branchType(this,k).unify(underCondition(rhs,cond,k),subst,meet));
+	}
+	override Expression combineTypesImpl(Expression rhs,bool meet,EqualityContext* here){ // (for each value of the condition)
+		import ast.type:combineTypes;
+		if(!conditionalType(this)) return super.combineTypesImpl(rhs,meet,here);
+		Expression[2] r;
+		foreach(k,ref x;r){
+			x=combineTypes(branchType(this,!!k),underCondition(rhs,cond,!!k),meet,here);
+			if(!x) return null;
+		}
+		return conditionalTy(cond,r[1],r[0]);
 	}
 	override Expression getClassical(){
 		static if(language==silq){
@@ -3427,6 +3641,19 @@ class IteExp: Expression{
 	override Expression evalImpl(){
 		auto ncond=cond.eval(),nthen=cast(CompoundExp)then.eval(),nothw=cast(CompoundExp)othw.eval();
 		assert(nthen&&nothw); // TODO: check statically
+		if(conditionalType(this)){ // (nested types that depend on the same condition, e.g., after a substitution)
+			import ast.semantic_:unwrap;
+			if(auto ne=cast(UNotExp)unwrap(ncond)){ // (`if x then b else a` for `if !x then a else b`)
+				auto r=new IteExp(ne.e,nothw,nthen);
+				r.loc=loc;
+				r.type=type;
+				r.setSemCompleted();
+				return r.eval();
+			}
+			nthen=cast(CompoundExp)underCondition(nthen,ncond,true);
+			nothw=cast(CompoundExp)underCondition(nothw,ncond,false);
+			assert(nthen&&nothw);
+		}
 		if(ncond.type&&ncond.type.isClassical()){ // (constant folding)
 			if(auto c=ncond.asIntegerConstant()){
 				auto branch=c.get()!=0?nthen:nothw;
@@ -3449,6 +3676,7 @@ class IteExp: Expression{
 	Expression condForget=null; // manual re-derivation of the condition
 	Declaration[2][] condKept; // (the variables that the condition reads whose values from before the branches `condForget` needs, as the branches change them, see `Scope.derivesConditionAgain`, with their versions that it mentions)
 	Expression[] condKeptReads; // (the reads of components of such variables that it shares with the condition, whose values from before the branches it needs)
+	MapSX!(Id,Expression) conditionalVariables; // (see `ast.semantic_.conditionalVariables`)
 	byte neverTaken=-1; // (the branch that a literal condition never takes, as written: 1 for `then`, 2 for `othw`, 0 for neither or where that branch is empty; decided by the first analysis or before a transformation changes the branches, and kept by copies, also where a substitution makes the condition constant, see `ast.semantic_.decideNeverTaken`)
 	bool opensArrays; // (the arrays that its branches define again are opened, see `ast.semantic_.openUpdatedVariable`)
 	Id[] mergeWitnessNames; // (of the witnesses of its merge, which the analysis of a copy reuses, see `ast.scope_.Scope.mergeWitnesses`)

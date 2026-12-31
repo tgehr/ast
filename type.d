@@ -174,6 +174,10 @@ bool isSubtype(Expression lhs,Expression rhs,EqualityContext* ctx=null){
 private bool isSubtypeUncached(Expression lhs,Expression rhs,EqualityContext* ctx,Expression[] same=null){ // (`same`: see `UnionTy.isSubtypeImpl`)
 	if(isSubtypeShallow(lhs,rhs,ctx,same)) return true;
 	if(lhs&&rhs){ // (through the values of type variables, see `unfoldTypeVariables`)
+		if(conditionalTypes&&!keepsConditions){
+			auto vl=withTypeVariableValues(lhs),vr=withTypeVariableValues(rhs);
+			if((vl !is lhs||vr !is rhs)&&isSubtypeShallow(vl,vr,ctx,same)) return true;
+		}
 		auto ul=unfoldTypeVariables(lhs),ur=unfoldTypeVariables(rhs);
 		if(ul !is lhs||ur !is rhs) return isSubtypeShallow(ul,ur,ctx,same);
 	}
@@ -184,6 +188,10 @@ private bool isSubtypeShallow(Expression lhs,Expression rhs,EqualityContext* ctx
 	assert(lhs.isSemEvaluated());
 	assert(rhs.isSemEvaluated());
 	if(lhs is rhs) return true;
+	if(conditionalTypes){ // (for each value of the condition)
+		if(auto ite=conditionalType(rhs)) return isEmpty(lhs)||isEqual(lhs,rhs,ctx)||only(true,false).all!(k=>isSubtype(underCondition(lhs,ite.cond,k),branchType(ite,k),ctx));
+		if(!cast(UnionTy)rhs) if(auto ite=conditionalType(lhs)) return only(true,false).all!(k=>isSubtype(branchType(ite,k),underCondition(rhs,ite.cond,k),ctx));
+	}
 	auto lhsClassical=lhs.isClassical(),rhsClassical=rhs.isClassical();
 	if(lhsClassical&&!rhsClassical&&!isEmpty(lhs)) { // (empty types are classical, but may have quantum components)
 		rhs = rhs.getClassical();
@@ -223,7 +231,7 @@ Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext*
 	if(isEmpty(lhs)) return meet?lhs:rhs;
 	if(isEmpty(rhs)) return meet?rhs:lhs;
 	auto result = l.combineTypesImpl(r,meet,here);
-	if(!result&&cast(UnionTy)r&&!cast(UnionTy)l) result=r.combineTypesImpl(l,meet,here); // (see `UnionTy.combineTypesImpl`)
+	if(!result&&(cast(UnionTy)r&&!cast(UnionTy)l||conditionalType(r)&&!conditionalType(l))) result=r.combineTypesImpl(l,meet,here); // (see `UnionTy.combineTypesImpl` and `IteExp.combineTypesImpl`)
 	if(!result){ // (through the values of type variables, see `unfoldTypeVariables`)
 		import ast.semantic_:withJoinedSizes;
 		if(isSubtype(l,r,here)) return meet?lhs:here?rhs:withJoinedSizes(rhs,[lhs]);
@@ -237,6 +245,36 @@ Expression combineTypes(Expression lhs,Expression rhs,bool meet,EqualityContext*
 
 Expression joinTypes(Expression lhs,Expression rhs,EqualityContext* here=null){
 	return combineTypes(lhs,rhs,false,here);
+}
+/// as `joinTypes`, but members of unions that the analysis opened have the join of the unions if they have no other one, e.g., `⋃[k:!ℕ]. !uint[k]` for `!uint[k₍₀₎]` and `!uint[k₍₁₎]` (`bound`: further variables whose values the unions can keep)
+Expression joinMembers(Expression lhs,Expression rhs,EqualityContext* here=null,scope bool delegate(Declaration) bound=null){
+	if(auto r=joinTypes(lhs,rhs,here)) return r;
+	static if(language==silq){
+		if(!lhs||!rhs) return null;
+		bool packed(Declaration d){ return isUnionWitness(d)||d.name&&d.getName.canFind("₍")||bound&&bound(d); } // (also a variable that the lowering of a loop declares for a witness)
+		auto l=eliminateVariables(lhs,&packed,&packed),r=eliminateVariables(rhs,&packed,&packed);
+		if(!l||!r) return null;
+		if(l !is lhs||r !is rhs) if(auto j=joinTypes(l,r,here)) return j;
+		static bool hasUnion(Expression type){ return type.subexpressions.any!(x=>!!cast(UnionTy)x); }
+		return hasUnion(l)||hasUnion(r)?joinTypes(withAnyWidths(l),withAnyWidths(r),here):null; // (not for integers of different widths otherwise, e.g., `!uint[2]` and `!uint[3]`)
+	}else return null;
+}
+static if(language==silq) private Expression withAnyWidths(Expression type){ // (a supertype with unions over all widths of integers, e.g., `⋃[k:!ℕ]. uint[k]` for `uint[n+1]`)
+	if(isFixedIntTy(type)){
+		auto ce=cast(CallExp)type;
+		if(!ce) return type;
+		auto name=Id.s!"k";
+		auto cod=new CallExp(ce.e,varTy(name,ℕt(true)),ce.isSquare,ce.isClassical_);
+		cod.loc=ce.loc;
+		cod.type=ce.type;
+		cod.setSemEvaluated();
+		return unionTy(name,ℕt(true),cod);
+	}
+	if(auto ut=cast(UnionTy)type) return unionOf(ut.name,ut.dom,withAnyWidths(ut.cod));
+	if(auto vt=cast(VectorTy)type) return vectorTy(withAnyWidths(vt.next),vt.num);
+	if(auto at=cast(ArrayTy)type) return arrayTy(withAnyWidths(at.next));
+	if(auto tt=cast(TupleTy)type) return mapComponents!withAnyWidths(tt);
+	return type;
 }
 Expression meetTypes(Expression lhs,Expression rhs,EqualityContext* here=null){
 	return combineTypes(lhs,rhs,true,here);
@@ -609,7 +647,7 @@ class TupleTy: Type,ITupleTy{
 			return "∏("~parts.join("~")~")";
 		}
 		string addp(Expression a){
-			if(cast(FunTy)a||cast(UnionTy)a) return "("~a.toString()~")";
+			if(cast(FunTy)a||cast(UnionTy)a||cast(IteExp)a) return "("~a.toString()~")";
 			return a.toString();
 		}
 		return types.map!(a=>a.isTupleTy()&&a!=unit?"("~a.toString()~")":addp(a)).join(" × ");
@@ -721,7 +759,7 @@ class ArrayTy: Type{
 		return new ArrayTy(next.copy(args));
 	}
 	override string toString(){
-		bool p=cast(FunTy)next||cast(UnionTy)next||cast(VectorTy)next||next.isTupleTy()&&next!=unit; // (`(𝔹^n)[]`, not `𝔹^n[]`, which is `𝔹^(n[])`)
+		bool p=cast(FunTy)next||cast(UnionTy)next||cast(IteExp)next||cast(VectorTy)next||next.isTupleTy()&&next!=unit; // (`(𝔹^n)[]`, not `𝔹^n[]`, which is `𝔹^(n[])`)
 		return p?"("~next.toString()~")[]":next.toString()~"[]";
 	}
 	override bool isConstant(){ return next.isConstant(); }
@@ -845,7 +883,7 @@ class VectorTy: Type, ITupleTy{
 	override string toString(){
 		import ast.parser: rbp;
 		import ast.lexer: Tok;
-		bool p=cast(FunTy)next||cast(UnionTy)next||cast(VectorTy)next||next.isTupleTy&&next!=unit; // (`(𝔹^n)^2`, not `𝔹^n^2`, which is `𝔹^(n^2)`)
+		bool p=cast(FunTy)next||cast(UnionTy)next||cast(IteExp)next||cast(VectorTy)next||next.isTupleTy&&next!=unit; // (`(𝔹^n)^2`, not `𝔹^n^2`, which is `𝔹^(n^2)`)
 		return (p?"("~next.toString()~")^":next.toString()~"^")~(cast(PowExp)num?"("~num.toString()~")":num.toStringImpl(rbp!(Tok!"^"),Expression.prNone)); // (`𝔹^(2 ^ n)`, not `𝔹^2 ^ n`)
 	}
 	override bool isConstant(){ return next.isConstant() && num.isConstant(); }
@@ -1138,7 +1176,7 @@ class ProductTy: Type{
 			string d;
 			string addp(bool const_,Expression a,string del="()"){
 				auto paramKind=getParamKind(const_);
-				if(cast(ProductTy)a||cast(UnionTy)a) return del[0]~(paramKind?paramKind~"(":"")~a.toString()~(paramKind?")":"")~del[1];
+				if(cast(ProductTy)a||cast(UnionTy)a||cast(IteExp)a) return del[0]~(paramKind?paramKind~"(":"")~a.toString()~(paramKind?")":"")~del[1];
 				if(a.isTupleTy()) return (paramKind?paramKind~"(":"")~a.toString()~(paramKind?")":"");
 				return paramKind~a.toString();
 			}
@@ -2034,7 +2072,7 @@ private Expression withoutLayers(Expression type){ // (a union that is a join, w
 	auto cod=withoutLayers(ut.cod),r=unionOf(ut.name,ut.dom,cod);
 	return cod is ut.cod&&cast(UnionTy)r?type:r;
 }
-private Expression anyWitness(Expression dom){ // (a value of the domain of a union whose members do not mention the bound variable, e.g., for `⋃[m:!ℕ]. !ℕ^0`, or `null`)
+Expression anyWitness(Expression dom){ // (a value of the domain of a union whose members do not mention the bound variable, e.g., for `⋃[m:!ℕ]. !ℕ^0`, or `null`)
 	if(!dom.isClassical()) return null;
 	auto type=isNumericTy(dom);
 	if(type==NumericType.none) return null;
@@ -2171,7 +2209,7 @@ Expression unionWitness(Expression lhs,UnionTy rhs,out UnionTy relabeled,Equalit
 		if(auto vt=cast(VectorTy)type) if(auto k=vt.num.asIntegerConstant(true)) if(k.get()==0) return true;
 		return type.subexpressions.any!((x){ if(auto vt=cast(VectorTy)x) if(auto k=vt.num.asIntegerConstant(true)) return k.get()==0; return false; });
 	}
-	if(!u.cod.hasFreeVar(n)||!tried.length&&hasNoElements(lhs)||!combiningTypes&&cast(UnionTy)u.cod) if(auto w=anyWitness(u.dom)) if(witnesses(w)) return w; // (`0` for `⊥^0` and `⋃[j:!ℕ]. (!ℕ^j)[]`, or where the bound variables are not unique, e.g., for `!𝔹^3` and `⋃[n:!ℕ][m:!ℕ]. !𝔹^(((n+1)+n)+m)`)
+	if(!u.cod.hasFreeVar(n)||!tried.length&&(hasNoElements(lhs)||u.cod.subexpressions.any!(x=>!!conditionalType(x)))||!combiningTypes&&cast(UnionTy)u.cod) if(auto w=anyWitness(u.dom)) if(witnesses(w)) return w; // (`0` for `⊥^0` and `⋃[j:!ℕ]. (!ℕ^j)[]`, or where the bound variables are not unique, e.g., for `!𝔹^3` and `⋃[n:!ℕ][m:!ℕ]. !𝔹^(((n+1)+n)+m)`)
 	return null;
 }
 /// the type of `e` as the program states it, before its evaluation, e.g., `[!ℕ,!ℚ[]][1]` for `v:[!ℕ,!ℚ[]][1]`, whose type is `!ℚ[]`: unification tries it first, as the evaluation can lose structure that it matches, see `unionWitness`; or `null`

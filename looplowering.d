@@ -5002,28 +5002,39 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			if(auto we=cast(WhileExp)e) return we.bdy;
 			return null;
 		}
-		static if(language==silq) static int lastAt(Expression[] ss,Id v){ // (1: forgotten by the last statement of `ss` that forgets or defines `v`, also within nested statements, 2: defined, 0: neither)
+		static if(language==silq) static int lastAt(Expression[] ss,Id v,bool quantum=false){ // (1: forgotten by the last statement of `ss` that forgets or defines `v`, also within nested statements, or if it is `quantum`, consumed by a definition, e.g., `y:=v;`, 2: defined, 0: neither)
+			static bool consumes(Expression e,Id v){
+				e=unwrap(e);
+				if(auto id=cast(Identifier)e) return id.id==v;
+				if(auto tpl=cast(TupleExp)e) return tpl.e.any!(x=>consumes(x,v));
+				if(auto vec=cast(VectorExp)e) return vec.e.any!(x=>consumes(x,v));
+				if(auto tae=cast(TypeAnnotationExp)e) return consumes(tae.e,v);
+				return false;
+			}
 			bool target(Expression e){
 				if(auto tpl=cast(TupleExp)e) return tpl.e.any!target;
 				auto id=cast(Identifier)e;
 				return id&&id.id==v;
 			}
 			foreach_reverse(i,s;ss){
-				if(auto ce=cast(CompoundExp)s){ if(auto k=lastAt(ce.s,v)) return k; }
+				if(auto ce=cast(CompoundExp)s){ if(auto k=lastAt(ce.s,v,quantum)) return k; }
 				else if(auto fe=cast(ForgetExp)s){ if(target(fe.var)) return 1; }
-				else if(auto de=cast(DefineExp)s){ if(target(de.e1)) return 2; }
+				else if(auto de=cast(DefineExp)s){
+					if(target(de.e1)) return 2;
+					if(quantum&&consumes(de.e2,v)) return 1; // (e.g., `x` in `y:=x;` for `(y,x):=(x,y);`, where the next loop does not read `x` before it defines it again)
+				}
 				else if(auto ite=cast(IteExp)s){
-					auto a=lastAt(ite.then.s,v),b=ite.othw?lastAt(ite.othw.s,v):0;
+					auto a=lastAt(ite.then.s,v,quantum),b=ite.othw?lastAt(ite.othw.s,v,quantum):0;
 					if(a==1||b==1) return 1; // (the merge forgets it)
 					if(a==2&&b==2) return 2;
-					if(a||b) return lastAt(ss[0..i],v)==1?1:2; // (defined in one branch only: kept by the merge where it is defined before)
+					if(a||b) return lastAt(ss[0..i],v,quantum)==1?1:2; // (defined in one branch only: kept by the merge where it is defined before)
 				}else if(auto dw=cast(DoWhileExp)s){
-					if(auto k=lastAt(dw.bdy.s,v)) return k; // (the loop ends after the body)
-					if(dw.reset) if(auto k=lastAt(dw.reset.s,v)) return k;
-				}else if(auto l=loopBody(s)){ if(auto k=lastAt(l.s,v)) return k; }
+					if(auto k=lastAt(dw.bdy.s,v,quantum)) return k; // (the loop ends after the body)
+					if(dw.reset) if(auto k=lastAt(dw.reset.s,v,quantum)) return k;
+				}else if(auto l=loopBody(s)){ if(auto k=lastAt(l.s,v,quantum)) return k; }
 				else if(auto we=cast(WithExp)s){
-					if(we.bdy) if(auto k=lastAt(we.bdy.s,v)) return k;
-					if(auto k=lastAt(we.trans.s,v)) return k;
+					if(we.bdy) if(auto k=lastAt(we.bdy.s,v,quantum)) return k;
+					if(auto k=lastAt(we.trans.s,v,quantum)) return k;
 				}
 			}
 			return 0;
@@ -5060,7 +5071,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 			foreach(c;n.a~n.b) collect(c);
 			foreach(v;classVars[S.cls]){
-				if(lastAt(before,v)==1) continue; // (forgotten before the loop, e.g., by the `forget(q)` that the recomputation of a nested `do`-`while` loop moves before the loop for its first iteration)
+				if(lastAt(before,v,!(liftedParams[v][2]&&liftedParams[v][2].isClassical()))==1) continue; // (forgotten before the loop, e.g., by the `forget(q)` that the recomputation of a nested `do`-`while` loop moves before the loop for its first iteration)
 				Expression type=null;
 				if(v in defined){ foreach(d;bdy.blscope_.splitVars) if(d.name&&d.name.id==v&&d.splitFrom) type=typeForDecl(d.splitFrom); }
 				else foreach(c;bdy.blscope_.entryConversions) if(c[0].getId==v) type=c[2]; // (one that the nested loop does not recompute but weakens at its start, see `BlockScope.entryConversions`: otherwise its join with a later definition, e.g., in a branch, would be an array)
@@ -5383,21 +5394,19 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 			}
 		}
 	}
-	// (the copies of other lifted variables that the recomputations read end up with their recomputed values)
-	foreach(si,ref sl;slices) foreach(w;sorted(sl.carried)) if(auto c=renames[si].getPtr(w)) stmts~=forgetOf(*c,dupOf(mkId(w)));
-	foreach(v;liftedOrder){
-		static if(language==silq){
-			auto p=liftedParams[v];
-			if(p[2]&&p[2].subexpressions.any!(x=>!!cast(UnionTy)x)&&!mentions(p[2],true)){ // (the copy, which has the union type of the loop state where it is defined above, and the recomputed variable may end up with instances of that type with different witnesses, e.g., `uint[t''₍₁₂₄₎[1]]` for the copy, from the merges of the main loop: both are compared with that union type)
-				auto use=mkId(copyOf[v]);
-				use.moved=true;
-				stmts~=defineUnion(copyOf[v],annot(use,p[2].copy()));
-				stmts~=forgetOf(copyOf[v],annot(dupOf(mkId(v)),p[2].copy()));
-				continue;
-			}
+	void forgetCopy(Id copy,Id v,Expression type){ // (`type`: of both, e.g., of the loop state)
+		static if(language==silq) if(type&&type.subexpressions.any!(x=>!!cast(UnionTy)x)&&!mentions(type,true)){ // (the copy, which has the union type of the loop state where it is defined above, and the recomputed variable may end up with instances of that type with different witnesses, e.g., `uint[t''₍₁₂₄₎[1]]` for the copy, from the merges of the main loop: both are compared with that union type)
+			auto use=mkId(copy);
+			use.moved=true;
+			stmts~=defineUnion(copy,annot(use,type.copy()));
+			stmts~=forgetOf(copy,annot(dupOf(mkId(v)),type.copy()));
+			return;
 		}
-		stmts~=forgetOf(copyOf[v],dupOf(mkId(v)));
+		stmts~=forgetOf(copy,dupOf(mkId(v)));
 	}
+	// (the copies of other lifted variables that the recomputations read end up with their recomputed values)
+	foreach(si,ref sl;slices) foreach(w;sorted(sl.carried)) if(auto c=renames[si].getPtr(w)) forgetCopy(*c,w,liftedParams[w][2]);
+	foreach(v;liftedOrder) forgetCopy(copyOf[v],v,liftedParams[v][2]);
 	static if(language==silq) static bool parametrized(Expression type){ // (it has values that the recomputation may express in terms of logged values, which have no known values, e.g., `3` in `𝔹^3` for `vector(a,0:𝔹)` after `a:=3`, see `knownBranchType`; not the members of unions, see `stateTypes`)
 		return type.freeIdentifiers.any!(id=>true)||!type.subexpressions.any!(x=>!!cast(UnionTy)x)&&type.subexpressions.any!(x=>!!cast(LiteralExp)x);
 	}
@@ -5433,7 +5442,8 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 		auto type=exitTypes[v];
 		bool first=!!coercionVia(type); // (the copy has that type)
 		if(first) stmts~=coerced(v,type);
-		stmts~=forgetOf(copyOf[v],dupOf(mkId(v)));
+		static if(language==silq) if(first&&type.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))) stmts~=coerced(copyOf[v],type); // (it can have another witness)
+		forgetCopy(copyOf[v],v,type);
 		if(!first&&parametrized(type)) // (the recomputation may express the type in terms of logged values)
 			stmts~=coerced(v,type);
 	}
@@ -6634,6 +6644,20 @@ private Expression lowerLoopImpl(T)(T loop,FixedPointIterState state,Scope sc,re
 		freed=SetX!Id.init;
 		forgetBefore=[];
 		loopParams_=state.prevStateSnapshot.loopParams(loop.bdy.blscope_,state.dummyAnalysisRan&&!continuation?&state.mustBeConstFromDummies:null,separateConstParams,&accessedDecls,&namesInLoop,&unchangedConst,null,null,&forgetBefore,exitScope);
+	}
+	static if(language==silq){ // (the types of parameters cannot mention the length of another one, e.g., for `w:=vector(x.length,0:𝔹)` with an array `x`)
+		import ast.semantic_:openBeforeDependents;
+		bool readsLength(Expression type,Declaration d){
+			return type&&type.subexpressions.any!((e){
+				auto fe=cast(FieldExp)e;
+				auto id=fe&&fe.f.name=="length"?cast(Identifier)fe.e:null;
+				return id&&id.meaning&&id.meaning.canonicalSource is d.canonicalSource;
+			});
+		}
+		foreach(p;chain(loopParams_[0],loopParams_[1])) if(cast(ArrayTy)typeForDecl(p[1])){
+			auto dependents=chain(loopParams_[0],loopParams_[1]).filter!(o=>o[1] !is p[1]&&readsLength(typeForDecl(o[1]),p[1])).map!(o=>o[1]).array;
+			if(dependents.length&&openBeforeDependents(p[1],dependents,sc)) break;
+		}
 	}
 	auto constParams=loopParams_[0], movedParams=state.origStateSnapshot.orderedForConsumption(loopParams_[1]); // (consumed by the call in this order)
 	if((continuation||isEmpty(loop))&&loop.bdy.blscope_){

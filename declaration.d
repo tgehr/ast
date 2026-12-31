@@ -203,6 +203,7 @@ class VarDecl: Declaration{
 	bool outOfScopeKeptValue; // (the merge of versions that keep the value, see `OutOfScopeDecl.keptValue`)
 	bool outOfScopeKeptAfterAbort; // (see `OutOfScopeDecl.keptAfterAbort`)
 	bool mergeWitness; // (declared by the merge of a conditional, see `ast.scope_.Scope.mergeWitnesses`)
+	bool lengthKnown; // (the known value of another variable mentions its length, e.g., of `m` after `m:=x.length;`, see `ast.semantic_.relateOpening`)
 	void setTemporary(bool isTemporary){
 		this.isTemporary=isTemporary;
 		if(isTemporary) name.meaning=this;
@@ -1022,6 +1023,7 @@ class EarlyForgottenDecl: DeadDecl{
 		if(reportVia) return reportVia.reportUndefinedIdentifier(id,sc);
 		if(isSemError()) return true;
 		setSemForceError();
+		static if(language==silq) if(!imported!"ast.semantic_".openBeforeDependents(consumed,[decl],sc)) imported!"ast.semantic_".copyForTypes(consumed,use.loc,[decl],sc);
 		sc.error(format("cannot %s `const` %s `%s`",action,consumed.kind,use.displayName),use.loc);
 		sc.note(format("`%s` cannot be consumed because the %s of live %s `%s` depends on it",consumed.name,typeDependency(decl,consumed),decl.kind,decl.getName),decl.loc);
 		return true;
