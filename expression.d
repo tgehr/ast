@@ -1513,7 +1513,13 @@ class Identifier: Expression{
 		auto vd=meaning?cast(VarDecl)meaning.canonicalSource:null;
 		if(!vd||!vd.isTemporary||!vd.initializer) return null;
 		if(cast(Identifier)vd.initializer) return vd.initializer.toString();
-		auto rep=vd.initializer.loc.rep;
+		string rep=vd.initializer.loc.rep;
+		if(!cast(TupleExp)vd.initializer) for(;;){ // (without the parentheses around it, e.g., `r[0]` for the argument in `f(r[0])`)
+			ptrdiff_t depth=0;
+			if(rep.length<3||rep[0]!='('||rep.countUntil!((dchar c){ depth+=c=='('?1:c==')'?-1:0; return !depth; })!=rep.walkLength-1) break;
+			import std.string:strip;
+			rep=rep[1..$-1].strip;
+		}
 		return rep.length?rep:vd.initializer.toString();
 	}
 	override @property string kind(){return "identifier";}

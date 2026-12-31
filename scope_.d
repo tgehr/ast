@@ -3887,7 +3887,7 @@ abstract class Scope{
 				auto d=s.rnsymtab.get(id,null);
 				if(d&&s.dependencyTracked(d)){
 					auto dep=s.getDependency(d);
-					if(dep.isTop&&dep.lostVar) keptLost.insert(id);
+					if(dep.isTop&&dep.lostVar&&(!dep.lostAt||!dep.lostAt.scope_||dep.lostAt.scope_.isNestedIn(s))) keptLost.insert(id); // (not if it was lost before, e.g., that of `t` for `t:=!w[1]; w[3]:=X(w[3]); u:=!t; for i in 0..k{ v:=!u; if i=k{ return w; } }`)
 				}
 			}
 			auto keptAfterAbort=!scopes.any!((s){ auto bs=cast(BlockScope)s; return bs&&bs.returnsOnSomePath; });
@@ -5404,7 +5404,9 @@ class WithTransTrial{ // silq: token identifying one activation of the trial ana
 	SetX!Id rereadComponents; // replacement candidates whose component is read again in the transformation
 	SetX!Id loopComponents; // replacement candidates that a loop of the transformation consumes
 	SetX!Id written; // the variables that the inverse may change (see `ast.semantic_.changedBy`)
+	int movedArguments=0; // (the arguments under analysis that calls consume)
 	bool copiesComponents(Identifier aggregate){ // (the components of a classical aggregate that the inverse would only write back unchanged are copied, not replaced, so that the body can read the aggregate, e.g., in `with { t:=x[0]; } do { y:=(x,t); }`)
+		if(movedArguments) return false; // (the inverse of a call defines the arguments that the call consumes, unless they are explicitly copied, e.g., `r[0]` for `q:=f(q,r[0]);`, where `f` has a parameter `b:!𝔹`: this is an error as long as functions cannot be reversed in classical arguments)
 		import ast.semantic_:typeForDecl;
 		auto type=typeForDecl(aggregate.meaning);
 		return type&&type.isClassical()&&!(aggregate.meaning.name&&aggregate.meaning.name.id in written);

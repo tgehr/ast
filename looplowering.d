@@ -8941,6 +8941,12 @@ void erpAfterStatement(Expression original,Expression[] stms,size_t i,Scope sc){
 		return;
 	}
 	if(join) erpRecordJoin(original,sc);
+	if(erpKey(original)){
+		SetX!Id copied;
+		visitStm(stms[i],(Expression x){ if(auto id=cast(Identifier)x) if(id.implicitDup) copied.insert(varName(id)); });
+		if(copied.length) erpCopied[erpKey(original)]=copied;
+		else erpCopied.remove(erpKey(original));
+	}
 	if(erpKey(original)&&(containsReturn(original)||containsAbort(original))){
 		erpTypesAfter[erpKey(original)]=erpTypes(sc);
 		erpDependenciesAfter[erpKey(original)]=erpDependencies(sc);
@@ -8965,6 +8971,7 @@ void erpAfterStatement(Expression original,Expression[] stms,size_t i,Scope sc){
 MapSX!(size_t,int) erpNeverTaken; // conditionals in loops one of whose branches (1: `then`, 2: `othw`) never runs, by the known values of the condition in the last analysis, see `ast.semantic_.skipNeverTaken`
 MapX!(size_t,bool) erpDiverging; // whether statements never complete normally: loops with returns that never exit, and statements that abort without returning
 SetX!size_t erpConsumingGuards; // `while` conditions that consume variables
+MapSX!(size_t,SetX!Id) erpCopied; // the variables that statements copy implicitly, as they are still available after them
 // information about `return` statements, recorded in stage 1
 struct ERPReturn{
 	bool quantum; // under quantum control
@@ -8988,6 +8995,7 @@ void clearLoopLoweringState(){
 	erpDiverging.clear();
 	erpNeverTaken.clear();
 	erpConsumingGuards.clear();
+	erpCopied.clear();
 	erpReturns.clear();
 	erpForgettableAtReturn.clear();
 	erpConsumedBeforeReturn.clear();
@@ -9691,7 +9699,8 @@ private bool erpCanPostpone(Expression loop,ERPVar[] after,bool permissive,out E
 			consumedNames(all[k],changed,changed);
 			addNames(all[k],mentioned);
 			foreach(s;all[k+1..end+1]) visitStm(s,(Expression x){ if(auto de=cast(DefineExp)x) addNames(de.e1,defined); });
-			return after.any!(v=>!v.type.isClassical()&&(v.name in changed||v.name in mentioned&&(!typeOf(v.name)||v.name in defined||permissive&&containsAbort(all[k])))); // (a branch that aborts can also consume it)
+			auto copied=erpCopied.getPtr(erpKey(all[k]));
+			return after.any!(v=>!v.type.isClassical()&&(v.name in changed||v.name in mentioned&&(!typeOf(v.name)||v.name in defined||permissive&&(containsAbort(all[k])||copied&&v.name in *copied)))); // (a branch that aborts can also consume it; and a copy needs what the variable depends on where the other paths use it, e.g., `t` for `measure(y,t); assert(false);` if they return `(b,t)` with `t:=!b`)
 		}
 		bool refreshesFromLoop(size_t k){ // (whether the statement `k` computes a quantum variable of the loop again, which the other paths keep, e.g., `forget(t=!w[0]);` before `return w;` in `for i in 0..n{ t:=!w[0]; for j in 0..m{ w[1]:=X(w[1]); if j=k{ return w; } } w[1]⊕=t; }`)
 			Id name;

@@ -12998,7 +12998,14 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 				return expressionSemantic(e,context.expSem);
 			}
 			return defineLhsSemantic!isPresemantic(e,context);
-		}else return expressionSemantic(e,context);
+		}else{
+			static if(language==silq) if(!context.constResult) if(auto trial=context.sc.getWithTransTrial()){ // (see `WithTransTrial.copiesComponents`)
+				trial.movedArguments++;
+				scope(exit) trial.movedArguments--;
+				return expressionSemantic(e,context);
+			}
+			return expressionSemantic(e,context);
+		}
 	}
 	void argSemanticWithoutFunction(){ // (assumed to consume the argument, or to borrow it in a condition, which usually reads it, without further diagnostics: the uses are erroneous)
 		static if(!isPresemantic){
@@ -13232,24 +13239,61 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			}
 		}
 		static if(!isRhs){
+			Declaration consumedMeaning(Identifier id,ref bool available){ // (of a name in the arguments; `available`: it is not consumed)
+				DeadDecl[] failures;
+				auto meaning=lookupMeaning(id,Lookup.probing,sc,false,&failures);
+				available=!!meaning;
+				static Declaration consumed(Declaration d){
+					if(auto cd=cast(ConsumedDecl)d) return cd.use.meaning;
+					if(auto dm=cast(DeadMerge)d) if(dm.mergedFrom.length==1) return consumed(dm.mergedFrom[0]);
+					return null;
+				}
+				return !meaning&&failures.length==1?consumed(failures[0]):meaning;
+			}
+			bool movesVariable(Expression arg){ // (the argument contains a variable or a component of a variable where a definition with it as its left-hand side would define it, e.g., `r[0]` for `(r[0],1)`: reversed functions may define their classical parameters in the future, so that such arguments must be copies)
+				arg=unwrap(arg);
+				if(cast(Identifier)arg) return true;
+				bool defines(Expression e){
+					e=unwrap(e);
+					if(auto id=cast(Identifier)e){
+						if(id.name.canFind("₍")) return false; // (as below)
+						if(!id.name.startsWith("__")) return true;
+						bool available; // (a component that the transformation of a `with` statement borrows; other temporaries are inputs)
+						return !id.meaning&&consumedMeaning(mk!Identifier(id.loc,id.id),available)&&!available;
+					}
+					if(cast(IndexExp)e||cast(SliceExp)e) return !!getIdFromComponent(e);
+					if(auto tpl=cast(TupleExp)e) return tpl.e.any!defines;
+					if(auto vec=cast(VectorExp)e) return vec.e.any!defines;
+					if(auto cat=cast(CatExp)e) return defines(cat.e1)||defines(cat.e2);
+					return false;
+				}
+				return defines(arg);
+			}
 			void badReverseImplicitDup(Expression arg){
-				if(unwrap(arg).implicitDup) return;
 				if(!ce.checkReverse) return;
 				if(auto id=cast(Identifier)unwrap(arg)) if(id.name.canFind("₍")) return; // (a witness of a union, which programs cannot name, for a length, e.g., `n₍₀₎` for `xs.length` in the function of a lowered loop, see `ast.type.isUnionWitness`)
-				Expression display=arg;
-				if(auto id=cast(Identifier)arg){
-					if(!id.meaning){ // (display temporaries as their initializers)
-						auto nid=mk!Identifier(id.loc,id.id);
-						DeadDecl[] failures;
-						nid.meaning=lookupMeaning(nid,Lookup.probing,sc,false,&failures);
-						static Declaration consumed(Declaration d){
-							if(auto cd=cast(ConsumedDecl)d) return cd.use.meaning;
-							if(auto dm=cast(DeadMerge)d) if(dm.mergedFrom.length==1) return consumed(dm.mergedFrom[0]);
-							return null;
+				auto display=arg; // (without the `dup` that the analysis of a transformation inserts implicitly)
+				for(;;){
+					auto tae=cast(TypeAnnotationExp)display;
+					if(!tae||tae.annotationType!=TypeAnnotationType.annotation) break;
+					display=tae.e;
+				}
+				if(cast(Identifier)display&&(cast(Identifier)display).meaning){
+					auto nid=mk!Identifier(display.loc,(cast(Identifier)display).id);
+					nid.meaning=(cast(Identifier)display).meaning;
+					display=nid;
+				}else{ // (display temporaries as their initializers)
+					display=display.copy();
+					display.brackets=0;
+					foreach(x;display.subexpressions) x.implicitDup=false;
+					sc.handler.suppress++;
+					scope(exit) sc.handler.suppress--;
+					foreach(x;display.subexpressions){
+						if(auto id=cast(Identifier)x) if(!id.meaning){ bool available; id.meaning=consumedMeaning(id,available); }
+						if(auto tae=cast(TypeAnnotationExp)x) if(!tae.t.isSemFinal()){ // (e.g., `!uint[2]`, not `¬uint[2]`)
+							auto type=expressionSemantic(tae.t.copy(),ExpSemContext.forType(sc));
+							if(type.isSemCompleted()&&!type.isSemError()) tae.t=type;
 						}
-						if(!nid.meaning&&failures.length==1)
-							nid.meaning=consumed(failures[0]);
-						display=nid;
 					}
 				}
 				sc.error(format("use `dup(%s)` for `moved` classical argument of reversed function call",display),arg.loc);
@@ -13317,7 +13361,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 							auto isConst=(ft.nargs==tpl.e.length?ft.isConstForReverse[i]:defaultIsConst);
 							auto aty=ft.nargs==tpl.e.length?ft.argTy(i):null;
 							auto ncontext=context.nest(isConst?ConstResult.yes:ConstResult.no,aty,null);
-							if(!realIsConst&&isConst&&cast(Identifier)unwrap(exp))
+							if(!realIsConst&&isConst&&movesVariable(exp))
 								badReverseImplicitDup(exp);
 						}
 						exp=argSemantic(exp,ncontext);
@@ -13362,7 +13406,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					auto isConst=(ft.isConst.length?ft.isConstForReverse[0]:ft.isSquare);
 					auto aty=ft.dom;
 					auto ncontext=context.nest(isConst?ConstResult.yes:ConstResult.no,aty,null);
-					if(!realIsConst&&isConst&&cast(Identifier)unwrap(ce.arg))
+					if(!realIsConst&&isConst&&movesVariable(ce.arg))
 						badReverseImplicitDup(ce.arg);
 				}
 				ce.arg=argSemantic(ce.arg,ncontext);
@@ -13387,7 +13431,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 				auto isConst=ft.isConstForReverse[0];
 				auto aty=ft.dom;
 				auto ncontext=context.nest(isConst?ConstResult.yes:ConstResult.no,aty,null);
-				if(!realIsConst&&isConst&&cast(Identifier)unwrap(ce.arg))
+				if(!realIsConst&&isConst&&movesVariable(ce.arg))
 					badReverseImplicitDup(ce.arg);
 			}
 			ce.arg=argSemantic(ce.arg,ncontext);
