@@ -243,7 +243,8 @@ static if(language==silq) bool readsArrayLength(Expression x){ // (`x` is the le
 	auto fe=cast(FieldExp)x;
 	return fe&&!fe.f.meaning&&fe.f.name=="length"&&fe.e.type&&(cast(ArrayTy)fe.e.type||cast(UnionTy)fe.e.type);
 }
-static if(language==silq) private bool mentionsUnions(Expression arguments){ return arguments.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))||arguments.subexpressions.any!(x=>cast(UnionTy)x||readsArrayLength(x)); } // (inferred square-bracket arguments that the copies of a loop infer again, see `cp` in `sliceLoop`: witnesses of unions, and unions, which the first iterations may not give the arguments either, e.g., `dup[⋃[t:!ℕ^2]. 𝔹^t[0]](q)` where the merge of the first iteration gives `q` the type `𝔹[]` and later iterations start with a union that a nested `do`-`while` loop packs, see `statementSemanticImpl(DoWhileExp)`)
+static if(language==silq) private bool isWitness(Declaration d){ return isUnionWitness(d)||cast(Parameter)d&&d.getName.canFind("₍"); } // (also the parameter of the function of an enclosing loop that stands for one)
+static if(language==silq) private bool mentionsUnions(Expression arguments){ return arguments.freeIdentifiers.any!(id=>id.meaning&&isWitness(id.meaning))||arguments.subexpressions.any!(x=>cast(UnionTy)x||readsArrayLength(x)); } // (inferred square-bracket arguments that the copies of a loop infer again, see `cp` in `sliceLoop`: witnesses of unions, and unions, which the first iterations may not give the arguments either, e.g., `dup[⋃[t:!ℕ^2]. 𝔹^t[0]](q)` where the merge of the first iteration gives `q` the type `𝔹[]` and later iterations start with a union that a nested `do`-`while` loop packs, see `statementSemanticImpl(DoWhileExp)`)
 private void walkShallow(Expression e,scope void delegate(Expression) dg){
 	if(!e) return;
 	dg(e);
@@ -3356,7 +3357,7 @@ Expression sliceLoop(T)(T loop,ref FixedPointIterState state,Scope sc,ref StmFla
 				else if(auto oe=cast(OpenExp)x) if(oe.declares) witnesses=oe.witnesses;
 				foreach(w;witnesses) if(w&&w.name){ n.witnesses~=w.name.id; n.cdecls[w.name.id]=w; }
 				if(auto ce=cast(CallExp)x) if(ce.inferredArguments) if(auto sq=cast(CallExp)ce.e) if(sq.isSquare&&mentionsUnions(sq.arg))
-					foreach(y;sq.arg.subexpressions) if(auto w=cast(Identifier)y) if(w.meaning&&isUnionWitness(w.meaning)) inferred.insert(w);
+					foreach(y;sq.arg.subexpressions) if(auto w=cast(Identifier)y) if(w.meaning&&isWitness(w.meaning)) inferred.insert(w);
 			}
 			auto id=cast(Identifier)x;
 			if(!id||!isVar(id)||hiddenAtLoop(id)) return true; // (a hidden variable, which only types mention, is not a variable of the loop of its name)

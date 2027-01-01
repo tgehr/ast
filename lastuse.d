@@ -1104,6 +1104,7 @@ final class LastUse{
 			// already reported
 		}else if(decl.scope_){
 			auto d=decl,sc=decl.scope_;
+			static if(language==silq) imported!"ast.semantic_".readVector(d.canonicalSource,sc);
 			sc.error(notConsumedMessage(d),d.loc);
 			if(cast(ReturnExp)parent) sc.note("at function return",parent.loc);
 			else if(use) sc.note("cannot be forgotten after its last use here",use.loc);

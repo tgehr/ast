@@ -1402,6 +1402,25 @@ class ProductTy: Type{
 		tgarg.setSemCompleted();
 		return tgarg;
 	}
+	private bool unifyArguments(Expression arg,ref MapSX!(Id,UnificationResult) subst){ // (the types of the parameters with those of the arguments)
+		Expression[] atys,stated;
+		auto tpl=arg.type.isTupleTy();
+		if(isTuple&&tpl){
+			atys=iota(tpl.length).map!(i=>tpl[i]).array;
+			if(atys.length!=nargs) return false;
+			if(auto targ=cast(TupleExp)arg) if(targ.length==atys.length) stated=targ.e.map!statedType.array;
+		}else{
+			atys=[arg.type];
+			stated=[statedType(arg)];
+		}
+		bool matches(size_t i){ return unifyStated(argTy(i),i<stated.length?stated[i]:null,atys[i],subst); }
+		size_t[] later; // (see `hasUndeterminedSum`)
+		foreach(i;0..min(atys.length,nargs)){
+			if(hasUndeterminedSum(argTy(i),subst)) later~=i;
+			else if(!matches(i)) return false;
+		}
+		return later.all!matches;
+	}
 	private Expression inferredArguments(ref MapSX!(Id,UnificationResult) subst){ // (`null` if unification did not determine all of them)
 		auto gargs=new Expression[](names.length);
 		foreach(i,n;names){
@@ -1410,30 +1429,72 @@ class ProductTy: Type{
 		}
 		return packArguments(gargs);
 	}
+	ProductTy calledType(){ // (the type of the function whose arguments are in parentheses, e.g., `𝔹^n × 𝔹^m !→ 𝔹^(n+m)` for `∏[n:!ℕ]. ∏[m:!ℕ]. 𝔹^n × 𝔹^m !→ 𝔹^(n+m)`, or `null`)
+		auto r=this;
+		while(r&&r.isSquare) r=cast(ProductTy)r.cod;
+		return r;
+	}
+	ProductTy withMergedBrackets(){ // (with the parameters of all pairs of square brackets in one, e.g., `∏[n:!ℕ,m:!ℕ]. 𝔹^n × 𝔹^m !→ 𝔹^(n+m)`, for error messages; `null` if they depend on each other or share names)
+		bool[] isConst;
+		Id[] names;
+		Expression[] types;
+		auto r=this;
+		for(;r&&r.isSquare;r=cast(ProductTy)r.cod){
+			if(r.names.any!(n=>!n||names.canFind(n))) return null;
+			foreach(i;0..r.names.length){
+				types~=r.argTy(i);
+				if(types[$-1].hasAnyFreeVar(names)) return null;
+			}
+			isConst~=r.isConst;
+			names~=r.names;
+		}
+		return r&&isConst.length==names.length?productTy(isConst,names,tupleTy(types),r,true,true,captureAnnotation,annotation,isClassical_):null;
+	}
+	private Expression tryMatchAll(Expression arg,out Expression garg,Scope target){ // (`tryMatch` for several pairs of square brackets: `garg` is the tuple of their arguments)
+		import ast.semantic_:freshName;
+		ProductTy[] levels;
+		auto cod=this;
+		for(;cod&&cod.isSquare;cod=cast(ProductTy)levels[$-1].cod) levels~=cod.relabelAll(cod.names.map!(_=>freshName()).array);
+		if(!cod) return null;
+		MapSX!(Id,UnificationResult) subst;
+		foreach(l;levels) foreach(n;l.names) subst[n]=UnificationResult(target);
+		if(!cod.unifyArguments(arg,subst)) return null;
+		bool unknown(Id n){ return n in subst&&!subst[n].bound(false)&&!subst[n].bound(true); }
+		for(bool changed=true;changed;){ // (also from the types of the inferred arguments, e.g., `n` for `[n:!ℕ][τ:*^n](x:∏ τ)`)
+			changed=false;
+			foreach(l;levels) foreach(i,n;l.names){
+				auto value=unknown(n)?null:l.inferredArgument(i,subst[n]);
+				auto needed=levels.map!(l=>l.names).join.filter!(n=>unknown(n)&&l.argTy(i).hasFreeVar(n)).array;
+				if(!needed.length||!value||!value.type||!l.argTy(i).unify(value.type,subst,false)) continue;
+				changed|=needed.any!(n=>!unknown(n));
+			}
+		}
+		Expression[] gargs;
+		Expression fun=this;
+		foreach(l;levels){
+			auto g=l.inferredArguments(subst);
+			auto ft=cast(ProductTy)fun;
+			fun=g&&ft?ft.tryApply(g,true):null;
+			if(!fun) return null;
+			gargs~=g;
+		}
+		auto called=cast(ProductTy)fun;
+		if(!called) return null;
+		auto tpl=new TupleExp(gargs);
+		tpl.type=tupleTy(gargs.map!(g=>g.type).array);
+		tpl.setSemCompleted();
+		garg=tpl;
+		return called.tryApply(arg,false,target);
+	}
 	Expression tryMatch(Expression arg,out Expression garg,Scope target=null)in{assert(isSquare&&cast(ProductTy)cod);}do{
 		auto cod=cast(ProductTy)this.cod;
 		assert(!!cod);
+		if(cod.isSquare) return tryMatchAll(arg,garg,target);
 		auto nnames=freshNames(arg);
 		if(nnames!=names) return relabelAll(nnames).tryMatch(arg,garg,target);
-		Expression[] atys,stated;
-		auto tpl=arg.type.isTupleTy();
-		if(cod.isTuple&&tpl){
-			atys=iota(tpl.length).map!(i=>tpl[i]).array;
-			if(atys.length!=cod.nargs) return null;
-			if(auto targ=cast(TupleExp)arg) if(targ.length==atys.length) stated=targ.e.map!statedType.array;
-		}else{
-			atys=[arg.type];
-			stated=[statedType(arg)];
-		}
 		MapSX!(Id,UnificationResult) subst;
 		foreach(i,n;names) subst[n]=UnificationResult(target);
-		bool matches(size_t i){ return unifyStated(cod.argTy(i),i<stated.length?stated[i]:null,atys[i],subst); }
-		size_t[] later; // (see `hasUndeterminedSum`)
-		foreach(i;0..min(atys.length,cod.nargs)){
-			if(hasUndeterminedSum(cod.argTy(i),subst)) later~=i;
-			else if(!matches(i)) return null;
-		}
-		if(!later.all!matches) return null;
+		if(!cod.unifyArguments(arg,subst)) return null;
 		garg=inferredArguments(subst);
 		if(!garg) return null;
 		cod=cast(ProductTy)tryApply(garg,true);
@@ -2306,7 +2367,15 @@ class VariadicTy: Type{
 	override bool unifyImpl(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){
 		if(auto vt=cast(VariadicTy)rhs)
 			return next.unify(vt.next,subst,meet);
-		// if(auto vt=cast(VectorTy)rhs) return next.unify(vector(vt.next.num,vt.next.type),subst,meet); // TODO
+		static if(language==silq) if(auto vt=cast(VectorTy)rhs) if(!vt.num.asIntegerConstant(true)) if(auto id=cast(Identifier)next){ // (the list of the types of its components, e.g., `vector(n,𝔹)` for `𝔹^n`, see `reduce`)
+			auto sc=id.id in subst?subst[id.id].scope_:null;
+			if(!sc) return false;
+			import ast.semantic_:getPreludeSymbol,expressionSemantic,ExpSemContext;
+			CopyArgs cargs={preserveSemantic: true};
+			auto args=mk!TupleExp(id.loc,[vt.num.copy(cargs),vt.next.copy(cargs)]);
+			auto list=expressionSemantic(mk!CallExp(id.loc,getPreludeSymbol("vector",id.loc,sc),args,false,false),ExpSemContext.forType(sc));
+			return list.isSemCompleted()&&!list.isSemError()&&next.unify(list.eval(),subst,meet);
+		}
 		// if(auto at=cast(ArrayTy)rhs) // TODO
 		if(auto tt=rhs.isTupleTy()){
 			auto types=iota(tt.length).map!(i=>tt[i]).array;
@@ -2496,6 +2565,17 @@ bool isVariableMention(Identifier id){ // (a mention of a variable: not of a top
 }
 auto freeIdentifiers(Expression self){
 	return FreeIdentifiers(self);
+}
+static if(language==silq) struct EvaluatedIdentifiers{
+	Expression self;
+	int opApply(scope int delegate(Identifier) dg){
+		foreach(id;self.freeIdentifiers) if(auto r=dg(id)) return r;
+		foreach(x;self.subexpressions) if(auto tae=cast(TypeAnnotationExp)x) if(tae.type&&tae.type !is tae.t) foreach(id;EvaluatedIdentifiers(tae.t)) if(auto r=dg(id)) return r;
+		return 0;
+	}
+}
+static if(language==silq) auto evaluatedIdentifiers(Expression self){ // (the variables that the evaluation of an analyzed expression reads: also those in the types of annotations as the program writes them, e.g., `x` in `1 as uint[size(x)]` of type `uint[n]`)
+	return EvaluatedIdentifiers(self);
 }
 bool hasFreeIdentifier(Expression self,Id name){
 	foreach(id;self.freeIdentifiers) if(id.id==name) return true;

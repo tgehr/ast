@@ -280,7 +280,7 @@ class Checker {
 			sc.defineVar(decl, "splitVars", e);
 		}
 		if(auto fd = cast(ast_scope.FunctionScope) e.blscope_.parent ? e.blscope_.parent.getFunction() : null) {
-			if(fd.body_ is e) foreach(p; fd.params) foreach(w; p.witnesses) sc.defineVar(w, "witness of parameter", e); // (see `ast.semantic_.openParameters`)
+			if(fd.body_ is e) foreach(p; fd.params) foreach(w; p.ownWitnesses) sc.defineVar(w, "witness of parameter", e); // (see `ast.semantic_.openParameters`)
 		}
 
 		StmtResult r = sc.visCompoundStmt(e);
@@ -1415,7 +1415,7 @@ class Checker {
 			}
 			SetX!(ast_decl.Declaration) moved;
 			foreach(i; 0..n)
-				foreach(id; ast_ty.freeIdentifiers(argVals[i]))
+				foreach(id; ast_ty.evaluatedIdentifiers(argVals[i]))
 					if(id.meaning&&!id.constLookup&&!id.implicitDup)
 						moved.insert(id.meaning);
 			// arguments that only borrow may refer to variables consumed by other
@@ -1423,7 +1423,7 @@ class Checker {
 			// TODO: can we simplify this? (e.g., make explicit temporaries or evaluate `const` before `moved` in general)
 			foreach(i; 0..n) {
 				bool aliases=false,consumes=false;
-				foreach(id; ast_ty.freeIdentifiers(argVals[i]))
+				foreach(id; ast_ty.evaluatedIdentifiers(argVals[i]))
 					if(id.meaning){
 						if((id.constLookup||id.implicitDup)&&id.meaning in moved)
 							aliases=true;

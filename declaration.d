@@ -395,6 +395,9 @@ class Parameter: VarDecl{
 	}
 	Id[] witnessNames; // (of the witnesses of its union type, which each analysis of the body reuses, see `ast.semantic_.openParameters`)
 	VarDecl[] witnesses; // (of a `const` parameter of a union type, defined at the start of the body, which its uses read, see `OpenExp`)
+	final VarDecl[] ownWitnesses(){ // (not those of another parameter, see `ast.semantic_.openWithPassedWitnesses`)
+		return witnesses.length&&!cast(Parameter)witnesses[0]&&witnesses[0].scope_&&scope_&&witnesses[0].scope_.getFunction() is scope_.getFunction()?witnesses:[];
+	}
 	Expression[] opened; // (as for `DefineExp`)
 	override string toString(){
 		static if(language==silq){

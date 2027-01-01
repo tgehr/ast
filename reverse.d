@@ -41,18 +41,26 @@ bool isClassicalExp(Expression e){
 			else break;
 			aggregates~=y;
 		}
-		return aggregates.length&&e.subexpressions.all!(x=>!x.type||x.type.isClassical()||aggregates.canFind!(y=>y is x));
+		if(aggregates.length&&e.subexpressions.all!(x=>!x.type||x.type.isClassical()||aggregates.canFind!(y=>y is x))) return true;
+		return e.type.isClassical()&&e.subexpressions.all!((x){ // (a `qfree` expression with a classical value only reads the classical parts of quantum values, e.g., the length of `f(x)` for `size(f(x))` with `const x:𝔹[]`)
+			if(cast(LetExp)x||cast(VectorForExp)x||cast(FunctionDef)x||cast(LambdaExp)x&&!x.type.isClassical()) return false;
+			auto id=cast(Identifier)x;
+			if(!id||!id.type||id.type.isClassical()) return true;
+			return id.meaning&&(id.constLookup||id.implicitDup)&&(cast(FunctionDef)id.meaning||isAvailable(id));
+		});
 	}
 	else return true;
+}
+static if(language==silq) private bool isAvailable(Identifier id){ // (a quantum variable that is available wherever the function runs: a `const` parameter or a capture)
+	auto source=id.meaning.canonicalSource;
+	if(auto p=cast(Parameter)source) if(p.isConst) return true;
+	return id.scope_&&source.scope_&&cast(VarDecl)source&&id.scope_.getFunction() !is source.scope_.getFunction();
 }
 static if(language==silq) private bool availableClassicalComponent(Expression e){ // (of a quantum value that is available wherever the function runs, also at the start of its reversal, e.g., `t[1]` for `const t:𝔹×!ℕ`)
 	auto fe=cast(FieldExp)e; // (e.g., `x.length` for `const x:𝔹[]`)
 	if(!cast(IndexExp)e&&!cast(SliceExp)e&&!fe||!e.type||!e.type.isClassical()) return false;
 	auto id=fe&&cast(Identifier)unwrap(fe.e)?cast(Identifier)unwrap(fe.e):getIdFromComponent(fe?fe.e:e);
-	if(!id||!id.meaning) return false;
-	auto source=id.meaning.canonicalSource;
-	if(auto p=cast(Parameter)source) if(p.isConst) return true;
-	return id.scope_&&source.scope_&&cast(VarDecl)source&&id.scope_.getFunction() !is source.scope_.getFunction(); // (a capture)
+	return id&&id.meaning&&isAvailable(id);
 }
 static if(language==silq) private bool isRun(Expression e){ // (a call of a function that `SeparatedResults.ran` makes, which uncomputes the quantum results of the function that it runs, also their phases)
 	auto ce=cast(CallExp)unwrap(e);
@@ -144,6 +152,21 @@ bool isEmptyTuple(Expression e){
 	return tpl&&tpl.length==0;
 }
 
+static if(language==silq){
+private bool infersWitnesses=false; // (the reversal under construction infers the square-bracket arguments of calls that mention witnesses which the function declares again, see `localWitness`)
+private bool localWitness(Declaration d){ // (of a value that the code of a function opens, which its reversal opens elsewhere; not one of a `const` parameter, which the reversed function has as well)
+	if(!isUnionWitness(d)) return false;
+	auto fd=d.scope_?d.scope_.getFunction():null;
+	return !fd||!fd.params.any!(p=>p.isConst&&p.witnesses.any!(w=>w is d));
+}
+private bool opensArguments(CallExp ce){ // (the square-bracket arguments that the analysis inferred mention witnesses of values that the arguments open, e.g., `n₍₀₎` in `g[n₍₀₎](p[0],y)` for `p:𝔹[][]`: a reversed call infers them again)
+	auto sq=cast(CallExp)ce.e;
+	return sq&&sq.isSquare&&!ce.isSquare&&(ce.argumentsFirst||infersWitnesses&&ce.inferredArguments&&sq.arg.freeIdentifiers.any!(id=>id.meaning&&localWitness(id.meaning)));
+}
+private bool infersAgain(Expression arguments){ // (see `CallExp.inferredArguments`)
+	return onlyTypes(arguments)||infersWitnesses&&arguments.freeIdentifiers.any!(id=>id.meaning&&localWitness(id.meaning));
+}
+}
 bool validDefLhs(LowerDefineFlags flags)(Expression olhs,Scope sc,bool unchecked,bool noImplicitDup){
 	bool validDefEntry(Expression e){
 		static if(language==silq) if(cast(Identifier)e&&(cast(Identifier)e).copied) return false;
@@ -174,6 +197,7 @@ bool validDefLhs(LowerDefineFlags flags)(Expression olhs,Scope sc,bool unchecked
 				return false;
 			if(isBuiltInCall(cast(CallExp)unwrap(ce.e)))
 				return false;
+			if(opensArguments(ce)) return false;
 		}
 		auto f=ce.e, ft=cast(ProductTy)f.type;
 		if(!ft) return false;
@@ -749,7 +773,8 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 		auto tpl=cast(TupleExp)rhs;
 		enforce(!tpl||tpl.length==0);
 		auto val=fe.val;
-		static if(language==silq) if(auto tae=fe.convertedValue?cast(TypeAnnotationExp)val:null) if(tae.type&&tae.e.type&&tae.type.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))){ // (the reversal does not have the witnesses that the type of the variable mentions, e.g., `n₍₀₎` for `(q,ks):=g(q,n); forget(ks=ls);` with `ks:!ℕ^(n₍₀₎+1)`: a value whose type is as precise keeps its type, as the coercion would lose the relation between the lengths, which the reversal of the definition of the variable needs)
+		static if(language==silq) if(fe.unconverted) val=fe.unconverted;
+		static if(language==silq) if(auto tae=fe.convertedValue&&!fe.unconverted?cast(TypeAnnotationExp)val:null) if(tae.type&&tae.e.type&&tae.type.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))){ // (the reversal does not have the witnesses that the type of the variable mentions, e.g., `n₍₀₎` for `(q,ks):=g(q,n); forget(ks=ls);` with `ks:!ℕ^(n₍₀₎+1)`: a value whose type is as precise keeps its type, as the coercion would lose the relation between the lengths, which the reversal of the definition of the variable needs)
 			static Expression anyLength(Expression type){
 				static bool local(Expression e){ return e.freeIdentifiers.any!(id=>!id.meaning||isUnionWitness(id.meaning)); }
 				if(auto vt=cast(VectorTy)type) if(local(vt.num)) type=arrayTy(vt.next);
@@ -868,6 +893,11 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 	}
 	static if(language==silq)
 	if(auto ce=cast(CallExp)olhs){
+		if(opensArguments(ce)){
+			auto nce=mk!CallExp(ce.loc,(cast(CallExp)ce.e).e,ce.arg,false,ce.isClassical_);
+			nce.checkReverse=ce.checkReverse;
+			ce=nce;
+		}
 		if(!ce.e.type){
 			ce.e=expressionSemantic(ce.e,expSemContext(sc,ConstResult.yes,InType.no));
 		}
@@ -5005,7 +5035,10 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 		auto code=reversedCode;
 		reversedCode=fd.name&&!fd.name.name.startsWith("__")?format("reversal of function `%s`",fd.name.name):"reversal of function";
 		scope(exit) reversedCode=code;
-		FunctionDef attempt(){ // (without reporting errors, or `null`)
+		FunctionDef attemptWith(bool witnesses){
+			auto infersBefore=infersWitnesses;
+			infersWitnesses=witnesses;
+			scope(exit) infersWitnesses=infersBefore;
 			sc.handler.attempt();
 			scope(exit) sc.handler.suppress--;
 			FunctionDef res=null;
@@ -5013,6 +5046,11 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 			catch(Exception e){ if(cast(AnnotationRestart)e||cast(ContinuationRestart)e) throw e; }
 			if(res&&(res.isSemCompleted()||res.sstate==SemState.passive)&&!sc.handler.failed) return res;
 			foreach(meaning;fd.capturedDecls) resurrect(meaning); // (see `analyzeAgain`)
+			return null;
+		}
+		FunctionDef attempt(){ // (without reporting errors, or `null`)
+			if(auto r=attemptWith(false)) return r;
+			if(bfd.body_) foreach(x;bfd.body_.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&localWitness(id.meaning)) return attemptWith(true);
 			return null;
 		}
 		result=attempt();
@@ -5188,6 +5226,16 @@ private FunctionDef generateReversal(FunctionDef fd,FunctionDef bfd,ReverseCallR
 			enforce(0,text("errors while reversing function"));
 		}
 	}
+	static if(language==silq){
+		Id[] witnessNames(size_t i){ // (of a `const` parameter that the function opens, e.g., `n₍₀₎` in `g[n₍₀₎](z,y)` for `z:𝔹[]`: the same parameter of the reversed function has them as well, see `ast.semantic_.openParameters`)
+			return bfd.params.length==fd.params.length&&bfd.params[i].isConst?bfd.params[i].witnessNames:[];
+		}
+		if(!separate){
+			SetX!Id witnesses;
+			foreach(i;r.constIndices) foreach(n;witnessNames(i)) witnesses.insert(n);
+			if(witnesses.length) walkIdentifiers(fbody_,(Identifier id){ if(nameOf(id) in witnesses) separate=true; },true);
+		}
+	}
 	if(separate){
 		cod=r.movedType;
 		isTuple=true;
@@ -5253,6 +5301,7 @@ private FunctionDef generateReversal(FunctionDef fd,FunctionDef bfd,ReverseCallR
 			type=tt[i];
 		}
 		auto param=mk!Parameter(pname.loc,isConst[i],pname,type);
+		static if(language==silq) if(separate&&i+1<pnames.length) param.witnessNames=witnessNames(r.constIndices.array[i]);
 		return param;
 	}).array;
 	Expression retRhs;
@@ -6633,7 +6682,7 @@ private Expression recomputationImpl(Expression s,Scope sc,Id[] inner,Id[] later
 		if(isAbortingCall(s)) aborting.insert(cast(const(void)*)s);
 		foreach(x;s.subexpressions) if(auto ce=cast(CompoundExp)x) foreach(t;ce.s) if(isAbortingCall(t)) aborting.insert(cast(const(void)*)t);
 	}
-	static if(language==silq) cargs.reinferArguments=(Expression arguments)=>onlyTypes(arguments);
+	static if(language==silq) cargs.reinferArguments=(Expression arguments)=>infersAgain(arguments);
 	static if(language==silq) cargs.mapExp=(Expression x,ref Expression.CopyArgs args){ // (reads the variables that it moves or forgets, such that the reversed statements see the same versions)
 		if(auto assignment=updatedAs.get(x,null)) return assignment.copy(args);
 		if(cast(const(void)*)x in aborting){ // (as a copy that is not analyzed does not show that the call aborts)
@@ -7743,7 +7792,7 @@ Expression reevaluationCopy(Expression e,Expression delegate(Expression) replace
 		if(!hasLocal){ local=declaredWithin(e); hasLocal=true; }
 		return !isVersionOf(id.meaning,local);
 	}
-	cargs.reinferArguments=(Expression arguments)=>onlyTypes(arguments);
+	cargs.reinferArguments=(Expression arguments)=>infersAgain(arguments);
 	cargs.mapExp=(Expression x,ref Expression.CopyArgs args){
 		if(replacement) if(auto r=replacement(x)) return r;
 		auto fe=cast(ForgetExp)x;
@@ -9089,6 +9138,10 @@ private struct PreparedStatements{ // (replaces the loops over the components of
 			changed=true;
 			i=size_t.max;
 		}
+		if(infersWitnesses) foreach(i,x;s) if(auto r=withKnownValue(x)){
+			s[i]=r;
+			changed=true;
+		}
 		auto own=ce.blscope_||ce is root; // (the statements of another block belong to the one around it, whose later ones can read the witness as well)
 		if(lengths&&own) for(size_t i=0;i<s.length;i++) if(auto r=withLength(s,i)){
 			i+=r.length-s.length;
@@ -9163,7 +9216,69 @@ private struct PreparedStatements{ // (replaces the loops over the components of
 			}
 		return false;
 	}
+	private static Expression withKnownValue(Expression s){ // (the definition of a classical variable from a quantum value that the reversal does not have at its start with the known value instead, e.g., `n:=m;` for `n:=size(t);` with `t:uint[m]`, or `null`)
+		auto de=cast(DefineExp)s;
+		if(!de||!de.e2.type||!de.e2.type.isClassical()||!de.e2.isSemCompleted()||de.witnesses.length||isClassicalExp(de.e2)) return null;
+		auto value=de.e2.eval();
+		if(value is de.e2||!value.type||!isSubtype(value.type,de.e2.type)||!isClassicalExp(value)) return null;
+		return analyzed(new DefineExp(de.e1,value),unit,de.loc);
+	}
+	private static Expression[] withWitnessValues(Expression[] s,size_t i){ // (with definitions of the witnesses of the value of an array or a union type that the definition `s[i]` opens, from another evaluation of the value, where later definitions of classical variables, which the reversal computes first, read them, e.g., `n₍₀₎:=(λ[m:!ℕ](const u:𝔹^m)⇒m)(f(x));` for `t:=f(x); n:=n₍₀₎;` with `f(x):𝔹[]`)
+		import ast.semantic_:makeLambda,makeLambdaBody;
+		auto de=cast(DefineExp)s[i];
+		if(!de||!de.witnesses.length||!de.opened.length||!de.e2.type||de.e2.type.isClassical()) return null;
+		auto loc=de.loc;
+		static bool mentions(Expression e,Declaration d){ return e.subexpressions.any!((x){ auto id=cast(Identifier)x; return id&&id.meaning is d; }); }
+		static bool defines(Expression s,Declaration d){
+			auto de=cast(DefineExp)s;
+			auto id=de?cast(Identifier)unwrap(de.e1):null;
+			return id&&id.meaning is d;
+		}
+		bool read(VarDecl w){
+			if(s.any!(x=>defines(x,w))) return false;
+			foreach(x;s[i+1..$]) foreach(y;x.subexpressions) if(auto next=cast(DefineExp)y) if(next.e2.type&&next.e2.type.isClassical()&&mentions(next.e2,w)) return true;
+			return false;
+		}
+		static bool consumes(Expression x){
+			auto id=cast(Identifier)x;
+			return id&&id.type&&!id.type.isClassical()&&!cast(FunctionDef)id.meaning&&!id.constLookup&&!id.implicitDup;
+		}
+		auto witnesses=de.witnesses.filter!read.array;
+		if(!witnesses.length||de.e2.getAnnotation()<Annotation.qfree||de.e2.subexpressions.any!consumes) return null;
+		Parameter[] binders;
+		Id[] names;
+		Expression type=de.opened[0];
+		foreach(w;de.witnesses){
+			auto ut=cast(UnionTy)type;
+			auto at=cast(ArrayTy)type;
+			if(!ut&&!at) return null;
+			auto name=ut&&ut.name?ut.name:freshName();
+			if(names.canFind(name)) return null;
+			names~=name;
+			binders~=mk!Parameter(loc,true,mk!Identifier(loc,name),ut?ut.dom.copy():ℕt(true));
+			if(ut) type=ut.cod;
+			else type=mk!PowExp(loc,at.next.copy(),mk!Identifier(loc,name));
+		}
+		Expression[] r;
+		foreach(w;witnesses){
+			auto value=mk!Parameter(loc,true,mk!Identifier(loc,freshName()),type.copy());
+			auto inner=makeLambda([value],false,false,Annotation.qfree,makeLambdaBody(mk!Identifier(loc,names[de.witnesses.countUntil!(x=>x is w)]),loc),loc);
+			auto outer=makeLambda(binders.map!(b=>b.copy()).array,binders.length>1,true,Annotation.qfree,makeLambdaBody(inner,loc),loc);
+			auto cargs=analyzedCopies;
+			cargs.mapExp=(Expression x,ref Expression.CopyArgs _)=>cast(UnionTy)x||cast(ProductTy)x?x:null;
+			auto arg=de.e2.copy(cargs);
+			arg.setConstLookup(true);
+			auto call=analyzed(new CallExp(analyzed(outer,funTy([true],arg.type,w.vtype,false,false,Annotation.qfree,true),loc),arg,false,false),w.vtype,loc);
+			auto id=new Identifier(w.getId);
+			id.meaning=w;
+			id.constLookup=false;
+			r~=analyzed(new DefineExp(analyzed(id,w.vtype,loc),call),unit,loc);
+			knownLengths.insert(w);
+		}
+		return s[0..i]~r~s[i..$];
+	}
 	private static Expression[] withLength(Expression[] s,size_t i){ // (with a definition of the length of a quantum array, the witness that the definition `s[i]` declares, if later statements read it, e.g., `n₍₀₎:=1; x:=[dup(y)]:𝔹[]; for i in 0..n₍₀₎ { x[i]:=H(x[i]); }` for `x:=[dup(y)]:𝔹[]; for i in 0..x.length { x[i]:=H(x[i]); }`, or if the length is not known, with a forget from which the reversal computes it once it has the array, e.g., `x:=g(k); for i in 0..n₍₀₎ { … } forget(n₍₀₎=x.length); return x;`; otherwise, `null`)
+		if(infersWitnesses) if(auto r=withWitnessValues(s,i)) return r;
 		import ast.semantic_:linearSolution,typeForDecl;
 		auto de=cast(DefineExp)s[i];
 		if(!de||de.witnesses.length!=1||!de.opened.length||!cast(ArrayTy)de.opened[0]||de.opened[0].isClassical()) return null;
@@ -9190,7 +9305,25 @@ private struct PreparedStatements{ // (replaces the loops over the components of
 			id.constLookup=false;
 			return analyzed(id,ℕt(true),loc);
 		}
-		if(auto length=knownLength(de.e2,false)) if(length.freeIdentifiers.all!(id=>!!id.meaning)){
+		Expression copiedLength(Expression e){ // (of a copy of an array variable or of a component, e.g., `p[0].length` for `dup(p[0])`)
+			import ast.semantic_:isPreludeSymbol;
+			static bool isPath(Expression e){
+				if(auto idx=cast(IndexExp)e) return isPath(idx.e);
+				return !!cast(Identifier)e;
+			}
+			auto ce=cast(CallExp)e;
+			auto sq=ce?cast(CallExp)ce.e:null;
+			auto array=e.implicitDup?e:sq&&sq.isSquare&&isPreludeSymbol(cast(Identifier)sq.e)=="dup"?ce.arg:null;
+			if(!array||!isPath(array)||!cast(ArrayTy)array.type) return null;
+			auto cargs=analyzedCopies;
+			array=array.copy(cargs);
+			array.implicitDup=false;
+			array.setConstLookup(true);
+			return analyzed(new FieldExp(array,new Identifier("length")),ℕt(true),loc);
+		}
+		auto known=knownLength(de.e2,false);
+		if(!known) known=copiedLength(de.e2);
+		if(auto length=known) if(length.freeIdentifiers.all!(id=>!!id.meaning)){
 			auto cargs=analyzedCopies;
 			auto value=analyzed(new TypeAnnotationExp(length.copy(cargs),ℕt(true),TypeAnnotationType.annotation),ℕt(true),loc);
 			knownLengths.insert(witness);

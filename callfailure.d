@@ -63,7 +63,8 @@ void explainCallFailure(CallExp ce,ProductTy ft,ProductTy inferTy,Scope sc){
 			}
 			return;
 		}
-		if(!codft.isSquare&&isAnalyzed(ce.arg)&&explainInferenceFailure(ce,inferTy,codft,sc,fun))
+		auto merged=codft.isSquare?inferTy.withMergedBrackets():inferTy;
+		if(merged&&isAnalyzed(ce.arg)&&explainInferenceFailure(ce,merged,cast(ProductTy)merged.cod,sc,fun))
 			return;
 		return reportCallFailure(ce,ft,sc);
 	}
@@ -825,7 +826,7 @@ FunctionDef innerFunctionDef(FunctionDef fd){
 /// declarations of the parameters of the function of type `ft` that `callee` refers to, if known
 Parameter[] parameterDecls(Expression callee,ProductTy ft){
 	auto fd=calleeFunctionDef(callee);
-	if(fd&&fd.isSquare&&!ft.isSquare) fd=innerFunctionDef(fd);
+	while(fd&&fd.isSquare&&!ft.isSquare) fd=innerFunctionDef(fd);
 	if(!fd||fd.isSquare!=ft.isSquare||fd.params.length!=ft.nargs) return null;
 	return fd.params;
 }

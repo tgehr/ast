@@ -545,7 +545,7 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 	this(Expression e){ this.e=e; }
 	override OpenExp copyImpl(CopyArgs args){
 		auto r=new OpenExp(e.copy(args));
-		r.witnessNames=witnesses.length?witnesses.map!(w=>w.getId).array:witnessNames;
+		r.witnessNames=witnesses.length?witnesses.map!(w=>declares?w.getId:w.name.id).array:witnessNames; // (those of a parameter by their names, which the parameters of the functions of lowered loops have as well)
 		r.openedArray=witnesses.length?!!cast(ArrayTy)opened[witnesses.length-1]:openedArray;
 		if(auto type=witnesses.length?cast(UnionTy)opened[0]:openedUnion) r.openedUnion=type.copy(args);
 		r.declares=declares;
@@ -557,6 +557,7 @@ class OpenExp: Expression{ // (a value of a union type used as the value of its 
 		}
 		return r;
 	}
+	override bool isTotal(){ return !declares&&e.isTotal(); } // (an opening that declares its witnesses can neither be dropped nor repeated)
 	override @property string kind(){ return e.kind; }
 	override @property int lprec(){ return e.lprec; }
 	override @property int rprec(){ return e.rprec; }
@@ -4027,6 +4028,7 @@ class ForExp: Expression{
 		static if(language==silq){
 			r.container=container;
 			r.elementNames=elementNames;
+			r.readsVector=readsVector;
 		}
 		if(args.preserveSemantic){
 			enforce(!fescope_&&!loopVar,"TODO");
@@ -4046,6 +4048,7 @@ class ForExp: Expression{
 	bool noSplit=false;
 	bool comprehension=false; // (of a vector comprehension, see `ast.semantic_.comprehensionLoops`)
 	bool lengthsKept=false; // (statements after the loop give the vectors to which it appends their exact lengths, see `ast.semantic_.keepLengths`)
+	static if(language==silq) bool readsVector=false; // (over the components of a copy of a vector, which it cannot consume, see `ast.semantic_.readLoop`)
 	static if(language==silq) Id[] elementNames; // (of a loop over the components of a vector: its variables)
 	static if(language==silq) Id container; // (the temporary from which each iteration of a loop over the components of a value takes the next one, see `ast.reverse.PreparedStatements`)
 	// semantic information
@@ -4944,6 +4947,7 @@ class VectorExp: Expression{
 
 class VectorForExp: Expression{
 	ForExp fe;
+	bool asLoops=false; // (see `ast.semantic_.comprehensionLoops`; for a copy of a vector whose components it only reads, see `ast.semantic_.readVector`)
 	int clauses; // (the number of clauses after the first `for`: further `for`s and filters, which are nested statements around the element, e.g., `for i in 0..n{ if i%2=0{ for j in 0..i{ (i,j) } } }` for `[(i,j) for i in 0..n if i%2=0 for j in 0..i]`; the analysis replaces a comprehension with such clauses, see `ast.semantic_.comprehensionLoops`)
 	this(ForExp fe,int clauses=0)in{
 		assert(fe.bdy&&fe.bdy.s.length==1);
@@ -4993,7 +4997,9 @@ class VectorForExp: Expression{
 			nfe.noSplit=fe.noSplit;
 			return new VectorForExp(nfe);
 		}
-		return new VectorForExp(fe.copy(args),clauses);
+		auto r=new VectorForExp(fe.copy(args),clauses);
+		r.asLoops=asLoops;
+		return r;
 	}
 	override string toString(){
 		if(fd) if(auto r=analyzedToString()) return _brk(r);
@@ -5357,12 +5363,16 @@ class ForgetExp: Expression{
 	}
 	override ForgetExp copyImpl(CopyArgs args){
 		auto v=val;
-		if(convertedValue&&!args.preserveSemantic) if(auto tae=cast(TypeAnnotationExp)v) v=tae.e; // (the analysis of the copy converts the value again, to the type of the variable that it forgets there, whose witnesses can differ, see `ast.semantic_.expressionSemanticImpl`)
+		static if(language==silq) auto opened=unconverted&&!args.preserveSemantic;
+		else enum opened=false;
+		if(opened){ static if(language==silq) v=unconverted; }
+		else if(convertedValue&&!args.preserveSemantic) if(auto tae=cast(TypeAnnotationExp)v) v=tae.e; // (the analysis of the copy converts the value again, to the type of the variable that it forgets there, whose witnesses can differ, see `ast.semantic_.expressionSemanticImpl`)
 		auto r=new ForgetExp(var.copy(args),v?v.copy(args):null);
 		static if(language==silq) r.failures=failures;
 		static if(language==silq) r.refresh=refresh;
 		r.written=written;
 		if(args.preserveSemantic) r.convertedValue=convertedValue;
+		static if(language==silq) if(args.preserveSemantic&&unconverted) r.unconverted=unconverted.copy(args);
 		return r;
 	}
 	static if(language==silq) ComponentRefresh refresh=null; // (computes the value of the variable again and defines the variable with it, see `ComponentRefresh`)
@@ -5394,6 +5404,7 @@ class ForgetExp: Expression{
 		return isEqual(var,r.var,&ctx)&&isEqual(val,r.val,&ctx);
 	}
 	bool convertedValue=false; // (the analysis converted the value to the type of the variable)
+	static if(language==silq) Expression unconverted=null; // (the value without the conversion, if it is a register whose width is only known at run time, see `ast.semantic_.withWidth`)
 	bool written; // (stated by the program, unlike the forgets that the analysis synthesizes, which copies repeat: it is checked where it is, also where the code generator uncomputes it at the split of a branch, see `ast.lastuse.LastUse.updateDependenciesOnConsumptionLocal`)
 	// semantic information
 	bool isStatement=false; // TODO: get rid of this

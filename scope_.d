@@ -2708,7 +2708,7 @@ abstract class Scope{
 						if(!done) done=lastUses.betterUnforgettableError(d,this)||dependencyLostByError(d);
 						if(!done) if(auto lu=lastUses.get(d,true)) if(lu.kind==LastUse.Kind.constPinned&&lu.parent&&lu.parent.isSemError()) done=true; // (error recovery: a `const` capture of an erroneous function, whose consumption is not known, e.g., `d` for `g:=λ(const x:𝔹)⇒(x⊕d,tqx)[0];`)
 						if(!done){
-							static if(language==silq) imported!"ast.semantic_".refreshAfterChange(d,this);
+							static if(language==silq) if(!imported!"ast.semantic_".readVector(d.canonicalSource,this)) imported!"ast.semantic_".refreshAfterChange(d,this);
 							error(notConsumedMessage(d),d.loc);
 							explainUnforgettable(d);
 							errors=true;
@@ -3742,6 +3742,7 @@ abstract class Scope{
 	}
 	Unconsumed[] unconsumed;
 	private void reportUnconsumed(Declaration sym,bool missing){
+		static if(language==silq) imported!"ast.semantic_".readVector(sym.canonicalSource,this);
 		error(describe(sym)~" is not consumed", sym.loc);
 		unconsumed~=Unconsumed(sym,missing);
 	}
