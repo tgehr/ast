@@ -622,6 +622,7 @@ Expression[] semantic(Expression[] exprs,Scope sc){
 		handler.suppress=suppress;
 		discardedCall=prevDiscardedCall;
 	}
+	static if(language==silq) auto versionsStart=orderedFunctions.length; // (see `orderedVersion`)
 	static if(language==silq) auto erpStart=erpStage1Functions.length; // (the functions that entered stage 1 of early-return elimination before belong to the analysis in progress, which completes them)
 	bool success=true;
 	foreach(ref expr;exprs) expr=makeDeclaration(expr,success,sc,false,true);
@@ -641,7 +642,18 @@ Expression[] semantic(Expression[] exprs,Scope sc){
 		fd.ftypeFinal=true;
 	}
 	foreach(td;tds) completeToplevel(td);
-	foreach(expr;exprs){ // TODO: ok?
+	auto waiting=exprs;
+	for(size_t i=0;;i++){ // TODO: ok?
+		static if(language==silq) if(i==waiting.length){
+			foreach(fd;orderedFunctions[versionsStart..$]) if(fd.sstate==SemState.passive){
+				fd.tainted=false;
+				fd.ftypeFinal=true;
+				waiting~=fd;
+			}
+			versionsStart=orderedFunctions.length;
+		}
+		if(i==waiting.length) break;
+		auto expr=waiting[i];
 		if(expr.sstate==SemState.passive){
 			if(auto fd=cast(FunctionDef)expr){
 				if(annotationMismatch(fd)) continue;
@@ -4336,6 +4348,49 @@ bool openBeforeDependents(Declaration decl,Declaration[] dependents,Scope sc){ /
 	sc.handler.suppress++;
 	return true;
 }
+bool copyInClosure(Declaration decl,Location use,FunctionDef closure,Scope sc){ // (the body of `closure` consumes the classical variable `decl` that it captures, which its signature mentions, e.g., `t` for `λ(x:!𝔹^t){ t=3; return t; }`: the function around it is analyzed again with a copy in the body, `λ(x:!𝔹^t){ t₍₁₎:=dup(t); t₍₁₎=3; return t₍₁₎; }`, which each call makes anew; false if it is not possible)
+	if(refreshPending||sc.handler.suppress||!decl||!decl.name||decl.isSemError()||!cast(VarDecl)decl||decl.isToplevelDeclaration()||!closure.loc.rep.ptr) return false;
+	auto type=typeForDecl(decl);
+	if(!type||!type.isClassical()||isTypeTy(type)&&!isEmpty(type)) return false;
+	auto outer=closure.scope_?closure.scope_.getFunction():null;
+	while(outer&&(Id.s!"silq-loop" in outer.attributes||Id.s!"silq-join" in outer.attributes)) outer=outer.scope_?outer.scope_.getFunction():null;
+	if(!outer||outer.errorsBeforeAnalysis<0||sc.handler.errorsHere!=outer.errorsBeforeAnalysis) return false;
+	auto body_=outer.erpStage==2&&outer.erpOrigBody_?outer.erpOrigBody_:outer.origBody_;
+	if(!body_) return false;
+	auto name=decl.name.id;
+	Id copy;
+	bool inBody(FunctionDef fd){
+		if(!fd.body_||!fd.body_.s.length) return false;
+		bool found=false;
+		walkIdentifiers(fd.body_,(Identifier id){ found|=id.id==name&&id.loc.rep.ptr is use.rep.ptr; });
+		if(!found) return false;
+		if(!copy) copy=witnessName(name);
+		walkIdentifiers(fd.body_,(Identifier id){ if(id.id==name) id.id=copy; },true);
+		auto value=mk!CallExp(use,mk!Identifier(use,Id.s!"dup"),mk!Identifier(use,name),false,false);
+		fd.body_.s=mk!DefineExp(use,mk!Identifier(use,copy),value)~fd.body_.s;
+		return true;
+	}
+	bool visit(Expression x){
+		if(!x) return false;
+		if(auto lam=cast(LambdaExp)x){ // (later copies are made from the changed definition)
+			auto orig=lam.orig.copy();
+			if(!visit(orig)) return false;
+			lam.orig=orig;
+			lam.fd=orig.copy();
+			return true;
+		}
+		if(auto fd=cast(FunctionDef)x) return fd.loc.rep.ptr is closure.loc.rep.ptr&&inBody(fd)||visit(fd.body_);
+		if(auto vfe=cast(VectorForExp)x) return visit(vfe.fe);
+		if(auto le=cast(LetExp)x) return visit(le.s)||visit(le.e);
+		foreach(c;x.components) if(visit(c)) return true;
+		return false;
+	}
+	if(!visit(body_)) return false;
+	if(outer.scope_) outer.scope_.copyNames~=q(copy.str,name.str);
+	refreshPending=outer;
+	sc.handler.suppress++;
+	return true;
+}
 bool copyForTypes(Declaration decl,Location use,Declaration[] dependents,Scope sc){ // (the code at `use` consumes the classical variable `decl`, but the types of the variables `dependents` or, without any, those of other values in the statement mention it, and they do not decay, which would be an error: the function is analyzed again with a copy for them, e.g., `n₍₁₎:=dup(n); y:=(3:!uint[n₍₁₎])+f(move(n));`)
 	if(refreshPending||sc.handler.suppress||!decl||!decl.name||decl.isSemError()||!cast(VarDecl)decl||decl.isToplevelDeclaration()) return false;
 	auto type=typeForDecl(decl);
@@ -5039,8 +5094,9 @@ private struct RefreshState{ // (of the analysis of a function: the one of anoth
 	FunctionDef pending;
 	int depth;
 	bool refreshing;
+	bool forReversal,orderedRangesNeeded; // (see `assumeOrderedRanges`)
 	static RefreshState suspend(){
-		auto r=RefreshState(activeRefreshes,analyzedPositions,refreshPending,loweringDepth,.refreshing);
+		auto r=RefreshState(activeRefreshes,analyzedPositions,refreshPending,loweringDepth,.refreshing,.forReversal,.orderedRangesNeeded);
 		RefreshState.init.resume();
 		return r;
 	}
@@ -5050,9 +5106,14 @@ private struct RefreshState{ // (of the analysis of a function: the one of anoth
 		refreshPending=pending;
 		loweringDepth=depth;
 		.refreshing=refreshing;
+		.forReversal=forReversal;
+		.orderedRangesNeeded=orderedRangesNeeded;
 	}
 }
 void clearRefreshState(){ // (see `ast.looplowering.clearLoopLoweringState`)
+	orderedVersions.clear();
+	orderedFunctions=null;
+	orderedRangesNeeded=false;
 	activeRefreshes=null;
 	refreshes.clear();
 	refreshed.clear();
@@ -5655,6 +5716,10 @@ CompoundExp compoundExpSemantic(CompoundExp ce, Scope sc, ref StmFlags flags, An
 		static if(language==silq) erpBeforeStatement(ce,i,bsc);
 		e=statementSemantic(e,bsc,flags,resetConst:resetConst);
 		static if(language==silq){
+			if(orderedRangesNeeded){
+				orderedRangesNeeded=false;
+				if(auto fd=bsc.getFunction()) fd.weakenedByRanges=true;
+			}
 			restartForRefresh(bsc);
 			beginRefresh(original,bsc);
 		}
@@ -6543,6 +6608,12 @@ package final class FactClasses{ // (the classes of the variables, constants and
 		ctx.congruent=&congruent;
 		return arithmeticallyOrdered(normalizedForm(a),normalizedForm(b),strict,ctx,equations(),orderFacts(true));
 	}
+	bool contradictory(){ // (no values satisfy the facts that equate and order integers, e.g., `4≤i` and `i<3`)
+		EqualityContext ctx;
+		ctx.syntactic=true;
+		ctx.congruent=&congruent;
+		return arithmeticallyOrdered(makeIntConstant(ℤ(1),ℕt(true)),makeIntConstant(ℤ(0),ℕt(true)),false,ctx,equations(),orderFacts(true),true);
+	}
 	private Expression normalizedForm(Expression e){ // (with the representatives of the variables that it mentions, see `normalize`)
 		if(auto id=cast(Identifier)e) if(id.meaning) if(auto r=representative(id.meaning,null,id.loc)) return r;
 		if(!isExpression(e)) return e;
@@ -6752,6 +6823,15 @@ package struct Arithmetic{ // (classical integers as polynomials with rational c
 				q[[i].idup]=ℚ(-1);
 				r~=q;
 			}
+			static if(language==silq) if(isEndOfRange(atoms[i])){ // (at least the start and the end)
+				auto ite=cast(IteExp)atoms[i];
+				foreach(e;only(ite.then.s[0],ite.othw.s[0])){
+					auto q=term([i].idup,ℚ(1));
+					add(q,polynomial(e,sides[i]),ℚ(-1));
+					r~=q;
+				}
+				if(failed) return [];
+			}
 			auto me=cast(ModExp)atoms[i],de=cast(IDivExp)atoms[i];
 			if(!me&&!de) continue;
 			auto x=me?me.e1:de.e1,n=me?me.e2:de.e2;
@@ -6857,7 +6937,7 @@ package struct Arithmetic{ // (classical integers as polynomials with rational c
 		}
 		return true;
 	}
-	bool implied(Polynomial d,ℚ need,Polynomial[] bounds){ // (the bounds `q≥0` and the monomials that are not negative, see `nonNegativeMonomial`, imply `d≥need`, where `d` has integer values: the Fourier–Motzkin elimination of the monomials, as independent rational variables, derives a contradiction from them and `need-1-d≥0`, e.g., `i<3` from `i<k` and `k≤2`, see `arithmeticallyOrdered`; only with the bounds that share monomials with `d`, also through other bounds; false if there are too many, see `maxBounds`)
+	bool implied(Polynomial d,ℚ need,Polynomial[] bounds,bool anyBounds=false){ // (the bounds `q≥0` and the monomials that are not negative, see `nonNegativeMonomial`, imply `d≥need`, where `d` has integer values: the Fourier–Motzkin elimination of the monomials, as independent rational variables, derives a contradiction from them and `need-1-d≥0`, e.g., `i<3` from `i<k` and `k≤2`, see `arithmeticallyOrdered`; only with the bounds that share monomials with `d`, also through other bounds; false if there are too many, see `maxBounds`)
 		enum maxBounds=64;
 		Polynomial goal;
 		if(need-ℚ(1)!=0) goal[Monomial.init]=need-ℚ(1);
@@ -6865,6 +6945,7 @@ package struct Arithmetic{ // (classical integers as polynomials with rational c
 		Polynomial[] cs=[goal];
 		SetX!Monomial relevant;
 		foreach(m,_;goal) if(m.length) relevant.insert(m);
+		if(anyBounds) foreach(q;bounds) foreach(m,_;q) if(m.length) relevant.insert(m);
 		auto used=new bool[](bounds.length);
 		for(bool changed=true;changed;){
 			changed=false;
@@ -7123,7 +7204,7 @@ void explainOverlap(Expression c1,Expression c2,Location loc,Scope sc){ // (two 
 }
 static if(language==silq)
 private string componentText(Expression e){ return e.loc.rep.length?imported!"ast.callfailure".stripParens(e.loc).rep:e.toString(); }
-private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref EqualityContext ctx,Expression[2][] equations,Fact[] orders){ // (`a<b`, or `a≤b` if not `strict`, for classical integers: `b-a` is a constant, plus terms that are not negative, e.g., `i≤2·i+1` for `i:!ℕ`, see `Arithmetic.lowerBound`, plus the difference of the sides of a fact `orders` that orders values, e.g., `i<j+1` where `i≤j`, also with the multiples of the facts `equations` that equate values, see `arithmeticDifference`; e.g., for the bounds of slices, see `guaranteedOrderedValues`)
+private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref EqualityContext ctx,Expression[2][] equations,Fact[] orders,bool anyFacts=false){ // (`anyFacts`: also by facts that do not mention the variables of `a` and `b`, which contradict each other) // (`a<b`, or `a≤b` if not `strict`, for classical integers: `b-a` is a constant, plus terms that are not negative, e.g., `i≤2·i+1` for `i:!ℕ`, see `Arithmetic.lowerBound`, plus the difference of the sides of a fact `orders` that orders values, e.g., `i<j+1` where `i≤j`, also with the multiples of the facts `equations` that equate values, see `arithmeticDifference`; e.g., for the bounds of slices, see `guaranteedOrderedValues`)
 	if(!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
 	enum maxDepth=32;
 	if(ctx.arithmeticDepth>=maxDepth) return false;
@@ -7142,7 +7223,10 @@ private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref Equ
 		if(ar.failed) return false;
 		Arithmetic.reduce(p,rows,pivots);
 		Arithmetic.Monomial m;
-		if(!Arithmetic.pivot(p,m)) continue;
+		if(!Arithmetic.pivot(p,m)){
+			if(anyFacts&&p.length) return true; // (e.g., for `n=n+2`)
+			continue;
+		}
 		rows~=p;
 		pivots~=m;
 	}
@@ -7170,7 +7254,7 @@ private bool arithmeticallyOrdered(Expression a,Expression b,bool strict,ref Equ
 		Arithmetic.reduce(p,rows,pivots);
 		bounds~=p;
 	}
-	return !ar.failed&&ar.implied(d,need,bounds); // (several facts, e.g., `i<3` from `i<k` and `k≤2`)
+	return !ar.failed&&ar.implied(d,need,bounds,anyFacts); // (several facts, e.g., `i<3` from `i<k` and `k≤2`)
 }
 Expression linearSolution(Expression e,Id variable,Expression rhs){ // (the value of the variable of a type for which the classical integers `e` and `rhs` are the same by the laws of arithmetic, if `e` is linear in it, e.g., `k+1` for `m` in `(m+1)+m` and `2·k+3`, or for `(k+l)·m` and `(k+l)·(k+1)`, or `null`, see `ast.expression.BinaryExp.unifyLinear`)
 	if(!Arithmetic.integral(e)||!Arithmetic.integral(rhs)) return null;
@@ -7419,7 +7503,9 @@ int conditionValue(Expression cond,Scope sc){ // (where it is used at `sc`)
 private SetX!Declaration conditionVariables(Expression t){ // (the variables that the conditions of the conditional types in `t` mention)
 	SetX!Declaration r;
 	if(conditionalTypes) foreach(x;t.subexpressions){
-		if(auto ite=conditionalType(x)) foreach(id;ite.cond.freeIdentifiers) if(id.meaning) r.insert(id.meaning);
+		auto ite=conditionalType(x);
+		if(!ite) ite=conditionalValue(x); // (in the length of a vector)
+		if(ite) foreach(id;ite.cond.freeIdentifiers) if(id.meaning) r.insert(id.meaning);
 		if(auto id=cast(Identifier)x) if(auto v=typeVariableValue(id.meaning)) if(conditionVariables(v).length) r.insert(id.meaning); // (a type variable with such a value)
 	}
 	return r;
@@ -7812,7 +7898,9 @@ struct LoopExitFacts{ // (the facts that the condition of a loop has after it, w
 	}
 }
 Expression commonBranchType(Expression[] types,Scope[] branches,Scope parent){ // (the first of `types`, the types of a value in the branches of a conditional, that is the type of the values of all of them under the facts of their branches and mentions only variables visible at `parent`, e.g., `𝔹^m` for `𝔹^n` where `n=m` and `𝔹^m` in a branch without that fact, see `BlockScope.facts`; or `null`)
-	if(!branches.any!(b=>b.visibleEqualities().length)) return null;
+	static if(language==silq) auto open=conditionalTypes&&types.any!(t=>t&&t.subexpressions.any!isEndOfRange); // (the order of values also matters)
+	else enum open=false;
+	if(!open&&!branches.any!(b=>b.visibleEqualities().length)) return null;
 	foreach(c;chain(types.filter!(t=>!t||!mentionsNegative(t)),types.filter!(t=>t&&mentionsNegative(t)))){
 		if(!c||!outsideBranches(c,branches)) continue;
 		auto pc=sanitize(c,parent);
@@ -7891,6 +7979,7 @@ bool factsDistinct(Expression e1,Expression e2,Scope sc){ // (the facts visible 
 	return arithmeticallyDistinct(a1,a2,ctx,[],[]);
 }
 bool factsOrdered(Expression e1,Expression e2,bool strict,Scope sc){ // (the laws of arithmetic, the known values of variables and the facts visible at `sc` imply `e1<e2`, or `e1≤e2` if not `strict`, for classical integers, see `guaranteedOrderedValues`)
+	if(conditionalTypes) e1=withKnownBranches(rescope(e1,sc)), e2=withKnownBranches(rescope(e2,sc));
 	auto a1=factAtom(e1),a2=factAtom(e2);
 	if(!a1||!a2) return false;
 	auto facts=sc.visibleFacts();
@@ -7935,6 +8024,92 @@ void specificityErrorOrDefer(Scope sc,lazy string msg,Location loc,Expression er
 		sc.error(msg,loc);
 		errExp.setSemError();
 	}else markDeferredSpecificityCheck(sc);
+}
+static if(language==silq){
+private bool unreachable(Scope sc){ // (the facts at `sc` contradict each other or the known values of variables, e.g., in the body of `for i in 4..n` after `n:=3`: the code there does not run)
+	if(contradicted(sc)) return true;
+	auto facts=sc.visibleFacts();
+	return facts.length&&factClasses(sc,facts).contradictory();
+}
+private Expression negativeDifference(Expression size,Scope sc){ // (a difference whose result is negative by the known values of variables or the facts, so that the evaluation of `size` always fails, e.g., `n sub 4` after `n:=3`, or `null`)
+	if(cast(LetExp)size||cast(LambdaExp)size||cast(VectorForExp)size) return null;
+	if(auto ite=cast(IteExp)size) return negativeDifference(ite.cond,sc);
+	if(auto ae=cast(AndThenExp)size) return negativeDifference(ae.e1,sc);
+	if(auto oe=cast(OrElseExp)size) return negativeDifference(oe.e1,sc);
+	foreach(x;size.components) if(auto r=negativeDifference(x,sc)) return r;
+	if(auto tae=cast(TypeAnnotationExp)size){ // (its evaluated form, `-1 coerce !ℕ`)
+		if(tae.type&&isSubtype(tae.type,ℕt(true))) if(auto c=tae.e.asIntegerConstant(true)) if(c.get()<0) return tae.e;
+		return null;
+	}
+	auto nse=cast(NSubExp)size;
+	auto se=size.type&&isSubtype(size.type,ℕt(true))?cast(SubExp)size:null;
+	if(nse?factsOrdered(nse.e1,nse.e2,true,sc):se&&factsOrdered(se.e1,se.e2,true,sc)) return size;
+	return null;
+}
+private Expression negativeSize(Expression type,Scope sc,ref string what){ // (see `negativeDifference`: a size that the evaluation of each value of the type needs, not, e.g., those of the components of an array, which can be empty)
+	if(!type||type.isLeafType()) return null;
+	if(auto vt=cast(VectorTy)type){
+		what="length";
+		if(auto r=negativeDifference(vt.num,sc)) return r;
+		auto k=knownForm(vt.num,null).eval().asIntegerConstant(true);
+		return k&&k.get()>0?negativeSize(vt.next,sc,what):null;
+	}
+	if(auto tt=cast(TupleTy)type){
+		foreach(run;tt.runs) if(auto r=negativeSize(run.type,sc,what)) return r;
+		return null;
+	}
+	if(auto it=isFixedIntTy(type)){
+		what="width";
+		return negativeDifference(it.bits,sc);
+	}
+	return null;
+}
+private string knownValuesIn(Expression[] es...){ // (for error messages, e.g., ` for `n=3` and `m=2``, or ` here` if the facts are needed)
+	string[] r;
+	bool other=false;
+	foreach(e;es) foreach(id;e.freeIdentifiers){
+		if(!id.meaning||id.meaning.isToplevelDeclaration()) continue;
+		auto k=knownForm(id,null).eval().asIntegerConstant(true);
+		auto s=k?text("`",id.meaning.getId,"=",k.get(),"`"):null;
+		if(!s) other=true;
+		else if(!r.canFind(s)) r~=s;
+	}
+	if(!r.length||other) return other?" here":"";
+	return " for "~(r.length>1?r[0..$-1].join(", ")~" and ":"")~r[$-1];
+}
+private string withoutBrackets(Expression e){
+	auto brackets=e.brackets;
+	e.brackets=0;
+	scope(exit) e.brackets=brackets;
+	return e.toString();
+}
+int generatedCode=0; // (the analysis of the lowering of an analyzed expression, see `ast.lowerings.getLowering`)
+private bool createsSizes(Expression e,Scope sc){ // (in code of the program that can run: the sizes of ranges are also negative where they end before they start, see `assumeOrderedRanges`; not if an operand has a negative size, e.g., a parameter, which has no value there)
+	if(generatedCode||assumesOrderedRanges(sc)||unreachable(sc)) return false;
+	for(auto fd=sc.getFunction();fd;fd=fd.scope_?fd.scope_.getFunction():null) if(fd.lowersLoop) return false;
+	string what;
+	foreach(x;e.subexpressions){
+		if(x is e) continue;
+		if((cast(Identifier)x||cast(IndexExp)x)&&x.type&&!isType(x)&&negativeSize(x.type,sc,what)) return false;
+		if(cast(NSubExp)x) foreach(id;x.freeIdentifiers) if(id.typeCopy&&negativeDifference(x,sc)) return false; // (the length of such an operand, e.g., for `x.length`)
+	}
+	return true;
+}
+private bool definiteError=false; // (see `assumeOrderedRanges`)
+private void sizeError(Scope sc,lazy string msg,Location loc,Expression e){
+	if(sc.inferenceMode) return markDeferredSpecificityCheck(sc);
+	definiteError=true;
+	scope(exit) definiteError=false;
+	sc.error(msg,loc);
+	e.setSemForceError();
+}
+private void checkSizes(Expression e,ExpSemContext context){ // (a value whose type has a negative size, e.g., `vector(n sub 4,0)` after `n:=3`: its evaluation always fails)
+	if(!cast(CallExp)e&&!cast(TypeAnnotationExp)e||!e.type||e.isSemError()||e.type.isLeafType()||context.inType||context.loweringOfAnalyzed||isType(e)) return;
+	if(!e.type.subexpressions.any!(x=>cast(NSubExp)x||cast(SubExp)x||cast(TypeAnnotationExp)x)) return;
+	string what;
+	auto size=negativeSize(e.type,context.sc,what);
+	if(size&&createsSizes(e,context.sc)) sizeError(context.sc,format("%s `%s` of type `%s` is negative%s",what,withoutBrackets(size),e.type,knownValuesIn(size)),e.loc,e);
+}
 }
 // Mark the function being analyzed as tainted by a speculative type.
 void markCallerTainted(Scope sc,FunctionDef speculativeFd){
@@ -13403,7 +13578,13 @@ Expression tryReverse(Identifier reverse,Expression f,bool isSquare,bool isClass
 Expression tryReverseSemantic(CallExp ce,ExpSemContext context){
 	auto reverse=cast(Identifier)ce.e;
 	assert(reverse&&isReverse(reverse));
+	static if(language==silq){
+		auto forReversalBefore=forReversal;
+		forReversal=true;
+		scope(failure) forReversal=forReversalBefore;
+	}
 	ce.arg=expressionSemantic(ce.arg,context.nestConst);
+	static if(language==silq) forReversal=forReversalBefore;
 	static if(language==silq) if(ce.arg.type&&!ce.arg.isSemError()&&!cast(FunTy)ce.arg.type) if(auto uft=cast(FunTy)unfoldTypeVariables(ce.arg.type)){ // (as for the callee of a call, see `callSemantic`)
 		auto narg=mk!TypeAnnotationExp(ce.arg.loc,ce.arg,uft,TypeAnnotationType.annotation);
 		ce.arg=expressionSemantic(narg,context.nestConst);
@@ -13646,7 +13827,13 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 		static if(language==silq) if(isBuiltInCall(ce)==BuiltIn.move) return moveSemantic(ce,context);
 		static if(language==silq) if(!context.inType&&!cast(Identifier)ce.e) holdValue(ce.e,context.sc); // (while the arguments are evaluated)
 	}else static if(!isPresemantic){
+		static if(language==silq){
+			auto forReversalBefore=forReversal;
+			forReversal=true;
+			scope(failure) forReversal=forReversalBefore;
+		}
 		ce.e=expressionSemantic(ce.e,context.expSem.nestCalled);
+		static if(language==silq) forReversal=forReversalBefore;
 	}else{
 		auto state=context.sc.getStateSnapshot(true);
 		auto analyzedFun=expressionSemantic(ce.e.copy(),context.expSem.nestCalled);
@@ -14144,6 +14331,11 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 				auto id=cast(Identifier)a;
 				auto vt=cast(VectorTy)paramTy;
 				auto next=vt&&id&&id.meaning&&a.type?itemsOfUnknownNumber(a.type):null;
+				if(!next&&!paramTy.hasAnyFreeVar(pft.names)&&!(ft.isSquare&&paramTy.hasAnyFreeVar(ft.names))&&a.type&&!isSubtype(a.type,paramTy))
+					if(auto r=orderedAs(a,context.nest(isConst?ConstResult.yes:ConstResult.no),(Expression type)=>isSubtype(type,paramTy))){
+						coerced=true;
+						return r;
+					}
 				if(!next||vt.num.hasAnyFreeVar(pft.names)||ft.isSquare&&vt.num.hasAnyFreeVar(ft.names)||!(ft.isSquare&&vt.next.hasAnyFreeVar(ft.names))&&!isSubtype(next,vt.next)) return a;
 				auto r=coercedToLength(a,vt.num,context.nest(isConst?ConstResult.yes:ConstResult.no));
 				if(!r) return a;
@@ -15421,6 +15613,15 @@ Expression expressionSemanticImpl(Identifier id,ExpSemContext context){
 		}else if(sc) sc.recordAccess(id,id.meaning);
 		static if(language==silq) if(sc&&context.inType) sc.captureTypeDependencies(id); // (e.g., a copy of a type that keeps its meaning in a lowered loop, see `loopParams`)
 	}
+	static if(language==silq) if(auto fd=cast(FunctionDef)id.meaning) if(sc&&dependsOnRanges(fd)){
+		bool assumed=assumesOrderedRanges(sc);
+		if(!assumed) noteOpenRange(sc);
+		if(!assumed&&forReversal&&losesRelations(fd)){
+			assumed=true;
+			if(!fd.isToplevelDeclaration()) assumeOrderedRanges(sc);
+		}
+		if(assumed) if(auto ordered=orderedVersion(fd,sc)) id.meaning=ordered;
+	}
 	id.id=id.meaning.getId;
 	propErr(id.meaning,id);
 	id.opaqueTypeVariable=sc&&typeVariableValueUnavailable(id.meaning,sc);
@@ -16554,12 +16755,16 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 		}
 		import util.maybe:Maybe,just;
 		auto mnum=vt?vt.num.asIntegerConstant():tt?just(ℤ(tt.length)):Maybe!ℤ();
+		bool runs(){ // (the errors about constants are not reported in code that does not run, as those about other values, e.g., for `x[3..4]` with `x:!ℕ^2` in the branch of `if x.length>3`)
+			static if(language==silq) return !unreachable(sc);
+			else return true;
+		}
 		if(mlc&&mlc.get()<0){
 			sc.error(format("slice lower bound for type `%s` cannot be negative",sl.e.type),sl.loc);
 			sl.setSemError();
 		}
 		if(mlc&&mrc){
-			if(mlc.get()>mrc.get()){
+			if(mlc.get()>mrc.get()&&runs()){
 				sc.error("slice lower bound exceeds slice upper bound",sl.loc);
 				sl.setSemError();
 			}
@@ -16569,13 +16774,14 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 			assert(!!gse.type);
 			gse.setSemCompleted();
 			if(auto mgse=gse.asIntegerConstant(true)){
-				if(mgse.get()<0){
+				if(mgse.get()<0&&runs()){
 					sc.error("slice lower bound exceeds slice upper bound",sl.loc);
 					sl.setSemError();
 				}
-			}
+			}else static if(language==silq) if(!context.loweringOfAnalyzed&&factsOrdered(rval,lval,true,sc)&&createsSizes(sl,sc))
+				sizeError(sc,format("slice lower bound `%s` exceeds slice upper bound `%s`%s",withoutBrackets(lval),withoutBrackets(rval),knownValuesIn(lval,rval)),sl.loc,sl);
 			if(mlc&&mnum){
-				if(mlc.get()>mnum.get()){
+				if(mlc.get()>mnum.get()&&runs()){
 					sc.error(format("slice lower bound for type `%s` exceeds length of %s",sl.e.type,mnum.get()),sl.l.loc);
 					sl.setSemError();
 				}
@@ -16585,7 +16791,7 @@ Expression expressionSemanticImpl(SliceExp sl,ExpSemContext context){
 				sl.setSemError();
 			}
 		}
-		if(mrc&&mnum&&mrc.get()>mnum.get()){
+		if(mrc&&mnum&&mrc.get()>mnum.get()&&runs()){
 			sc.error(format("slice upper bound for type `%s` exceeds length of %s",sl.e.type,mnum.get()),sl.r.loc);
 			sl.setSemError();
 		}
@@ -16746,6 +16952,162 @@ Expression expressionSemanticImpl(VectorExp vec,ExpSemContext context){
 	return vec;
 }
 
+static if(language==silq){
+private bool cancelSummands(ref Expression a,ref Expression b){ // (removes the summands that both bounds of a range have, which do not change its length, e.g., `m` and `1` for `n+1..m+2` and `m+n..k+m`)
+	static void collect(Expression e,ref Expression[] terms,ref ℤ constant){
+		if(auto ae=cast(AddExp)e){ collect(ae.e1,terms,constant); collect(ae.e2,terms,constant); }
+		else if(auto c=e.asIntegerConstant(true)) constant+=c.get();
+		else terms~=e;
+	}
+	Expression[][2] terms;
+	ℤ[2] constants=[ℤ(0),ℤ(0)];
+	collect(a,terms[0],constants[0]);
+	collect(b,terms[1],constants[1]);
+	auto common=constants[0]<constants[1]?constants[0]:constants[1];
+	bool changed=common!=0;
+	for(size_t i=0;i<terms[0].length;){
+		size_t j=0;
+		while(j<terms[1].length&&terms[1][j]!=terms[0][i]) j++;
+		if(j==terms[1].length){ i++; continue; }
+		terms[0]=terms[0][0..i]~terms[0][i+1..$];
+		terms[1]=terms[1][0..j]~terms[1][j+1..$];
+		changed=true;
+	}
+	if(!changed) return false;
+	Expression sum(size_t k,Location loc){
+		auto constant=constants[k]-common;
+		Expression r=null;
+		foreach(x;terms[k]) r=r?Arithmetic.analyzedOperation!AddExp(r,x,isSubtype(r.type,ℕt(true))&&isSubtype(x.type,ℕt(true))?ℕt(true):ℤt(true)):x;
+		if(r&&constant==0) return r.eval();
+		auto c=makeIntConstant(constant,ℕt(true));
+		c.loc=loc;
+		return r?Arithmetic.analyzedOperation!AddExp(r,c,isSubtype(r.type,ℕt(true))?ℕt(true):ℤt(true)).eval():c;
+	}
+	Expression[2] r=[sum(0,a.loc),sum(1,b.loc)];
+	if(!Arithmetic.integral(r[0],false)||!Arithmetic.integral(r[1],false)) return false;
+	a=r[0], b=r[1];
+	return true;
+}
+private Expression endOfRange(ref Expression left,Expression right,Location loc,ExpSemContext context){ // (the end of the range from `left` to `right`, which are not analyzed, or its start if it ends before it starts, unless it is known that it does not, e.g., `if 4≤n then n else 4` for `4..n`)
+	import ast.expression:conditionalTy;
+	auto sc=context.sc;
+	auto l=expressionSemantic(left.copy(),context.nestConst),r=expressionSemantic(right.copy(),context.nestConst);
+	if(l.isSemCompleted()) l=l.eval(); // (e.g., the witness for the length of an array that a bound opens)
+	if(r.isSemCompleted()) r=r.eval();
+	if(!Arithmetic.integral(l)||!Arithmetic.integral(r)||!l.isDeterministic()||!r.isDeterministic()||factsOrdered(l,r,false,sc)||assumesOrderedRanges(sc)) return right;
+	auto cancelled=cancelSummands(l,r);
+	auto cond=expressionSemantic(mk!LeExp(loc,l,r),context.nestConst);
+	if(!cond.isSemCompleted()||hasBinders(cond)) return right;
+	noteOpenRange(sc);
+	if(cancelled) left=l;
+	return conditionalTy(cond,r,l);
+}
+private bool isOpenRange(Expression e){ return isEndOfRange(e)&&conditionValue((cast(IteExp)e).cond)<0; } // (where the known values and the facts do not decide whether the range ends before it starts)
+private bool mentionsOpenRange(Expression e){
+	foreach(x;e.subexpressions){
+		if(isOpenRange(x)) return true;
+		if(auto ut=cast(UnionTy)x) if(mentionsOpenRange(ut.cod)) return true;
+	}
+	return false;
+}
+private Expression withOrderedRanges(Expression e){ // (a type or a length `e` for ranges that do not end before they start, e.g., `!ℕ^(n sub 4)` for `!ℕ^((if 4≤n then n else 4) sub 4)`)
+	import ast.type:mapChanged,unionTy;
+	if(!conditionalTypes||!mentionsOpenRange(e)||e.subexpressions.any!(x=>cast(LambdaExp)x||cast(LetExp)x||cast(FunctionDef)x)) return e;
+	if(auto vt=cast(VectorTy)e) return vectorTy(withOrderedRanges(vt.next),withOrderedRanges(vt.num));
+	if(auto at=cast(ArrayTy)e) return arrayTy(withOrderedRanges(at.next));
+	if(auto tt=cast(TupleTy)e) return mapChanged!withOrderedRanges(tt);
+	if(auto ut=cast(UnionTy)e){
+		auto cod=withOrderedRanges(ut.cod);
+		return cod.hasFreeVar(ut.name)?unionTy(ut.name,ut.dom,cod):cod; // (e.g., `𝔹^3` for `⋃[n:!ℕ]. 𝔹^(if n≤3 then 3 else n)`)
+	}
+	Expression.CopyArgs args={preserveSemantic: true};
+	args.mapExp=(Expression x,ref Expression.CopyArgs args)=>isOpenRange(x)?withOrderedRanges((cast(IteExp)x).then.s[0]):null;
+	return e.copy(args).eval();
+}
+private bool assumesOrderedRanges(Scope sc){
+	for(auto fd=sc.getFunction();fd;fd=fd.scope_?fd.scope_.getFunction():null) if(fd.orderedRanges) return true;
+	return false;
+}
+private void noteOpenRange(Scope sc){ for(auto fd=sc.getFunction();fd;fd=fd.scope_?fd.scope_.getFunction():null) fd.openRanges=true; }
+private bool orderedRangesNeeded=false; // (since the last statement, see `compareOrderedRanges`)
+void compareOrderedRanges(Expression a,Expression b){ // (two different lengths, whose join is an array)
+	if(!conditionalTypes||orderedRangesNeeded) return;
+	auto oa=withOrderedRanges(a),ob=withOrderedRanges(b);
+	if((oa !is a||ob !is b)&&oa==ob) orderedRangesNeeded=true;
+}
+void assumeOrderedRanges(Scope sc){ // (an error in a function with lengths that depend on whether a range ends before it starts, which may need the relation of the length to the bounds, e.g., `n-1` for `[x[i] for i in 1..n]`: the function is analyzed again, where these lengths assume that no range does, and the code aborts where one does; the errors of the current statement are then suppressed)
+	if(refreshPending||definiteError||sc.handler.suppress) return;
+	FunctionDef r=null; // (the outermost one: also for the variables that the functions in it capture)
+	for(auto fd=sc.getFunction();fd;fd=fd.scope_?fd.scope_.getFunction():null){
+		if(fd.orderedRanges) return;
+		if(fd.openRanges&&fd.errorsBeforeAnalysis>=0&&sc.handler.errorsHere==fd.errorsBeforeAnalysis) r=fd;
+	}
+	if(!r) return;
+	r.orderedRanges=true;
+	refreshPending=r;
+	sc.handler.suppress++;
+}
+private bool weakenedByRanges(Expression type){ // (whether the ends of ranges in `type` depend on the witnesses of unions in it: with the assumption that the ranges do not end before they start, it can be more precise, e.g., `𝔹^m` for `⋃[n:!ℕ]. 𝔹^(if n≤m then m else n)`)
+	foreach(x;type.subexpressions) if(auto ut=cast(UnionTy)x) foreach(y;ut.cod.subexpressions) if(isEndOfRange(y)&&y.hasFreeVar(ut.name)) return true;
+	return false;
+}
+private Expression coercedToOrdered(Expression e,Expression open,Expression ordered,ExpSemContext context){ // (`e` of type `open` as a value of type `ordered`, see `withOrderedRanges`)
+	if(!explicitConversion(e,ordered,TypeAnnotationType.coercion,null)) return null;
+	Expression.CopyArgs cargs={preserveMeanings: true};
+	auto type=ordered.copy(cargs);
+	markTypeCopy(type);
+	foreach(x;type.subexpressions) x.loc=e.loc; // (for an error at run time)
+	auto r=expressionSemantic(mk!TypeAnnotationExp(e.loc,e,type,TypeAnnotationType.coercion),context);
+	if(r.isSemError()) return null;
+	if(auto bs=cast(BlockScope)context.sc) foreach(x;open.subexpressions) if(isOpenRange(x)) bs.facts~=conditionFacts((cast(IteExp)x).cond,true); // (for the code after it, as for an assertion)
+	return r;
+}
+private Expression orderedAs(Expression e,ExpSemContext context,scope bool delegate(Expression) converts){ // (where a value `e` only has the type that it needs, for which `converts` holds, if some range does not end before it starts: the value with this type, whose computation aborts otherwise, e.g., `[x[i] for i in 1..n]` as a value of type `!ℕ^(n sub 1)`, or else `null`)
+	if(!conditionalTypes||context.inType||!e.type||e.type.isLeafType()||!e.isSemCompleted()||e.isSemError()) return null;
+	auto type=rescope(e.type,context.sc),ordered=withOrderedRanges(type);
+	return ordered !is type&&converts(ordered)?coercedToOrdered(e,type,ordered,context):null;
+}
+private IdMapSX!(FunctionDef,FunctionDef) orderedVersions; // (see `orderedVersion`; they are their own versions)
+FunctionDef[] orderedFunctions; // (the versions, in the order of their analysis)
+FunctionDef orderedVersion(FunctionDef fd,Scope sc){ // (the top-level function `fd`, whose type depends on whether ranges end before they start, analyzed again where none does, see `assumeOrderedRanges`, for uses at `sc`, or `null`)
+	if(auto p=orderedVersions.getPtr(fd)) return *p;
+	auto source=fd.erpStage==2&&fd.erpOrigBody_?fd.erpOrigBody_:fd.origBody_;
+	if(!dependsOnRanges(fd)||!source||!cast(TopScope)fd.scope_||fd.isConstructor) return null;
+	auto r=new FunctionDef(fd.name?fd.name.copy():null,fd.params.map!(p=>p.copy()).array,fd.isTuple,fd.rret?fd.rret.copy():null,source.copy());
+	r.copyIntrinsicFieldsFrom(fd);
+	r.orderedRanges=true;
+	r.loc=fd.loc;
+	r.scope_=fd.scope_;
+	orderedVersions[fd]=orderedVersions[r]=r; // (also for its recursive calls)
+	auto held=sc.handler.hold();
+	scope(failure) sc.handler.drop(held,true);
+	r=cast(FunctionDef)presemantic(r,r.scope_);
+	if(r) r=functionDefSemantic(r,r.scope_);
+	auto ok=r&&!r.isSemError();
+	if(ok){
+		sc.handler.release(held);
+		orderedFunctions~=r;
+	}else{
+		sc.handler.drop(held,true);
+		orderedVersions[fd]=null;
+	}
+	return ok?r:null;
+}
+private bool dependsOnRanges(FunctionDef fd){ return conditionalTypes&&fd.openRanges&&!fd.orderedRanges&&fd.ftype&&fd.sstate!=SemState.started; } // (its type may be more precise with the assumption, see `orderedVersion`)
+private bool forReversal=false; // (analyzing the function of a call of `reverse`, or of a call in the left-hand side of a definition)
+private bool losesRelations(FunctionDef fd){ return fd.ret&&(fd.weakenedByRanges||weakenedByRanges(fd.ret)); } // (its types are less precise without the assumption that no range ends before it starts, but its reversal needs to compute the lengths of its values)
+private Expression orderedResult(Expression e,ExpSemContext context){ // (an analyzed call: where the function that contains it assumes that no range ends before it starts, the type of the result assumes it as well)
+	if(context.inType||!e.isSemCompleted()||e.isSemError()||!e.type||e.type.isLeafType()) return e;
+	auto type=rescope(e.type,context.sc),ordered=withOrderedRanges(type);
+	if(ordered is type) return e;
+	if(!assumesOrderedRanges(context.sc)){
+		noteOpenRange(context.sc);
+		return e;
+	}
+	auto r=coercedToOrdered(e,type,ordered,context);
+	return r?r:e;
+}
+}
 bool hasSimpleLength(ForAggregate aggr){ // (whether `vectorForLength` supports the analyzed range: not, e.g., for `(0..2..n)`, for a step of unknown sign or for `0..n/2`)
 	auto range=aggr.isRange;
 	if(range&&!range.hasIntegerBounds) return false;
@@ -16813,6 +17175,7 @@ Expression vectorForLength(VectorForExp vfe,ExpSemContext context){
 				swap(left,right);
 			}
 			if(endsBeforeStart(left,right,range.loc,context)) return none();
+			static if(language==silq) right=endOfRange(left,right,range.loc,context);
 			auto diff=mk!NSubExp(range.loc,right,left);
 			auto one=LiteralExp.makeInteger(1);
 			one.loc=range.step.loc;
@@ -16832,6 +17195,7 @@ Expression vectorForLength(VectorForExp vfe,ExpSemContext context){
 				left=nleft;
 			}
 			if(endsBeforeStart(left,right,range.loc,context)) return none();
+			static if(language==silq) right=endOfRange(left,right,range.loc,context);
 			len=new NSubExp(right,left);
 			len.loc=range.loc;
 		}
@@ -16923,18 +17287,52 @@ Expression comprehensionLoops(VectorForExp vfe,ExpSemContext context){ // (the `
 	return expressionSemantic(le,context);
 }
 
+private bool onlyReads(Expression e){ // (an expression that is not analyzed yet and that consumes no variables, e.g., `n+x.length`)
+	if(auto be=cast(ABinaryExp)e) return !cast(CatExp)e&&onlyReads(be.e1)&&onlyReads(be.e2);
+	if(auto ue=cast(AUnaryExp)e) return onlyReads(ue.e);
+	if(auto fe=cast(FieldExp)e) return onlyReads(fe.e);
+	if(auto idx=cast(IndexExp)e) return onlyReads(idx.e)&&onlyReads(idx.a);
+	return cast(Identifier)e||cast(LiteralExp)e;
+}
+private bool inLength(Expression bound){ // (whether the length of a vector comprehension can mention a bound of its range, where the copies have the same value: not, e.g., `move(n)` or `measure(q)`)
+	if(!bound.isDeterministic()) return false;
+	foreach(id;bound.freeVars) if(id.meaning&&!id.constLookup&&!id.implicitDup) return false;
+	return true;
+}
 Expression expressionSemanticImpl(VectorForExp vfe,ExpSemContext context){
 	auto sc=context.sc;
 	assert(!!vfe.fe);
 	if(vfe.clauses) return comprehensionLoops(vfe,context);
+	static if(language==silq){
+		static Expression[] bounds(ForAggregate aggr){
+			auto range=aggr.isRange;
+			return !range?[]:range.step?[range.left,range.step,range.right]:[range.left,range.right];
+		}
+		auto trial=!bounds(vfe.fe.aggr).all!onlyReads; // (the loops analyze the bounds in their own scope, see `comprehensionLoops`)
+		ForAggregate aggregate;
+		Scope.ScopeState state;
+		if(trial){
+			aggregate=vfe.fe.aggr.copy(Expression.CopyArgs());
+			state=sc.getStateSnapshot(true);
+		}
+	}
 	vfe.fe.aggr=forAggregateSemantic(vfe.fe.aggr,context,vfe.fe);
 	propErr(vfe.fe,vfe);
 	if(vfe.isSemError()){
 		if(vfe.fe.bdy&&vfe.fe.bdy.s.length) vectorForFunction(vfe,bottom,context); // (error recovery: the body consumes what it moves, e.g., `a` for `[move(a)+i for i in [tqx(0)..2)]`, as for a `for` loop over an erroneous range, see `replaceErroneousContainer`)
 		return vfe;
 	}
+	static if(language==silq) if(trial&&!(hasSimpleLength(vfe.fe.aggr)&&bounds(vfe.fe.aggr).all!inLength)){
+		sc.restoreStateSnapshot(state,forWithTransTrial:true);
+		vfe.fe.aggr=aggregate;
+		return comprehensionLoops(vfe,context);
+	}
 	if(!hasSimpleLength(vfe.fe.aggr)) return comprehensionLoops(vfe,context);
 	vfe.len=vectorForLength(vfe,context);
+	static if(language==silq) if(trial) foreach(b;bounds(vfe.fe.aggr)){
+		auto binds=b.subexpressions.any!(x=>!!cast(LetExp)x);
+		foreach(id;b.freeVars) if(id.meaning&&(id.implicitDup||binds)) sc.pinLastUse(id.meaning);
+	} // (the last uses are in copies, which the length can lose, e.g., `f(n)` in `(f(n)+2) sub f(n)`: the values stay available, as for the bounds of a slice)
 	if(vfe.isSemError()) return vfe;
 	auto elemTy=vfe.fe.aggr.elementType();
 	if(!elemTy){
@@ -17060,6 +17458,8 @@ Expression expressionSemanticImpl(TypeAnnotationExp tae,ExpSemContext context){
 			if(explicitConversion(c,tae.type,tae.annotationType,cstated)) tae.e=c, stated=cstated;
 		}
 	}
+	static if(language==silq) if(!context.inType&&!explicitConversion(tae.e,tae.type,tae.annotationType,stated))
+		if(auto e=orderedAs(tae.e,context,(Expression type)=>!!typeExplicitConversion(type,tae.type,tae.annotationType))) tae.e=e, stated=statedType(e);
 	if(!explicitConversion(tae.e,tae.type,tae.annotationType,stated)){
 		final switch(tae.annotationType){
 			case TypeAnnotationType.annotation:
@@ -17589,6 +17989,7 @@ Expression handleLogic(string name,ALogicExp e,ref Expression e1,ref Expression 
 	// initialize scopes, to allow captures to be inserted
 	e.blscope_=new BlockScope(sc,restriction_,RestrictionCause(quantumControl?e:null));
 	e.forgetScope=new BlockScope(sc,restriction_,RestrictionCause(quantumControl?e:null));
+	static if(language==silq) if(!quantumControl&&e1.isSemCompleted()) e.blscope_.facts=conditionFacts(e1,!!cast(AndThenExp)e); // (where it evaluates the right operand, as in the branch of a conditional)
 	e2=branchSemantic(e2,context.nestScope(e.blscope_,ConstResult.yes),quantumControl);
 	static if(language==silq) e.blscope_.clearConsumed();
 	propErr(e1,e);
@@ -18186,6 +18587,7 @@ Expression expressionSemantic(Expression expr,ExpSemContext context){
 				setConstResult(expr,context);
 			}
 			expr.setSemCompleted();
+			checkSizes(expr,context);
 		}else expr.constLookup=context.constResult!=ConstResult.no;
 		if(expr.type&&!expr.isSemError()&&unrealizable(expr.type)){ // (the type of an erroneous expression can be no type, e.g., a failed annotation with a variable that a `with` body redefines)
 			if(isQNumeric(expr.type)) sc.error(format("instances of type `%s` not realizable (did you mean to use `%s`?)",expr.type,expr.type.getClassical()),expr.loc);
@@ -18210,6 +18612,7 @@ Expression expressionSemantic(Expression expr,ExpSemContext context){
 		if(!sc.resetConst(constSave,expr,false,context.inType))
 			expr.setSemForceError();
 	}
+	static if(language==silq) if(conditionalTypes&&cast(CallExp)expr) return orderedResult(expr,context);
 	return expr;
 }
 
@@ -18805,6 +19208,12 @@ FunctionDef functionDefSemantic(FunctionDef fd,Scope sc){
 			fd.errorsBeforeBody=-1;
 			fd.sstate=SemState.started; // (the end of the analysis can have marked it as erroneous)
 			foreach(i,p;fd.params) if(p.isSemError()&&!erroneousParameters[i]) p.sstate=SemState.completed; // (by an error that was not reported, e.g., that it is not consumed)
+			if(fd.orderedRanges&&fd.openRanges){ // (see `assumeOrderedRanges`: the return type can be more precise now, e.g., `𝔹^m` instead of `⋃[n:!ℕ]. 𝔹^(if n≤m then m else n)`)
+				fd.openRanges=fd.weakenedByRanges=fd.returnTypeNarrowed=false;
+				fd.provedReturnType=null;
+				if(!fd.rret) fd.ret=null;
+				fd.ftype=null;
+			}
 			resetFunction(fd,fd);
 		}
 	}else return functionDefSemanticImpl(fd,sc);
@@ -19245,6 +19654,7 @@ ReturnExp returnExpSemantic(ReturnExp ret,Scope sc,ref StmFlags flags){
 			foreach(d;fd.capturedDecls) if(d.name&&!d.isToplevelDeclaration()&&fd.isConsumedCapture(d)) goneAtReturn~=d.canonicalSource;
 			foreach(ref r;fd.fscope_.returned[numReturned..$]) r.gone=goneAtReturn;
 		}
+		if(fd.rret&&fd.ret&&!ret.e.isSemError()&&ret.e.type&&!isSubtype(ret.e.type,fd.ret)) if(auto e=orderedAs(ret.e,context,(Expression type)=>isSubtype(type,fd.ret))) ret.e=e;
 		if(fd.provedReturnType&&fd.provedReturnType==fd.ret&&!ret.e.isSemError()&&coercesReturn(ret.e.type)){
 			ret.e=expressionSemantic(mk!TypeAnnotationExp(ret.e.loc,ret.e,fd.ret,TypeAnnotationType.coercion),context);
 			propErr(ret.e,ret);

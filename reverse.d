@@ -5264,6 +5264,7 @@ private FunctionDef generateReversal(FunctionDef fd,FunctionDef bfd,ReverseCallR
 	auto body_=new CompoundExp([]);
 	body_.loc=fbody_.loc;
 	auto result=new FunctionDef(null,params,isTuple,cod,body_);
+	static if(language==silq) result.orderedRanges=bfd.orderedRanges; // (as in the function itself, see `ast.semantic_.assumeOrderedRanges`)
 	foreach(name, val; fd.attributes) {
 		if(copyAttr(name)) result.attributes[name] = val;
 	}

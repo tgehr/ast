@@ -861,6 +861,11 @@ Expression getLowering(VectorForExp vfe,ExpSemContext context){
 	auto atpl=mk!TupleExp(loc,args);
 	auto lce=mk!CallExp(loc,le,atpl,false,false);
 	auto tae=mk!TypeAnnotationExp(loc,lce,vfe.type,TypeAnnotationType.coercion);
+	static if(language==silq){
+		import ast.semantic_:generatedCode;
+		generatedCode++;
+		scope(exit) generatedCode--;
+	}
 	auto r=expressionSemantic(tae,context);
 	return r;
 }

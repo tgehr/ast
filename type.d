@@ -954,6 +954,7 @@ class VectorTy: Type, ITupleTy{
 			if(sameLengths(num,rvec.num,here)){
 				return vectorTy(nnext,meet?num:joinedLength(num,rvec.num,here));
 			}else if(!meet){
+				static if(language==silq) imported!"ast.semantic_".compareOrderedRanges(num,rvec.num);
 				return arrayTy(nnext);
 			}else return null;
 		}
@@ -998,6 +999,7 @@ VectorTy vectorTy(Expression next,Expression num)in{
 	assert(num.isSemEvaluated(), format("unevaluated vector length %s", num));
 }do{
 	return memoize!((Expression next,Expression num){
+		if(!conditionalTypes&&num.subexpressions.any!(x=>!!cast(IteExp)x)) conditionalTypes=true; // (the facts can decide the condition of a length, see `ast.expression.conditionalValue`)
 		auto r = new VectorTy(next,num);
 		r.type = typeOfVectorTy(next, num);
 		r.setSemEvaluated();
@@ -2647,8 +2649,17 @@ Expression withKnownSizes(Expression type,scope bool delegate(Declaration) elimi
 		foreach(id;v.freeIdentifiers) if(!id.meaning||eliminated(id.meaning)||!available(id.meaning)) return false;
 		return !v.subexpressions.any!(x=>cast(CallExp)x||cast(IteExp)x); // (a type does not repeat calls)
 	}
-	foreach(id;type.freeIdentifiers) if(id.meaning&&expressible(id.meaning)) return knownForm(type,null,null,&expressible).eval();
-	return type;
+	bool mentions(Expression type){
+		foreach(id;type.freeIdentifiers) if(id.meaning&&expressible(id.meaning)) return true;
+		return false;
+	}
+	if(!mentions(type)) return type;
+	type=knownForm(type,null,null,&expressible).eval();
+	if(!mentions(type)) return type;
+	MapSX!(Id,Expression) subst; // (in the types of functions and in unions, which `knownForm` does not visit)
+	foreach(id;type.freeIdentifiers) if(id.meaning&&expressible(id.meaning)&&id.id !in subst) subst[id.id]=knownForm(id,null,null,&expressible);
+	foreach(id;type.freeIdentifiers) if(id.id in subst&&!(id.meaning&&expressible(id.meaning))) return type;
+	return type.substitute(subst).eval();
 }
 /// `type` where the types of its parts do not mention variables for which `gone` holds and that the parts do not mention themselves, e.g., `!ℕ[]` instead of `!ℕ^(2·w.length)` for `x~x` in `⋃[x:!ℕ[]]. !ℕ^f(x~x).length`, a type of the result of a function with the parameter `w`: a substitution of `w` would not reach it, as the part does not change
 Expression weakenPartTypes(Expression type,scope bool delegate(Declaration) gone){

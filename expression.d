@@ -1240,6 +1240,10 @@ bool isEqual(Expression a,Expression b,EqualityContext* ctx){
 bool knownValuesEqual(Expression a,Expression b,ref EqualityContext ctx){ // (with the values that the definitions of variables determine, e.g., `n+1` and `4` after `n:=3`, see `knownValueOf`)
 	if(ctx.syntactic||!hasKnownValueType(a)||!hasKnownValueType(b)) return false;
 	import ast.semantic_:factSubstitution,contradicted,arithmeticallyEqual;
+	if(conditionalTypes){
+		auto ba=withKnownBranches(a),bb=withKnownBranches(b);
+		if(ba !is a||bb !is b) return isEqual(ba,bb,&ctx);
+	}
 	auto facts=factSubstitution(a,b); // (see `ast.scope_.BlockScope.facts`)
 	auto ka=knownForm(a,&ctx,facts.representative),kb=knownForm(b,&ctx,facts.representative);
 	auto syntactic=ctx.syntactic,congruent=ctx.congruent;
@@ -1382,6 +1386,38 @@ IteExp conditionalType(Expression type){ // (`type` if it is a type that depends
 	return ite&&ite.isSemCompleted()&&isType(ite)&&ite.cond.type&&ite.cond.type.isClassical()&&ite.then.s.length==1&&ite.othw&&ite.othw.s.length==1?ite:null;
 }
 bool hasConditionalType(Expression type){ return conditionalTypes&&type.subexpressions.any!(x=>!!conditionalType(x)); }
+IteExp conditionalValue(Expression e){ // (`e` if it is a classical integer that depends on a classical condition, e.g., `if 4≤n then n else 4` in the length of a vector, or `null`)
+	auto ite=conditionalTypes?cast(IteExp)e:null;
+	return ite&&ite.isSemCompleted()&&hasKnownValueType(ite)&&ite.cond.type&&ite.cond.type.isClassical()&&ite.then.s.length==1&&ite.othw&&ite.othw.s.length==1?ite:null;
+}
+bool isEndOfRange(Expression e){ // (`if a≤b then b else a`, see `ast.semantic_.endOfRange`)
+	auto ite=cast(IteExp)e;
+	auto le=ite&&ite.othw&&ite.then.s.length==1&&ite.othw.s.length==1?cast(LeExp)ite.cond:null;
+	return le&&le.e1==ite.othw.s[0]&&le.e2==ite.then.s[0];
+}
+Expression withKnownBranches(Expression e){ // (a type or a value `e` with the branches of the conditional values in it whose conditions the known values of variables and the facts where they are used decide, e.g., `n sub 4` for `(if 4≤n then n else 4) sub 4` in the branch of `if n≥4`)
+	import ast.semantic_:conditionValue;
+	static T analyzedComparison(T)(Expression a,Expression b){
+		auto r=mk!T(a.loc,a,b);
+		r.type=Bool(true);
+		r.setSemCompleted();
+		return r;
+	}
+	int value(Expression x){
+		auto ite=conditionalValue(x);
+		if(!ite) return -1;
+		auto r=conditionValue(ite.cond);
+		if(r<0) if(auto le=cast(LeExp)ite.cond) if(isEndOfRange(ite)&&conditionValue(analyzedComparison!LeExp(le.e2,le.e1))==1) return 0; // (e.g., `4` for `if 4≤n then n else 4` where `n≤4`)
+		return r;
+	}
+	if(!conditionalTypes||!e.isSemCompleted()||!e.subexpressions.any!(x=>value(x)>=0)||hasBinders(e)) return e;
+	Expression.CopyArgs args={preserveSemantic: true};
+	args.mapExp=(Expression x,ref Expression.CopyArgs args){
+		auto v=value(x);
+		return v<0?null:withKnownBranches(branchType(cast(IteExp)x,v>0));
+	};
+	return e.copy(args).eval();
+}
 Expression branchType(IteExp type,bool value){ return (value?type.then:type.othw).s[0]; } // (of a conditional type where its condition has this value)
 Expression conditionalTy(Expression cond,Expression then,Expression othw){ // (`if cond then then else othw` for types)
 	import ast.type:joinTypes;
@@ -3660,6 +3696,8 @@ class IteExp: Expression{
 				if(branch.s.length==1&&branch.s[0].type&&isSubtype(branch.s[0].type,type))
 					return branch.s[0];
 			}
+			if(nthen.s.length==1&&nothw.s.length==1&&nthen.s[0]==nothw.s[0]&&nthen.s[0].type&&isSubtype(nthen.s[0].type,type)&&ncond.isTotal()) // (e.g., `0` for `if k≤0 then 0 else k sub k`)
+				return nthen.s[0];
 		}
 		if(ncond is cond && nthen is then && nothw is othw) return this;
 		auto r=new IteExp(ncond,nthen,nothw);

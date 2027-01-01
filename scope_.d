@@ -2560,17 +2560,26 @@ abstract class Scope{
 	bool isNestedIn(Scope rhs){ return rhs is this; }
 
 	static if(language==silq){
-		Q!(string,string)[] copyNames; // (the copies that the `with` statements in this scope use of variables from outside, with the names of the variables, see `ast.semantic_.copyChangedVariables`)
+		Q!(string,string)[] copyNames; // (the copies that the `with` statements in this scope use of variables from outside, with the names of the variables, see `ast.semantic_.copyChangedVariables`; or those in the bodies of functions, see `ast.semantic_.copyInClosure`)
 		private string sourceNames(string msg){ // (the messages use the names of the source)
 			import std.string: indexOf;
 			import std.uni: isAlphaNum;
 			import std.range: front,back,empty;
+			static bool part(string before,string after){ return !before.empty&&(isAlphaNum(before.back)||before.back=='_')||!after.empty&&(isAlphaNum(after.front)||after.front=='_'||after.front=='₍'||after[0..1]=="'"); } // (of another name)
+			static bool mentions(string msg,string name){
+				for(ptrdiff_t i;(i=msg.indexOf(name))!=-1;){
+					auto before=msg[0..i],after=msg[i+name.length..$];
+					if(!part(before,after)) return true;
+					msg=after;
+				}
+				return false;
+			}
 			for(auto s=this;s;s=s.parentScope()) foreach_reverse(c;s.copyNames){
+				if(mentions(msg,c[1])) continue; // (both have to stay distinct, e.g., in `cannot convert from type `!ℕ^n` to `!ℕ^n₍₁₎``)
 				string r;
 				for(ptrdiff_t i;(i=msg.indexOf(c[0]))!=-1;){
 					auto before=msg[0..i],after=msg[i+c[0].length..$];
-					auto part=!before.empty&&(isAlphaNum(before.back)||before.back=='_')||!after.empty&&(isAlphaNum(after.front)||after.front=='_'||after[0..1]=="'"); // (of another name)
-					r~=before~(part?c[0]:c[1]);
+					r~=before~(part(before,after)?c[0]:c[1]);
 					msg=after;
 				}
 				msg=r~msg;
@@ -2579,6 +2588,7 @@ abstract class Scope{
 		}
 	}else private static string sourceNames(string msg){ return withoutPrimes(msg); }
 	void error(lazy string err, Location loc){
+		static if(language==silq) imported!"ast.semantic_".assumeOrderedRanges(this);
 		static if(language==silq) imported!"ast.semantic_".postponeReturns(this);
 		handler.error(sourceNames(err),loc);
 	}
@@ -4032,7 +4042,7 @@ abstract class Scope{
 		}
 		if(scopes.length==2){
 			import ast.semantic_:commonBranchType,knownBranchType,typeForDecl;
-			auto facts=scopes.any!(s=>s.visibleEqualities().length);
+			auto facts=conditionalTypes||scopes.any!(s=>s.visibleEqualities().length);
 			keys.forEach(scopes[0].rnsymtab.dup,(Declaration d0){
 				auto id=d0.getId;
 				Expression[] types;
@@ -5954,8 +5964,8 @@ class CapturingScope(T): NestedScope{
 			parent.tryUncomputeTypeDependents(meaning,id); // (an update of the variable: its dependents that do not decay before the statement are forgotten early, as for an update there, see `ast.semantic_.closureUpdates` and `checkConsumable`)
 		static if(language==silq&&is(T==FunctionDef)) if(kind!=Lookup.constant&&!id.isSemError()&&(meaning.isLinear()||id.byRef||id.moved||meaning.name&&meaning.name.id in decl.consumingCaptures)){
 			if(auto mention=signatureMention(decl,meaning)){ // (the type of the function would mention the consumed variable, e.g., `t` for `λ(x:!𝔹^t){ t=3; return t; }`)
-				import ast.semantic_:copyForTypes;
-				copyForTypes(meaning,id.loc,cast(Parameter)mention?[cast(Declaration)mention]:null,origin);
+				import ast.semantic_:copyInClosure,copyForTypes;
+				if(!copyInClosure(meaning,id.loc,decl,origin)) copyForTypes(meaning,id.loc,cast(Parameter)mention?[cast(Declaration)mention]:null,origin);
 				origin.error(format("cannot consume `const` %s `%s`",meaning.kind,id.displayName),id.loc);
 				import ast.semantic_:typeDependency;
 				if(auto p=cast(Parameter)mention) origin.note(format("`%s` cannot be consumed because the %s of parameter `%s` depends on it",meaning.name,typeDependency(p,meaning),p.getName),p.loc);
