@@ -1084,7 +1084,7 @@ struct Parser{
 		while(ttype==Tok!"@"){
 			import std.stdio: stderr;
 			if(tok.name.length) {
-				attributes[Id.intern(tok.name)] = null;
+				attributes[Id.intern(tok.name)] = LiteralExp.makeBoolean(true);
 				nextToken();
 				continue;
 			}

@@ -1376,6 +1376,9 @@ bool mayOverlap(Expression t1,Expression t2){ // (the types have common values, 
 			auto next=unknownLengths(at.next);
 			return next is at.next?t:arrayTy(next);
 		}
+		if(auto it=isFixedIntTy(t)) if(it.bits.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning))){ // (as well as registers)
+			return unionOf(Id.s!"n",ℕt(true),getFixedIntTy(varTy(Id.s!"n",ℕt(true)),it.isSigned,it.isClassical,t.loc,preludeTyScope(t)));
+		}
 		if(auto tt=cast(TupleTy)t) return mapChanged!unknownLengths(tt);
 		return t;
 	}
@@ -2107,6 +2110,7 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 		}
 		lhss~=lhs;
 	}
+	static Expression opening; // (the statement whose variables are opened now: only once, as the definition of a variable may be erroneous)
 	if(auto de=cast(DefineExp)e) targets(de.e1);
 	else if(auto ae=cast(AAssignExp)e) targets(ae.e1);
 	else if(auto fe=cast(ForgetExp)e){ if(fe.val&&!unionValue(fe.val,sc)) lhss~=fe.var; }
@@ -2136,7 +2140,7 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 			opened.insert(id.id);
 			replacedArrays~=id.id;
 		}
-		if(!cast(UnionTy)typeForDecl(decl)) continue;
+		if(e is opening||!cast(UnionTy)typeForDecl(decl)) continue; // (only once, also if it has an error)
 		opened.insert(id.id);
 		auto lhsId=new Identifier(id.id), rhsId=new Identifier(id.id);
 		lhsId.loc=rhsId.loc=id.loc;
@@ -2159,13 +2163,12 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 		de.exitOpening=classical; // (with the fact that the witness is the length, which relates it to the facts about the length, e.g., of `if y.length>1 { … }`, see `relateOpening`; for quantum arrays, the conditional opens them)
 		opens~=de;
 	}
-	static if(language==silq) static Expression lengthsOpened; // (the statement whose variables are opened now: only once, as below)
-	static if(language==silq) if(e !is lengthsOpened){
+	static if(language==silq) if(e !is opening){
 		auto names=replacedArrays;
 		if(auto de=cast(DefineExp)e) names~=constVectorsOfReversedCalls(de.e1,sc);
 		foreach(name;names){ openArray(name); openArray(name,true); }
 	}
-	static if(language==silq) if(e !is lengthsOpened&&(cast(DefineExp)e||cast(AAssignExp)e||cast(ReturnExp)e||cast(CallExp)e))
+	static if(language==silq) if(e !is opening&&(cast(DefineExp)e||cast(AAssignExp)e||cast(ReturnExp)e||cast(CallExp)e))
 	{
 		foreach(name;consumedWithLength(e,sc)) openArray(name);
 		foreach(name;consumedWithLength(e,sc,true)) openArray(name,true); // (the type of the parameter mentions the length, which the witness replaces, e.g., in a loop, whose body does not open the classical arrays that it changes)
@@ -2185,7 +2188,7 @@ CompoundExp openUpdatedVariable(Expression e,Scope sc,ref StmFlags flags,bool re
 	if(!opens.length) return null;
 	auto r=new CompoundExp(opens.map!(open=>statementSemantic(open,sc,flags,resetConst)).array);
 	r.loc=e.loc;
-	static if(language==silq) lengthsOpened=e;
+	opening=e;
 	r.s~=statementSemantic(e,sc,flags,resetConst);
 	foreach(x;r.s) propErr(x,r);
 	r.type=r.s[$-1].type&&isEmpty(r.s[$-1].type)?r.s[$-1].type:unit; // (e.g., for a `return` statement)
@@ -3180,6 +3183,12 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			propErr(itrans.s[$-1],itrans);
 		}
 	}
+	static if(language==silq) void restoreTypes(CompoundExp itrans,ref StmFlags flags){ // (see `restoredTypes`)
+		if(!with_.isSemError()&&!with_.bdy.isSemError()&&!itrans.isSemError()) foreach(s;restoredTypes(with_,itrans.blscope_)){
+			itrans.s~=statementSemantic(s,itrans.blscope_,flags);
+			propErr(itrans.s[$-1],itrans);
+		}
+	}
 	if(auto ret=mayReturn(with_.trans)){
 		sc.error("cannot return from within `with` transformation",ret.loc);
 		with_.trans.setSemForceError();
@@ -3211,6 +3220,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 	}
 	static if(language==silq)
 	if(haveWithTransReplacements) sc.withTransBody=sc;
+	static if(language==silq) auto transTypes=!with_.isIndices&&!with_.itrans&&with_.trans.isSemCompleted()?quantumTypes(with_.trans,sc):null;
 	static if(language==silq) if(with_.isIndices) sc.replacingComponents++;
 	with_.bdy=compoundExpSemantic(with_.bdy, sc, flags, blscope: !with_.isIndices);
 	static if(language==silq) if(with_.isIndices) sc.replacingComponents--;
@@ -3251,6 +3261,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 			static if(language==silq){ sc.withTransInverse=true; scope(exit) sc.withTransInverse=false; }
 			with_.itrans=compoundExpSemantic(with_.itrans, sc, flags, Annotation.mfree, blscope: !with_.isIndices, resetConst: !with_.isIndices, restrictionCause: RestrictionCause(with_));
 			if(auto isc=with_.itrans.blscope_){
+				static if(language==silq) restoreTypes(with_.itrans,flags);
 				forgetTransLocals(with_.itrans,flags);
 				sc.merge(false,isc);
 			}
@@ -3264,7 +3275,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		static if(language==silq){
 			Id[] classicalLocals;
 			foreach(local;transLocals) if(auto d=transLocal(local,sc)) if(auto type=typeForDecl(d)) if(type.isClassical()) classicalLocals~=local[0];
-			with_.itrans=new CompoundExp(reverseTransformation(with_,sc,unchecked,noImplicitDup,(Id n)=>!!(n in outerNames),classicalLocals,unknownInverse));
+			with_.itrans=new CompoundExp(reverseTransformation(with_,sc,unchecked,noImplicitDup,(Id n)=>!!(n in outerNames),classicalLocals,transTypes,unknownInverse));
 		}
 		else with_.itrans=new CompoundExp(reverseStatements(with_.trans.s,[],sc,unchecked,noImplicitDup)); // TODO: fix (this is incomplete)
 		with_.itrans.loc=with_.trans.loc;
@@ -3281,6 +3292,7 @@ Expression statementSemanticImpl(WithExp with_,Scope sc,ref StmFlags flags,bool 
 		}
 		if(reversalFailed) with_.itrans.setSemForceError();
 		if(auto isc=with_.itrans.blscope_){
+			static if(language==silq) restoreTypes(with_.itrans,flags);
 			forgetTransLocals(with_.itrans,flags);
 			sc.merge(false,isc);
 		}
@@ -5824,11 +5836,68 @@ Expression statementSemanticImplDefault(Expression e,Scope sc,ref StmFlags flags
 	return e;
 }
 
-Expression statementSemantic(Expression e,Scope sc,ref StmFlags flags,bool resetConst=true)in{
+static if(language==silq)
+private Expression withHeadersFirst(Expression s,Scope sc,ref StmFlags flags,bool resetConst){ // (an `if` statement or a loop of the transformation of a `with` statement whose condition or bounds read the length of an array or another classical part of a quantum value that its blocks change, with variables for them, as the inverse cannot evaluate them again, e.g., `c:=xs[0].length=2; if c{ … }` for `if xs[0].length=2{ xs[0]:=xs[0]~[0:𝔹]; }`; otherwise, `null`)
+	import ast.reverse:readsChangedPart;
+	static void headers(Expression s,scope Expression delegate(Expression) dg){ // (also replaces them)
+		if(auto ite=cast(IteExp)s) ite.cond=dg(ite.cond);
+		else if(auto re=cast(RepeatExp)s) re.num=dg(re.num);
+		else if(auto fe=cast(ForExp)s) if(auto range=fe.aggr.isRange) fe.aggr=ForAggregate(ForRange(range.leftExclusive,dg(range.left),range.step?dg(range.step):null,range.rightExclusive,dg(range.right)));
+	}
+	static CompoundExp[] blocks(Expression s){
+		if(auto ite=cast(IteExp)s) return [ite.then,ite.othw];
+		if(auto re=cast(RepeatExp)s) return [re.bdy];
+		return [(cast(ForExp)s).bdy];
+	}
+	static Expression statement(Expression r){ // (without the statements that the analysis adds)
+		auto ce=cast(CompoundExp)r;
+		if(!ce) return cast(IteExp)r||cast(RepeatExp)r||cast(ForExp)r?r:null;
+		if(ce.loweredFrom) return statement(ce.loweredFrom);
+		foreach(s;ce.s) if(auto f=statement(s)) return f;
+		return null;
+	}
+	bool reads=false; // (only for quantum values whose types do not show their sizes)
+	headers(s,(Expression e){
+		foreach(id;e.freeIdentifiers){
+			auto vd=cast(VarDecl)sc.lookup(mk!Identifier(id.loc,id.id),false,true,Lookup.probing,null);
+			if(vd&&!cast(DeadDecl)vd&&vd.vtype&&!vd.vtype.isClassical()&&vd.vtype.hasClassicalComponent()) reads=true;
+		}
+		return e;
+	});
+	if(!reads) return null;
+	auto original=s.copy();
+	auto state=sc.getStateSnapshot(true);
+	auto before=flags;
+	auto r=statementSemantic(s,sc,flags,resetConst,false);
+	auto analyzed=r.isSemError()?null:statement(r);
+	if(!analyzed) return r;
+	bool changed=false;
+	headers(analyzed,(Expression e){ changed|=e&&readsChangedPart(e,blocks(analyzed)); return e; });
+	if(!changed) return r;
+	sc.restoreStateSnapshot(state);
+	flags=before;
+	Expression[] statements;
+	headers(original,(Expression e){
+		if(!e||cast(LiteralExp)e) return e;
+		auto value=temporaryIdentifier(e.loc);
+		statements~=mk!DefineExp(e.loc,value,e);
+		return cast(Expression)value.copy();
+	});
+	auto lowered=mk!CompoundExp(s.loc,statements~original);
+	foreach(ref x;lowered.s){
+		x=statementSemantic(x,sc,flags,resetConst);
+		propErr(x,lowered);
+	}
+	lowered.type=unit;
+	if(!lowered.isSemError()) lowered.setSemCompleted();
+	return lowered;
+}
+Expression statementSemantic(Expression e,Scope sc,ref StmFlags flags,bool resetConst=true,bool headersFirst=true)in{
 	assert(sc.allowsLinear());
 }do{
 	if(e.isSemCompleted()) return e;
 	if(auto r=openUpdatedVariable(e,sc,flags,resetConst)) return r;
+	static if(language==silq) if(headersFirst&&isWithTransformation(sc)&&(cast(IteExp)e||cast(RepeatExp)e||cast(ForExp)e)) if(auto r=withHeadersFirst(e,sc,flags,resetConst)) return r;
 	Expression[] decays;
 	static if(language==silq) decays~=forgetsBeforeLoopRedefinition(e,sc,flags,resetConst);
 	decays~=decayTypeMentions(e,sc,flags,resetConst);
@@ -10193,6 +10262,22 @@ void unwrapConstLocals(ref Expression lhs,Expression* rhs,ref Identifier[] ids,r
 	}
 }
 static if(language==silq)
+private void convertReversedResult(DefineExp be,Scope sc,ExpSemContext context){ // (the value of a union type that a reversed call takes has the widths that the call needs, which the run checks, as the length of an array, e.g., `f[2](x):=y;` for `y:⋃[n:!ℕ]. uint[n]`)
+	auto tae=cast(TypeAnnotationExp)be.e1;
+	auto ce=tae&&!tae.isSemError()?cast(CallExp)tae.e:null;
+	if(!ce||!ce.type||!tae.type||be.e2.isSemError()||typeExplicitConversion(tae.type,ce.type,TypeAnnotationType.coercion)) return;
+	if(auto qtype=ce.type.getQuantum()) if(typeExplicitConversion(tae.type,qtype,TypeAnnotationType.coercion)) return; // (the reversed call classicalizes it)
+	auto converted=withWidth(be.e2,ce.type,context);
+	if(converted !is be.e2){
+		be.e2=converted;
+		be.e1=ce;
+		propErr(be.e2,be);
+	}else{
+		sc.error(format("cannot call reversed function with return type `%s` with a result type of `%s`",ce.type,be.e2.type),ce.loc);
+		be.e1.setSemForceError();
+	}
+}
+static if(language==silq)
 private bool mayBeLowered(DefineExp be,Scope sc){ // (by `lowerNondeterministicType` or `lowerDefine` after the analysis of the right-hand side, which needs the state from before it: otherwise, `defineSemantic` does not copy it)
 	static bool entry(Expression e){ return !e.implicitDup&&(cast(Identifier)e||cast(IndexExp)e||cast(SliceExp)e); } // (see `validDefLhs`)
 	if(sc.getWithTransInverse()) return true; // (a definition of a variable that is still defined checks its value, see `makeDeclaration`)
@@ -10289,6 +10374,10 @@ private bool isWithTransformation(Scope sc){
 Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetConst=true){
 	static if(language==silq){
 		be.e1=unwrapLhsMoves(be.e1,sc);
+		if(cast(IndexExp)be.e1&&!be.e2.isSemFinal()&&!sc.getWithTransInverse()){
+			auto type=componentType(be.e1,sc);
+			if(type&&!type.isClassical()) if(auto r=lengthsFirst(be,false,sc,flags)) return r;
+		}
 		Identifier[] constIds,checkLiftedIds;
 		CallExp[] initializers;
 		unwrapConstLocals(be.e1,&be.e2,constIds,checkLiftedIds,initializers);
@@ -10402,6 +10491,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 			}
 			auto dcontext=defineLhsContext(context,be.e2.isSemError(),lhsType,initializer);
 			be.e1=defineLhsSemantic(be.e1,dcontext);
+			static if(language==silq) convertReversedResult(be,sc,context.nestConsumed);
 			propErr(be.e1,be);
 			recordExplicitType(be); // (for diagnostics)
 		}else static if(language==silq) if(auto ce=cast(CallExp)unwrap(be.e1)){
@@ -13223,6 +13313,54 @@ private Expression updateUnionComponent(AAssignExp be,Scope sc){ // (the update 
 	}
 	return null;
 }
+static if(language==silq)
+private Expression lengthsFirst(ABinaryExp be,bool all,Scope sc,ref StmFlags flags){ // (an update or a definition of a quantum component whose value reads the length of the component or of an array that contains it, e.g., `n:=xs[0].length; xs[0]~=vector(n,0:𝔹);` for `xs[0]~=vector(xs[0].length,0:𝔹);`; `all`: also if it only reads lengths of other components; otherwise `null`)
+	auto id=getIdFromComponent(be.e1);
+	if(!id||hasBinders(be.e2)||!be.e2.freeIdentifiers.any!(x=>x.id==id.id)) return null;
+	auto definition=!!cast(DefineExp)be; // (its value also consumes the component: only lengths that it reads before)
+	static Expression[] indices(Expression e){
+		e=unwrap(e);
+		if(auto idx=cast(IndexExp)e) return indices(idx.e)~idx.a;
+		if(auto sl=cast(SliceExp)e) return indices(sl.e)~sl;
+		return null;
+	}
+	Expression variableOf(Expression e){ // (`e` if it is the variable or a component of it)
+		auto variable=cast(Identifier)unwrap(e);
+		if(!variable) variable=getIdFromComponent(e);
+		return variable&&variable.id==id.id?e:null;
+	}
+	auto replaced=indices(be.e1);
+	bool needed=all,consumed=false;
+	Expression[] statements;
+	Expression.CopyArgs cargs;
+	cargs.mapExp=(Expression x,ref Expression.CopyArgs _){
+		auto fe=cast(FieldExp)x;
+		if(!fe||fe.f.name!="length"||!variableOf(fe.e)){
+			if(definition&&variableOf(x)) consumed=true;
+			return null;
+		}
+		if(consumed) return null;
+		auto read=indices(fe.e);
+		if(read.length&&read.length<=replaced.length&&iota(read.length).all!((i){ // (different constant indices are different components)
+			auto a=cast(LiteralExp)read[i],b=cast(LiteralExp)replaced[i];
+			return !a||!b||a==b;
+		})) needed=true;
+		auto length=temporaryIdentifier(fe.loc);
+		statements~=mk!DefineExp(fe.loc,length,fe.copy());
+		return cast(Expression)length.copy();
+	};
+	auto value=be.e2.copy(cargs);
+	if(!needed||!statements.length||!definition&&value.freeIdentifiers.any!(x=>x.id==id.id)) return null;
+	be.e2=value;
+	auto r=mk!CompoundExp(be.loc,statements~be);
+	foreach(ref s;r.s){
+		s=statementSemantic(s,sc,flags);
+		propErr(s,r);
+	}
+	r.type=unit;
+	if(!r.isSemError()) r.setSemCompleted();
+	return r;
+}
 Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 	assert(isOpAssignExp(be));
 }do{
@@ -13232,6 +13370,10 @@ Expression opAssignExpSemantic(AAssignExp be,Scope sc,ref StmFlags flags)in{
 	static if(language==silq) be.e1=unwrapLhsMoves(be.e1,sc);
 	static if(language==silq) if(auto update=updateUnionComponent(be,sc)) return statementSemantic(update,sc,flags);
 	static if(language==silq) auto unionComponent=cast(IndexExp)be.e1&&cast(UnionTy)componentType(be.e1,sc); // (a quantum component, whose value the variable of the `with` statement below opens)
+	static if(language==silq) if(cast(IndexExp)be.e1){
+		auto type=componentType(be.e1,sc);
+		if(type&&!type.isClassical()) if(auto r=lengthsFirst(be,!!unionComponent,sc,flags)) return r;
+	}
 	static if(language==silq) if(unionComponent){
 		auto id=getIdFromComponent(be.e1);
 		if(id&&be.e2.freeIdentifiers.any!(x=>x.id==id.id)){ // (the `with` statement borrows a component that its body reads)
@@ -14470,6 +14612,17 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			OpenExp[] variables; // (the arguments that are opened variables)
 			Expression open(Expression a,Expression paramTy,bool isConst){
 				if(!a.type||cast(UnionTy)paramTy) return a;
+				if(auto parts=cast(TupleExp)a){ // (by component, e.g., `x` in `f((x,q))` for `x:𝔹[]` and `f[n:!ℕ](const t:𝔹^n×𝔹)`)
+					auto types=paramTy.isTupleTy();
+					if(!types||types.length!=parts.length) return a;
+					auto components=iota(parts.length).map!(i=>open(parts.e[i],types[i],isConst)).array;
+					if(iota(parts.length).all!(i=>components[i] is parts.e[i])) return a;
+					auto r=mk!TupleExp(a.loc,components);
+					r.constLookup=a.constLookup;
+					r.type=tupleTy(components.map!(c=>c.type).array);
+					r.setSemCompleted();
+					return r;
+				}
 				auto arrays=!!cast(VectorTy)paramTy;
 				if(auto id=cast(Identifier)a) if(id.meaning&&(id.constLookup||id.implicitDup)&&!consumes(arg)) foreach(oe;variables){ // (another use of the same variable has the same witnesses, e.g., `xs` in `add(xs,xs)`)
 					auto oid=cast(Identifier)oe.e;
@@ -14497,7 +14650,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 			if(!opened) return false;
 			if(retry()||explainOpened) return true;
 			if(bs) bs.facts=facts;
-			foreach(i,a;separate?tpl.e:[ce.arg]) if(a !is (separate?originals[i]:arg)) if(auto oe=cast(OpenExp)a) withdrawWitnesses(oe,sc); // (e.g., where the argument is coerced to the length of the parameter instead, see `coerceArguments`)
+			foreach(i,a;separate?tpl.e:[ce.arg]) if(a !is (separate?originals[i]:arg)) withdrawWitnesses(a,sc); // (e.g., where the argument is coerced to the length of the parameter instead, see `coerceArguments`)
 			if(separate){
 				tpl.e=originals;
 				tpl.type=originalType;
@@ -14615,8 +14768,8 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					if(ce.arg.isSemError()) return true;
 					static if(isRhs&&language==silq) ce.arg=openCopied(ce.e,ce.arg,context);
 					Expression garg;
-					auto tt=nft.tryMatch(ce.arg,garg,context.sc);
-					static if(!isRhs&&language==silq) if(!tt) openRead(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc); return !!tt; });
+					auto tt=nft.tryMatch(ce.arg,garg,context.sc,ce.reversed);
+					static if(!isRhs&&language==silq) if(!tt) openRead(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc,ce.reversed); return !!tt; });
 					static if(isRhs){
 						bool argumentsFirst=false;
 						bool evaluationOrder(){ // (the arguments are evaluated first if the inferred arguments read the witnesses of opened arguments)
@@ -14627,9 +14780,9 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 						}
 						if(tt) evaluationOrder();
 						else{
-							static if(language==silq) auto matched=coerceArguments(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc); return tt&&evaluationOrder(); });
+							static if(language==silq) auto matched=coerceArguments(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc,ce.reversed); return tt&&evaluationOrder(); });
 							else enum matched=false;
-							if(!matched) openArguments(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc); return tt&&evaluationOrder(); },true);
+							if(!matched) openArguments(codft,(){ tt=nft.tryMatch(ce.arg,garg,context.sc,ce.reversed); return tt&&evaluationOrder(); },true);
 						}
 					}
 					if(!tt) return false;
@@ -14656,6 +14809,7 @@ Expression callSemantic(bool isPresemantic=false,T)(CallExp ce,T context)if(is(T
 					else static if(language==silq) nnce.argumentsFirst=readsOpenedWitnesses(garg,ce.arg);
 					static if(language==silq) nnce.mergeWitnessArguments=mentionsMergeWitnesses(garg);
 					static if(language==silq) nnce.inferredArguments=true;
+					nnce.reversed=ce.reversed;
 					ce=nnce;
 					return true;
 				}
@@ -15540,12 +15694,35 @@ private Expression quantumLike(Expression type,Expression other){ // (`type` wit
 	return type.isClassical()?type.getQuantum():null;
 }
 static if(language==silq)
-private Expression withWidth(Expression e,Expression type,ExpSemContext context){ // (a register, maybe of a union type, as one of the register type `type` with another width, which is checked at run time as the length of a vector, or `e` itself, e.g., `(f(x) as 𝔹^m coerce 𝔹^n) as uint[n]` for `f(x):uint[m]`)
-	auto to=isFixedIntTy(type);
-	if(!to||!e.type||!e.isSemCompleted()||typeExplicitConversion(e.type,type,TypeAnnotationType.coercion)) return e;
+bool differOnlyInWidths(Expression from,Expression to){ // (types whose registers have widths that are not known to be different, also a union of such types for `from`, see `withWidth`)
+	while(auto ut=cast(UnionTy)from) from=ut.cod;
+	auto f=isFixedIntTy(from),t=isFixedIntTy(to);
+	if(f||t) return f&&t&&f.isSigned==t.isSigned&&(f.bits==t.bits||!f.bits.asIntegerConstant(true)||!t.bits.asIntegerConstant(true));
+	auto fv=cast(VectorTy)from,tv=cast(VectorTy)to;
+	if(fv&&tv) return differOnlyInWidths(fv.next,tv.next);
+	auto ft=from.isTupleTy(),tt=to.isTupleTy();
+	if(ft&&tt) return ft.length==tt.length&&iota(ft.length).all!(i=>differOnlyInWidths(ft[i],tt[i]));
+	return from==to;
+}
+static if(language==silq)
+private Expression withWidth(Expression e,Expression type,ExpSemContext context){ // (a register, maybe of a union type, as one of the register type `type` with another width, which is checked at run time as the length of a vector, or `e` itself, e.g., `(f(x) as 𝔹^m coerce 𝔹^n) as uint[n]` for `f(x):uint[m]`; also for tuples and vectors of registers)
+	static Expression asBits(Expression type){ // (with vectors of bits for the registers)
+		if(auto it=isFixedIntTy(type)) return vectorTy(Bool(type.isClassical()),it.bits);
+		if(auto vt=cast(VectorTy)type) return vectorTy(asBits(vt.next),vt.num);
+		if(auto tt=type.isTupleTy()) return tupleTy(iota(tt.length).map!(i=>asBits(tt[i])).array);
+		return type;
+	}
+	if(!e.type||!e.isSemCompleted()||asBits(type) is type||typeExplicitConversion(e.type,type,TypeAnnotationType.coercion)) return e;
+	auto tpl=cast(TupleExp)e;
+	if(auto tt=tpl?type.isTupleTy():null) if(tt.length==tpl.length){
+		auto components=tpl.e.dup;
+		foreach(i,ref c;components) c=withWidth(c,tt[i],context);
+		if(iota(tpl.length).any!(i=>!typeExplicitConversion(components[i].type,tt[i],TypeAnnotationType.coercion))) return e;
+		return expressionSemantic(mk!TupleExp(e.loc,components),context);
+	}
 	auto opened=openOperand(e,context);
-	auto from=isFixedIntTy(opened.type);
-	if(!from||from.isSigned!=to.isSigned||typeExplicitConversion(opened.type,type,TypeAnnotationType.coercion)||from.bits.asIntegerConstant(true)&&to.bits.asIntegerConstant(true)){
+	if(typeExplicitConversion(opened.type,type,TypeAnnotationType.coercion)) return opened; // (a `const` parameter, whose witnesses are known)
+	if(!differOnlyInWidths(opened.type,type)){
 		if(opened !is e) withdrawWitnesses(opened,context.sc);
 		return e;
 	}
@@ -15556,9 +15733,8 @@ private Expression withWidth(Expression e,Expression type,ExpSemContext context)
 		markTypeCopy(t);
 		return mk!TypeAnnotationExp(loc,e,t,kind);
 	}
-	auto bits=Bool(opened.type.isClassical());
-	auto r=convert(opened,vectorTy(bits,from.bits),TypeAnnotationType.conversion);
-	r=convert(r,vectorTy(Bool(type.isClassical()),to.bits),TypeAnnotationType.coercion);
+	auto r=convert(opened,asBits(opened.type),TypeAnnotationType.conversion);
+	r=convert(r,asBits(type),TypeAnnotationType.coercion);
 	return expressionSemantic(convert(r,type,TypeAnnotationType.conversion),context);
 }
 Expression expressionSemanticImpl(ForgetExp fe,ExpSemContext context){
@@ -15767,7 +15943,7 @@ void undefinedIdentifierError(Identifier id,DeadDecl[] failures,Scope sc,bool sh
 	if(showError)
 		foreach(f;failures)
 			handled=f.reportUndefinedIdentifier(id,sc)||handled;
-	static if(language==silq) if(!handled&&showError) handled=reportMissingInReversal(id,sc);
+	static if(language==silq) if(!handled&&showError) handled=reportMissingInReversal(id,sc)||!failures.length&&reportMissingInInverse(id,sc);
 	if(!handled&&showError){
 		if(failures.length) sc.error(format(failures[0].wasAvailable?"`%s` is no longer available":"`%s` is not available here",id.displayName),id.loc);
 		else{
@@ -16784,7 +16960,8 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 	if(replaceIndex){
 		assert(cid&&cid.meaning);
 		assert(replaceIndexLoc<crepls.length);
-		if(context.constResult&&!crepls[replaceIndexLoc].inDefinition&&!sc.canForget(cid.meaning)){ // TODO: ok?
+		auto unconsumed=context.constResult&&!crepls[replaceIndexLoc].inDefinition&&!sc.canForget(cid.meaning); // TODO: ok?
+		if(unconsumed){
 			sc.error("replaced component must be consumed",idx.loc);
 			sc.note("replaced component is here",crepls[replaceIndexLoc].write.loc);
 			idx.setSemError();
@@ -16799,6 +16976,7 @@ Expression expressionSemanticImpl(IndexExp idx,ExpSemContext context){
 		auto id=mk!Identifier(idx.loc,crepls[replaceIndexLoc].name);
 		if(!context.constResult) id.byRef=true;
 		auto r=expressionSemantic(id,context);
+		if(unconsumed) r.setSemForceError();
 		if(auto rid=cast(Identifier)r) if(auto decl=rid.meaning){ // (e.g., a closure in the right-hand side)
 			while(decl.splitFrom) decl=decl.splitFrom;
 			auto outer=decl.scope_?decl.scope_.getFunction():null;
@@ -16905,7 +17083,8 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression ac
 	Expression matched(Scope.DeclProp.ComponentReplacement* crepl){
 		if(auto trial=sc.getWithTransTrial()) if(crepl.name in trial.liftedComponents) trial.rereadComponents.insert(crepl.name); // (as for an index)
 		propErr(crepl.write,sl);
-		if(context.constResult&&!crepl.inDefinition&&!sc.canForget(cid.meaning)){
+		auto unconsumed=context.constResult&&!crepl.inDefinition&&!sc.canForget(cid.meaning);
+		if(unconsumed){
 			sc.error("replaced component must be consumed",sl.loc);
 			sc.note("replaced component is here",crepl.write.loc);
 			sl.setSemError();
@@ -16918,6 +17097,7 @@ Expression replacedSliceSemantic(SliceExp sl,ExpSemContext context,Expression ac
 		auto id=mk!Identifier(sl.loc,crepl.name);
 		if(!context.constResult) id.byRef=true;
 		auto r=expressionSemantic(id,context);
+		if(unconsumed) r.setSemForceError();
 		if(auto rid=cast(Identifier)r) if(auto decl=rid.meaning){ // (e.g., a closure in the right-hand side)
 			while(decl.splitFrom) decl=decl.splitFrom;
 			auto outer=decl.scope_?decl.scope_.getFunction():null;
@@ -17739,6 +17919,11 @@ Expression expressionSemanticImpl(TypeAnnotationExp tae,ExpSemContext context){
 	if(tae.isSemError())
 		return tae;
 	if(!tae.type) assert(tae.isSemError());
+	static if(language==silq) if(tae.checksWidth&&!context.inType){
+		if(tae.e.type==tae.type) return tae.e;
+		auto converted=withWidth(tae.e,tae.type,context);
+		if(converted !is tae.e) return converted;
+	}
 	switch(isBuiltInCall(cast(CallExp)tae.e)){
 		static if(language==psi){
 			case BuiltIn.sampleFrom: // (the type annotation determines the type of the result)
@@ -18252,9 +18437,9 @@ private Expression handleBinary(alias determineType)(string name,Expression e,re
 	return e;
 }
 
-Expression naturalValue(Expression e,Scope sc){ // (`e`, as a natural number if it is a difference that is one by the facts visible at `sc`, see `naturalDifference`)
+Expression naturalValue(Expression e,Scope sc,bool reversed=false){ // (`e`, as a natural number if it is a difference that is one by the facts visible at `sc`, see `naturalDifference`; `reversed`: otherwise the run checks it, see `CallExp.reversed`)
 	auto se=cast(SubExp)e;
-	if(!se||!sc||!naturalDifference(se.e1,se.e2,se.type,sc)) return e;
+	if(!se||!sc||!naturalDifference(se.e1,se.e2,se.type,sc)) return se&&reversed&&isSubtype(se.e1.type,ℕt(true))&&isSubtype(se.e2.type,ℕt(true))?Arithmetic.analyzedOperation!NSubExp(se.e1,se.e2,ℕt(true)):e;
 	auto r=new SubExp(se.e1,se.e2);
 	r.loc=e.loc;
 	r.type=ℕt(true);

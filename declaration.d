@@ -379,11 +379,13 @@ class Parameter: VarDecl{
 	}
 	override Parameter copyImpl(CopyArgs args){
 		auto ofType=sstate==SemState.evaluated&&vtype is dtype; // (a parameter of a function type, see `productTy`)
-		enforce(!args.preserveSemantic||ofType||util.among(sstate,SemState.initial,SemState.error),"TODO");
+		auto binder=sstate==SemState.completed&&vtype; // (of an analyzed type of the program, e.g., `n` in `⋃[n:!ℕ]. uint[n]`; analyzed functions are not copied)
+		enforce(!args.preserveSemantic||ofType||binder||util.among(sstate,SemState.initial,SemState.error),"TODO");
 		auto type=dtype;
 		static if(language==silq) if(args.analyzedLambdas&&sstate==SemState.completed&&vtype) type=vtype; // (the analyzed type, e.g., `!𝔹^n₍₅₎` for `y:!𝔹^(x.length)`, where the copy may be analyzed without `x`, see `LambdaExp.copyImpl`)
 		auto r=new Parameter(isConst,copyNameImpl(args),type?type.copy(args):type);
 		if(args.preserveSemantic&&ofType) r.vtype=r.dtype;
+		if(args.preserveSemantic&&binder) r.vtype=vtype;
 		r.witnessNames=witnessNames;
 		return r;
 	}
@@ -1257,6 +1259,14 @@ class DeadMerge: DeadDecl{
 					sc.note(format("declared with type `%s` here",type),d.loc);
 				}
 				auto d=mergedFrom[$-1];
+				static if(language==silq){
+					import ast.semantic_:differOnlyInWidths;
+					auto type=typeForDecl(d);
+					if(quantumControl&&type&&mergedFrom.all!((e){ auto t=typeForDecl(e); return t&&differOnlyInWidths(t,type); })){
+						sc.note("quantum-dependent bit width not yet supported",d.loc);
+						return;
+					}
+				}
 				sc.note("declarations on different paths have incompatible types",d.loc);
 			}
 		}

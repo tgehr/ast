@@ -1450,14 +1450,14 @@ class ProductTy: Type{
 		}
 		return r&&isConst.length==names.length?productTy(isConst,names,tupleTy(types),r,true,true,captureAnnotation,annotation,isClassical_):null;
 	}
-	private Expression tryMatchAll(Expression arg,out Expression garg,Scope target){ // (`tryMatch` for several pairs of square brackets: `garg` is the tuple of their arguments)
+	private Expression tryMatchAll(Expression arg,out Expression garg,Scope target,bool reversed){ // (`tryMatch` for several pairs of square brackets: `garg` is the tuple of their arguments)
 		import ast.semantic_:freshName;
 		ProductTy[] levels;
 		auto cod=this;
 		for(;cod&&cod.isSquare;cod=cast(ProductTy)levels[$-1].cod) levels~=cod.relabelAll(cod.names.map!(_=>freshName()).array);
 		if(!cod) return null;
 		MapSX!(Id,UnificationResult) subst;
-		foreach(l;levels) foreach(n;l.names) subst[n]=UnificationResult(target);
+		foreach(l;levels) foreach(n;l.names) subst[n]=UnificationResult(target,reversed);
 		if(!cod.unifyArguments(arg,subst)) return null;
 		bool unknown(Id n){ return n in subst&&!subst[n].bound(false)&&!subst[n].bound(true); }
 		for(bool changed=true;changed;){ // (also from the types of the inferred arguments, e.g., `n` for `[n:!ℕ][τ:*^n](x:∏ τ)`)
@@ -1486,14 +1486,14 @@ class ProductTy: Type{
 		garg=tpl;
 		return called.tryApply(arg,false,target);
 	}
-	Expression tryMatch(Expression arg,out Expression garg,Scope target=null)in{assert(isSquare&&cast(ProductTy)cod);}do{
+	Expression tryMatch(Expression arg,out Expression garg,Scope target=null,bool reversed=false)in{assert(isSquare&&cast(ProductTy)cod);}do{
 		auto cod=cast(ProductTy)this.cod;
 		assert(!!cod);
-		if(cod.isSquare) return tryMatchAll(arg,garg,target);
+		if(cod.isSquare) return tryMatchAll(arg,garg,target,reversed);
 		auto nnames=freshNames(arg);
-		if(nnames!=names) return relabelAll(nnames).tryMatch(arg,garg,target);
+		if(nnames!=names) return relabelAll(nnames).tryMatch(arg,garg,target,reversed);
 		MapSX!(Id,UnificationResult) subst;
-		foreach(i,n;names) subst[n]=UnificationResult(target);
+		foreach(i,n;names) subst[n]=UnificationResult(target,reversed);
 		if(!cod.unifyArguments(arg,subst)) return null;
 		garg=inferredArguments(subst);
 		if(!garg) return null;

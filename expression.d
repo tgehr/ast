@@ -211,7 +211,8 @@ abstract class Expression: Node{
 		bool witness=false; // (of a union, where any value will do, see `BinaryExp.unifySum`)
 		bool sparing=false; // (in a join, not `0` without need, see `ast.type.combineTypes`)
 		Scope scope_=null; // (of a call that infers its arguments, whose facts can make a difference a natural number, see `ast.semantic_.naturalValue`)
-		this(Scope scope_){ this.scope_=scope_; }
+		bool reversed=false; // (see `CallExp.reversed`)
+		this(Scope scope_,bool reversed=false){ this.scope_=scope_; this.reversed=reversed; }
 		this(bool witness,bool sparing){ this.witness=witness; this.sparing=sparing; }
 		Expression bound(bool meet){
 			if(meet) return upperBound;
@@ -437,6 +438,7 @@ mixin template PrecedenceToString(){
 class TypeAnnotationExp: Expression{
 	Expression e,t;
 	TypeAnnotationType annotationType;
+	static if(language==silq) bool checksWidth=false; // (a coercion of a reversal, whose operand can also have a union type: the run checks the widths of its registers, see `ast.semantic_.withWidth`)
 	this(Expression e, Expression t, TypeAnnotationType annotationType){
 		this.e=e; this.t=t;
 		this.annotationType=annotationType;
@@ -445,6 +447,7 @@ class TypeAnnotationExp: Expression{
 		if(weakening&&!args.preserveSemantic&&!args.preserveMeanings) return e.copy(args);
 		auto r=new TypeAnnotationExp(e.copy(args),t.copy(args),annotationType);
 		r.fromElaboration=fromElaboration;
+		static if(language==silq) r.checksWidth=checksWidth;
 		if(unresolvedT) r.unresolvedT=unresolvedT.copy(args);
 		return r;
 	}
@@ -2416,10 +2419,12 @@ class CallExp: Expression{
 		if((argumentsFirst||mergeWitnessArguments||reinfer)&&!args.preserveSemantic) if(auto sq=cast(CallExp)e) if(sq.isSquare){ // (the analysis of the copy infers the arguments again, after it opens the arguments, or with the witnesses of its own merges)
 			auto r=new CallExp(sq.e.copy(args),arg.copy(args),isSquare,isClassical_);
 			r.checkReverse=checkReverse;
+			r.reversed=reversed;
 			return r;
 		}
 		auto r=new CallExp(e.copy(args),arg.copy(args),isSquare,isClassical_);
 		r.checkReverse=checkReverse;
+		r.reversed=reversed;
 		r.inferredArguments=inferredArguments; // (also where the copy keeps them: its copies can infer them again)
 		if(args.preserveSemantic){
 			r.argumentsFirst=argumentsFirst;
@@ -2716,6 +2721,7 @@ class CallExp: Expression{
 	}
 	// semantic information
 	bool checkReverse=true; // (calls to reverse in the frontend implementation of reverse are more liberal)
+	bool reversed=false; // (the reversal of a call, whose argument has the type of a result of the function: the inferred square-bracket arguments exist, e.g., `n₍₀₎ sub 1` for `n` in `n+1` and `n₍₀₎`)
 	Declaration newFunctionVar=null; // `once` → `spent` replacement
 	bool argumentsFirst=false; // (the inferred square-bracket arguments of the function read the witnesses of opened arguments, see `ast.semantic_.openOperand`: the arguments are evaluated before the function)
 	bool mergeWitnessArguments=false; // (the inferred square-bracket arguments mention witnesses of merges, which the merges of a copy may not declare, e.g., in the function of a lowered loop: the copy infers them again)
@@ -3268,7 +3274,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 		}
 		if(!variable) return isEqual(known(this,subst),rhs,null);
 		auto value=linearSolution(known(this,subst),variable.id,rhs);
-		if(value&&variable.type&&isSubtype(variable.type,ℕt(true))) value=naturalValue(value,subst[variable.id].scope_);
+		if(value&&variable.type&&isSubtype(variable.type,ℕt(true))) value=naturalValue(value,subst[variable.id].scope_,subst[variable.id].reversed);
 		return value&&variable.type&&isSubtype(value.type,variable.type)&&variable.unify(value,subst,meet);
 	}
 	static if(op==Tok!"+")
