@@ -3033,6 +3033,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 	static if(op==Tok!":=") bool exitOpening; // (it opens an array after a loop whose exit facts mention its length, see `ast.semantic_.openExitArrays`: the fact that the witness is the length of the array relates the witness to those facts, see `ast.semantic_.relateOpening`)
 	static if(language==silq) static if(op==Tok!":="||op==Tok!"←"){
 		static if(op==Tok!":=") bool constLocal; // (it defines a `const` local variable of a `let` expression or of the transformation of a `with` statement, whose value the analysis wraps into `dup`, see `ast.semantic_.unwrapConstLocals`: a copy that is analyzed again defines a `const` variable again)
+		static if(op==Tok!":=") bool statesLength; // (the analysis added it: the exact length of a vector to which a loop appends, see `ast.semantic_.keepLengths`)
 		static if(op==Tok!":=") bool loopVariable; // (it defines the variable of a `for` loop from the parameter of the function of the loop of `--remove-loops`, see `ast.semantic_.loopVariableFact`)
 		static if(op==Tok!":=") Id[] exitWitnesses; // (of the call of the function of a lowered `do`-`while` loop: the values of the loop that its result packs into unions, whose witnesses it declares under their names, see `ast.semantic_.bindExitWitnesses`)
 		static if(op==Tok!":=") bool[] exitWitnessesCarried; // (the variables of `exitWitnesses` that the loop carries)
@@ -3074,6 +3075,7 @@ class BinaryExp(TokenType op): BinaryExpParent!op{
 				r.openedArray=witnesses.length?!!cast(ArrayTy)opened[witnesses.length-1]:openedArray;
 				if(auto type=witnesses.length?cast(UnionTy)opened[0]:openedUnion) r.openedUnion=type.copy(args);
 			}
+			static if(language==silq) static if(op==Tok!":=") r.statesLength=statesLength;
 			static if(language==silq) static if(op==Tok!":=") if(constLocal&&!args.preserveSemantic){ // (see `constLocal`)
 				auto lhs=r.e1;
 				if(auto tae=cast(TypeAnnotationExp)lhs) lhs=tae.e;
@@ -3627,9 +3629,9 @@ class IteExp: Expression{
 	}
 	override bool isEqualImpl(Expression rhs,ref EqualityContext ctx){
 		auto ite=cast(IteExp)rhs;
-		if(!ite) return false;
-		return isEqual(cond,ite.cond,&ctx)&&isEqual(then,ite.then,&ctx)
-			&&isEqual(othw,ite.othw,&ctx);
+		if(!ite||!isEqual(cond,ite.cond,&ctx)) return false;
+		if(conditionalValue(this)&&conditionalValue(ite)) return only(true,false).all!(k=>isEqual(branchType(this,k),branchType(ite,k),&ctx)); // (also by the laws of arithmetic, e.g., for `if k≤n+m then n+m else k` and `if k≤m+n then m+n else k`)
+		return isEqual(then,ite.then,&ctx)&&isEqual(othw,ite.othw,&ctx);
 	}
 	private bool unifyBranches(Expression rhs,ref MapSX!(Id,UnificationResult) subst,bool meet){ // (a type for each value of the condition, or only the known one)
 		import ast.semantic_:conditionValue;

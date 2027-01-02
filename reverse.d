@@ -267,12 +267,15 @@ private Id[] nestedBlockWitnesses(Expression e,bool nested=false){
 	}
 	Id[] r;
 	if(nested) declaredWitnesses(e,(Id w){ r~=w; });
-	foreach(c;e.components) if(cast(CompoundExp)c) r~=nestedBlockWitnesses(c,nested||!cast(WithExp)e); // (the blocks of a `with` statement are not blocks of their own)
+	auto we=cast(WithExp)e;
+	foreach(c;e.components) if(cast(CompoundExp)c) r~=nestedBlockWitnesses(c,nested||!we||!we.isIndices&&c is we.bdy); // (the transformation of a `with` statement is not a block of its own, as the reversal runs it again, nor is the body where the statement replaces a component)
 	return r;
 }
+private bool infersSizes=false; // (the reversal of a function under construction infers all sizes again that the analysis inferred, also those that it knows, see `reverseFunction`)
+private @property bool hasOtherSizes(){ return infersSizes||withinTransformation&&resizedByBody; }
 private bool lostWitness(Declaration d,bool opened=false){ // (`opened`: by an argument of a call that is reversed)
 	if(withinTransformation) return isUnionWitness(d)&&lostWitnesses.canFind(d.getId);
-	return (opened||infersWitnesses)&&localWitness(d);
+	return (opened||infersWitnesses)&&localWitness(d)||lostWitnesses.length&&isUnionWitness(d)&&lostWitnesses.canFind(d.getId);
 }
 private bool mentionsLostWitness(Expression type){
 	return type&&type.freeIdentifiers.any!(id=>id.meaning&&lostWitness(id.meaning));
@@ -285,10 +288,10 @@ private bool unknownWidths(Expression type){ // (of registers in values of the t
 }
 private bool opensArguments(CallExp ce){ // (the square-bracket arguments that the analysis inferred mention witnesses of values that the arguments open, e.g., `n₍₀₎` in `g[n₍₀₎](p[0],y)` for `p:𝔹[][]`: a reversed call infers them again)
 	auto sq=cast(CallExp)ce.e;
-	return sq&&sq.isSquare&&!ce.isSquare&&(ce.argumentsFirst||ce.inferredArguments)&&sq.arg.freeIdentifiers.any!(id=>id.meaning&&lostWitness(id.meaning,ce.argumentsFirst));
+	return sq&&sq.isSquare&&!ce.isSquare&&(ce.argumentsFirst||ce.inferredArguments)&&(hasOtherSizes||sq.arg.freeIdentifiers.any!(id=>id.meaning&&lostWitness(id.meaning,ce.argumentsFirst)));
 }
 private bool infersAgain(Expression arguments){ // (see `CallExp.inferredArguments`)
-	return onlyTypes(arguments)||arguments.freeIdentifiers.any!(id=>id.meaning&&lostWitness(id.meaning));
+	return hasOtherSizes||onlyTypes(arguments)||arguments.freeIdentifiers.any!(id=>id.meaning&&lostWitness(id.meaning));
 }
 }
 bool validDefLhs(LowerDefineFlags flags)(Expression olhs,Scope sc,bool unchecked,bool noImplicitDup){
@@ -677,7 +680,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 	static if(language==silq&&reverseMode) if(auto tae=cast(TypeAnnotationExp)olhs) if(tae.type&&tae.e.type&&!tae.type.isClassical()&&!cast(UnionTy)tae.e.type&&!cast(ArrayTy)tae.e.type){ // (a value that gets a union or an array type, e.g., for `x:=g(x):⋃[n:!ℕ]. uint[n];`)
 		auto ce=cast(CallExp)tae.e;
 		if(ce&&opensArguments(ce)&&(cast(UnionTy)tae.type||cast(ArrayTy)tae.type)) return res=lowerDefine!flags(ce,orhs,loc,sc,unchecked,noImplicitDup,defer,old,needOld); // (the reversed call opens the value)
-		if(mentionsLostWitness(tae.e.type)) return res=lowerDefine!flags(tae.e,orhs,loc,sc,unchecked,noImplicitDup,defer,old,needOld); // (the reversed code does not know its sizes)
+		if(mentionsLostWitness(tae.e.type)||hasOtherSizes&&(cast(UnionTy)tae.type||cast(ArrayTy)tae.type)) return res=lowerDefine!flags(tae.e,orhs,loc,sc,unchecked,noImplicitDup,defer,old,needOld); // (the reversed code does not know its sizes)
 		if(cast(UnionTy)tae.type&&!typeExplicitConversion(tae.type,tae.e.type,TypeAnnotationType.coercion)){ // (the run checks the widths of the value)
 			auto value=mk!TypeAnnotationExp(orhs.loc,rhs,tae.e.type,TypeAnnotationType.coercion);
 			value.checksWidth=true;
@@ -848,7 +851,7 @@ Expression lowerDefine(LowerDefineFlags flags)(Expression olhs,Expression orhs,L
 			static bool local(Expression l){ return l&&l.freeIdentifiers.any!(id=>id.meaning&&isUnionWitness(id.meaning)); }
 			if(l2&&!local(l2)&&local(l1)) l1=null;
 			else if(l1&&!local(l1)&&local(l2)) l2=null;
-			if(l1&&l2&&withinTransformation&&resizedByBody){ // (e.g., `x:=[0:𝔹]~x;`: the length of the other part determines the one of `x`)
+			if(l1&&l2&&hasOtherSizes){ // (e.g., `x:=[0:𝔹]~x;`: the length of the other part determines the one of `x`)
 				static bool moves(Expression e){ // (a part that is not computed from classical values only)
 					foreach(x;e.subexpressions) if(auto id=cast(Identifier)x) if(!id.constLookup&&!id.implicitDup) return true;
 					return false;
@@ -5186,10 +5189,14 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 		auto code=reversedCode;
 		reversedCode=fd.name&&!fd.name.name.startsWith("__")?format("reversal of function `%s`",fd.name.name):"reversal of function";
 		scope(exit) reversedCode=code;
-		FunctionDef attemptWith(bool witnesses){
-			auto infersBefore=infersWitnesses;
+		FunctionDef attemptWith(bool witnesses,bool sizes=false){
+			auto infersBefore=infersWitnesses,sizesBefore=infersSizes;
 			infersWitnesses=witnesses;
-			scope(exit) infersWitnesses=infersBefore;
+			infersSizes=sizes;
+			scope(exit){
+				infersWitnesses=infersBefore;
+				infersSizes=sizesBefore;
+			}
 			sc.handler.attempt();
 			scope(exit) sc.handler.suppress--;
 			FunctionDef res=null;
@@ -5201,7 +5208,10 @@ FunctionDef reverseFunction(FunctionDef fd,bool[] constForReverse=null)in{ // (`
 		}
 		FunctionDef attempt(){ // (without reporting errors, or `null`)
 			if(auto r=attemptWith(false)) return r;
-			if(bfd.body_) foreach(x;bfd.body_.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&localWitness(id.meaning)) return attemptWith(true);
+			if(bfd.body_) foreach(x;bfd.body_.subexpressions) if(auto id=cast(Identifier)x) if(id.meaning&&localWitness(id.meaning)){
+				if(auto r=attemptWith(true)) return r;
+				return attemptWith(true,true); // (e.g., for `x:=g(x);` with a vector `x` of a known length, whose reversal gets an array, as the code after it hides the length)
+			}
 			return null;
 		}
 		result=attempt();
@@ -5464,7 +5474,6 @@ private FunctionDef generateReversal(FunctionDef fd,FunctionDef bfd,ReverseCallR
 	auto body_=new CompoundExp([]);
 	body_.loc=fbody_.loc;
 	auto result=new FunctionDef(null,params,isTuple,cod,body_);
-	static if(language==silq) result.orderedRanges=bfd.orderedRanges; // (as in the function itself, see `ast.semantic_.assumeOrderedRanges`)
 	foreach(name, val; fd.attributes) {
 		if(copyAttr(name)) result.attributes[name] = val;
 	}
@@ -7631,17 +7640,17 @@ struct NeedOld{ // (the variables of enclosing blocks whose versions before a st
 }
 
 static if(language==silq){
-private Expression narrowing(Id n,Expression ty,Location loc,Expression current){ // (`current`: the type of the version that it narrows) (`n=n coerce ty`: the reversals of earlier statements expect the type before a statement whose merge widens it, e.g., `!ℕ` for `j` in `if c { j-=1; }`)
+private Expression narrowing(Id n,Expression ty,Location loc,Expression current){ // (`current`: the type of the version that it narrows, or `null` for a quantum one whose type only the analysis of the reversed code knows) (`n=n coerce ty`: the reversals of earlier statements expect the type before a statement whose merge widens it, e.g., `!ℕ` for `j` in `if c { j-=1; }`)
 	auto lhs=new Identifier(n),var=new Identifier(n);
 	lhs.loc=var.loc=loc;
-	if(!current.isClassical()&&ty.isClassical()){ // (the value before is quantum, e.g., of type `𝔹^1` for `r:=[true]:!𝔹^1` and `𝔹[]`)
+	if(current&&!current.isClassical()&&ty.isClassical()){ // (the value before is quantum, e.g., of type `𝔹^1` for `r:=[true]:!𝔹^1` and `𝔹[]`)
 		auto vt=cast(VectorTy)ty;
 		if(vt&&(cast(VectorTy)current||cast(ArrayTy)current)) ty=vectorTy(elementType(current),vt.num);
 		else if(auto quantum=ty.getQuantum()) ty=quantum;
 	}
 	auto cv=mk!TypeAnnotationExp(loc,var,ty.copy(),TypeAnnotationType.coercion);
-	if(!typeExplicitConversion(current,ty,TypeAnnotationType.coercion)) cv.checksWidth=true;
-	if(!current.isClassical()) return mk!DefineExp(loc,lhs,cv); // (of a variable that the statement turns into a quantum one, e.g., `r:=r coerce ⊥^0` after the reversal of the loop in `r:=[]; for i in 0..n{ r~=[H(dup(xs[i]))]; }`)
+	if(!current||!typeExplicitConversion(current,ty,TypeAnnotationType.coercion)) cv.checksWidth=true;
+	if(!current||!current.isClassical()) return mk!DefineExp(loc,lhs,cv); // (of a variable that the statement turns into a quantum one, e.g., `r:=r coerce ⊥^0` after the reversal of the loop in `r:=[]; for i in 0..n{ r~=[H(dup(xs[i]))]; }`)
 	auto r=mk!AssignExp(loc,lhs,cv);
 	return r;
 }
@@ -7794,7 +7803,7 @@ private CompoundExp[] blocksOf(Expression s){ // (whose merge can weaken types o
 }
 private bool narrows(Expression from,Expression to){ // (the reversed code can convert a quantum variable of type `from` to `to`, e.g., of the weaker type `𝔹[]` or of `𝔹^n₍₁₎` with the witness of the merge to `𝔹^n`)
 	import ast.semantic_:differOnlyInWidths;
-	if(withinTransformation&&resizedByBody) return false;
+	if(hasOtherSizes) return false;
 	return from&&to&&from!=to&&!to.isClassical()&&!from.isClassical()&&!cast(UnionTy)to&&!isSubtype(from,to)&&(typeExplicitConversion(from,to,TypeAnnotationType.coercion)||differOnlyInWidths(from,to));
 }
 private Id aggregateName(Expression e){ // (of the variable `e` or the one that has the component `e`)
@@ -7854,6 +7863,15 @@ private void resizedNames(Expression e,ref SetX!Id r){ // (the quantum variables
 	}
 	if(cast(Identifier)e||cast(LambdaExp)e||cast(FunctionDef)e) return touchedNames(e,r);
 	foreach(c;e.components) resizedNames(c,r);
+}
+private Identifier[] lastDefined(CompoundExp e){ // (the variables that the statements of a block define, with their types after the block)
+	Identifier[] r;
+	SetX!Id seen; // (that later statements define or consume)
+	foreach_reverse(s;e.s){
+		if(auto de=cast(DefineExp)s) foreach(id;definedIdentifiers(de)) if(nameOf(id) !in seen) r~=id;
+		touchedNames(s,seen);
+	}
+	return r;
 }
 private bool resizes(CompoundExp bdy,CompoundExp trans){ // (whether the body of a `with` statement may change the size of a variable of the transformation: the inverse can move it to any of the others, e.g., for `with { y:=x; … } do { y~=[0:𝔹]; }`)
 	SetX!Id resized,touched;
@@ -7947,6 +7965,16 @@ Expression[] quantumStatementNarrowings(Expression s,Expression[] earlier){ // (
 		auto after=m?typeForDecl(m):null;
 		if(before&&narrows(after,before)&&mentionsSizes(before,earlier)) r~=narrowing(n,before,s.loc,after);
 	}
+	if(auto we=cast(WithExp)s) if(!we.isIndices&&we.trans.blscope_&&!hasOtherSizes&&resizes(we.bdy,we.trans)) foreach(n;quantumVersions([we.trans])){ // (the inverse of its transformation does not restore them, see `restoredTypes`)
+		auto before=statedType(typeBefore([we.trans],n));
+		if(before&&!before.isClassical()&&!cast(UnionTy)before&&hasSizes(before)&&mentionsSizes(before,earlier)) r~=narrowing(n,before,s.loc,null);
+	}
+	return r;
+}
+private bool hasSizes(Expression type){ // (whether there are weaker types of the values, e.g., `𝔹[]` for `𝔹^n`)
+	import ast.type:mapSizes;
+	bool r=false;
+	mapSizes(type,(Expression size){ r=true; return size; });
 	return r;
 }
 Expression[] quantumBlockNarrowings(Expression s,CompoundExp b,Declaration loopVar){ // (to the types at the end of a branch or of the body of a loop, at the start of its reversal)
@@ -9400,7 +9428,12 @@ private struct PreparedStatements{ // (replaces the loops over the components of
 				if(!isStatement&&b.s.length==1) values.insert(b);
 			}
 			if(auto le=cast(LetExp)e){ nested(le.s); nested(le.e); }
-			else if(auto we=cast(WithExp)e) nested(we.bdy); // (the reversal runs the transformation again, and the analysis derives its inverse)
+			else if(auto we=cast(WithExp)e){ // (the reversal runs the transformation again, and the analysis derives its inverse)
+				auto lostBefore=lostWitnesses;
+				scope(exit) lostWitnesses=lostBefore;
+				if(!we.isIndices&&resizes(we.bdy,we.trans)) foreach(x;we.trans.s) declaredWitnesses(x,(Id w){ lostWitnesses~=w; }); // (they have other values for the reversed body)
+				nested(we.bdy);
+			}
 			else foreach(x;e.components) nested(x,isStatement&&cast(CommaExp)e);
 			if(ite&&isStatement) drops(ite);
 			return;
@@ -9629,7 +9662,7 @@ private struct PreparedStatements{ // (replaces the loops over the components of
 		}
 		auto known=knownLength(de.e2,false);
 		if(!known) known=copiedLength(de.e2);
-		if(auto length=known) if(length.freeIdentifiers.all!(id=>!!id.meaning)){
+		if(auto length=known) if(length.freeIdentifiers.all!(id=>id.meaning&&!(lostWitness(id.meaning)&&id.meaning !in knownLengths))){ // (not in terms of a length that the reversal infers again)
 			auto cargs=analyzedCopies;
 			auto value=analyzed(new TypeAnnotationExp(length.copy(cargs),ℕt(true),TypeAnnotationType.annotation),ℕt(true),loc);
 			knownLengths.insert(witness);
@@ -9691,8 +9724,25 @@ private struct PreparedStatements{ // (replaces the loops over the components of
 				auto ite=cast(IteExp)s[k];
 				auto nested=ite&&ite.cond.type&&ite.cond.type.isClassical()&&!mentions(ite.cond,witness);
 				Identifier available(size_t end){ // (a vector from which the witness can be computed after `s[0..end]`)
-					foreach_reverse(j;i..end) if(auto d=cast(DefineExp)s[j]) foreach(id;definedIdentifiers(d)) if(!usesUp(nameOf(id),s[j+1..end])&&valueOf(id)) return id;
-					return array&&!usesUp(nameOf(array),s[0..end])?array:null;
+					static bool resized(Id name,Expression[] statements){ // (by the body of a `with` statement, e.g., `x` by `with { x:=g(x); } do { x~=[0:𝔹]; }`)
+						foreach(t;statements) foreach(x;t.subexpressions) if(auto we=cast(WithExp)x){
+							SetX!Id names;
+							resizedNames(we,names);
+							if(name in names) return true;
+						}
+						return false;
+					}
+					Identifier kept(Identifier[] ids,Expression[] later){
+						foreach(id;ids) if(!usesUp(nameOf(id),later)&&!resized(nameOf(id),later)&&valueOf(id)) return id;
+						return null;
+					}
+					foreach_reverse(j;i..end){
+						Identifier id=null;
+						if(auto d=cast(DefineExp)s[j]) id=kept(definedIdentifiers(d),s[j+1..end]);
+						else if(auto we=cast(WithExp)s[j]) if(we.itrans) id=kept(lastDefined(we.itrans),s[j+1..end]); // (the inverse defines the variables with the new lengths)
+						if(id) return id;
+					}
+					return array?kept([array],s[0..end]):null;
 				}
 				if(auto id=available(k+1)) return s[0..k+1]~makeForget(variable(),valueOf(id),loc)~s[k+1..$];
 				if(nested){ // (the branches change the lengths, e.g., `if c{ y:=f[n₍₁₎](y); }else{ y~=[0:𝔹]; }`: those that mention the witness compute it again)
@@ -11643,8 +11693,16 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 			}
 			return null;
 		};
-		static if(language==silq) cargs.reinferArguments=(Expression arguments)=>infersAgain(arguments);
+		static if(language==silq){
+			auto resized=!we.isIndices&&(hasOtherSizes||resizes(we.bdy,we.trans)); // (the transformation runs again with the values after the body, e.g., `x:=g(x);` for a body with `x~=[0:𝔹];`)
+			cargs.reinferArguments=(Expression arguments)=>resized||infersAgain(arguments);
+		}
 		auto trans=we.trans.copy(cargs);
+		static if(language==silq) if(resized) foreach(x;trans.subexpressions){ // (the analysis states the lengths of these values)
+			if(auto ce=cast(CompoundExp)x) ce.s=ce.s.filter!((s){ auto de=cast(DefineExp)s; return !de||!de.statesLength; }).array;
+			if(auto fe=cast(ForExp)x) fe.lengthsKept=false;
+			if(auto re=cast(RepeatExp)x) re.lengthsKept=false;
+		}
 		static if(language==silq) if(we.isIndices&&we.trans.s.all!(s=>cast(DefineExp)s&&(cast(DefineExp)s).e1.type&&(cast(DefineExp)s).e1.type.isClassical())) noImplicitDup=true; // (the reversal of the replacement of a classical component changes it back in place, it does not check a recomputed value, e.g., for `x[1]:=X(x[1])` in `with { y:=X(y); } do { x[1]:=X(x[1]); }`)
 		static if(language==silq){
 			auto components=replacedComponents;
@@ -11654,7 +11712,10 @@ Expression reverseStatement(Expression e,Scope sc,bool unchecked,bool noImplicit
 		static if(language==silq){ // (the reversal runs the transformation again)
 			auto lostBefore=lostWitnesses;
 			scope(exit) lostWitnesses=lostBefore;
-			if(lostWitnesses.length) foreach(s;we.trans.s) declaredWitnesses(s,(Id w){ lostWitnesses=lostWitnesses.filter!(l=>l!=w).array; });
+			foreach(s;we.trans.s) declaredWitnesses(s,(Id w){ // (after a body that changes sizes, they have other values)
+				if(!resized) lostWitnesses=lostWitnesses.filter!(l=>l!=w).array;
+				else if(!lostWitnesses.canFind(w)) lostWitnesses~=w;
+			});
 		}
 		auto bdy=cast(CompoundExp)reverseStatement(we.bdy,sc,unchecked,noImplicitDup,hoistClassical,defer,given,alive,null,needOld,merged,unused);
 		assert(!!bdy);

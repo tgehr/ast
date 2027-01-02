@@ -2588,7 +2588,6 @@ abstract class Scope{
 		}
 	}else private static string sourceNames(string msg){ return withoutPrimes(msg); }
 	void error(lazy string err, Location loc){
-		static if(language==silq) imported!"ast.semantic_".assumeOrderedRanges(this);
 		static if(language==silq) imported!"ast.semantic_".postponeReturns(this);
 		handler.error(sourceNames(err),loc);
 	}

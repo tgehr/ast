@@ -223,7 +223,9 @@ private final class LengthAnalysis{
 	private Expression simplified(Expression e){ // (with the known values of variables, e.g., of the length of a container)
 		if(!e||!Arithmetic.integral(e)) return e;
 		auto k=factAtom(e);
-		return k&&Arithmetic.integral(k)&&known(k)?k:e;
+		if(!k||!Arithmetic.integral(k)||!known(k)) return e;
+		if(Arithmetic.nonNegative(e)&&!Arithmetic.nonNegative(k)&&!facts.any!(f=>f.order==Fact.Order.lessEqual&&f.sides[1]==k)) facts~=Fact([makeIntConstant(ℤ(0),ℕt(true)),k],false,Fact.Order.lessEqual); // (e.g., for `n` after `n:=k coerce !ℕ;`)
+		return k;
 	}
 	private Polynomial polynomial(Expression e){ return ar.polynomial(simplified(e),0); }
 	private Polynomial constant(ℤ c){ return c==0?Polynomial.init:Arithmetic.term(Monomial.init,ℚ(c)); }

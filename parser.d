@@ -1441,6 +1441,10 @@ struct Parser{
 				if(depth==1&&util.among(ttype,Tok!",",Tok!"for")) break;
 			}
 			restoreState(save);
+			if(!isRange){
+				first=parseCondition();
+				isRange=ttype==Tok!".."; // (e.g., `(n+1)..m`)
+			}
 		}else{
 			first=parseExpression();
 			isRange=ttype==Tok!"..";
@@ -1464,10 +1468,7 @@ struct Parser{
 			}else rightExclusive=true;
 			if(leftExclusive == rightExclusive && !muteerr) handler.warning("deprecation: use half-open intervals", begin.to(tok.loc));
 			aggr=ForAggregate(ForRange(leftExclusive,left,step,rightExclusive,right));
-		}else{
-			auto exp=first?first:util.among(tok.type,Tok!"(",Tok!"[")?parseCondition():parseExpression();
-			aggr=ForAggregate(ForContainer(exp));
-		}
+		}else aggr=ForAggregate(ForContainer(first));
 		return res=New!ForExp(var,pattern,aggr,null);
 	}
 

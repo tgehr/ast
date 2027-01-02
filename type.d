@@ -954,7 +954,6 @@ class VectorTy: Type, ITupleTy{
 			if(sameLengths(num,rvec.num,here)){
 				return vectorTy(nnext,meet?num:joinedLength(num,rvec.num,here));
 			}else if(!meet){
-				static if(language==silq) imported!"ast.semantic_".compareOrderedRanges(num,rvec.num);
 				return arrayTy(nnext);
 			}else return null;
 		}
@@ -1561,13 +1560,14 @@ class ProductTy: Type{
 	}
 	private Expression applyUnchecked(Expression arg,Scope target){
 		MapSX!(Id,Expression) subst;
-		static Expression value(Expression e){ // (e.g., `n` for an implicit duplicate of `n`)
+		static Expression value(Expression e){ // (e.g., `n` for an implicit duplicate of `n`, and without the brackets of `f[n]`)
 			e=e.eval();
-			if(!cast(Identifier)e||!e.implicitDup) return e;
+			if(!cast(Identifier)e&&!cast(LiteralExp)e||!e.implicitDup&&!e.brackets) return e;
 			Expression.CopyArgs cargs={preserveSemantic: true};
 			e=e.copy(cargs);
 			e.implicitDup=false;
 			e.constLookup=true;
+			e.brackets=0;
 			return e;
 		}
 		if(isTuple){

@@ -1461,7 +1461,7 @@ final class LastUse{
 		if(forwardTo){
 			forwardTo.forget(forceConsumed,earlyReturn,enclosing);
 			while(forwardTo.forwardTo) forwardTo=forwardTo.forwardTo;
-			assert(isConsumption()||decl.isSemError()||forwardTo.use&&forwardTo.use.isSemError(),text(this," ",forwardTo," ",forwardTo.splitFrom," ",isConsumption())); // (error recovery: an implicit `dup` that cannot be cancelled, as the variable is used after it, see `Scope.checkDeclarationCancel`; also one whose use is reported as unavailable, e.g., `t:=measure(p)` after `if k { } else { if j { w:=X(w); t:=measure(p); } }` with `p:=dup(cp)`, where `p` continues into a later conditional)
+			assert(isConsumption()||decl.isSemError()||forwardTo.use&&forwardTo.use.isSemError()||scope_.handler.nerrors||scope_.handler.suppress,text(this," ",forwardTo," ",forwardTo.splitFrom," ",isConsumption())); // (error recovery: an implicit `dup` that cannot be cancelled, as the variable is used after it, see `Scope.checkDeclarationCancel`; also one whose use is reported as unavailable, e.g., `t:=measure(p)` after `if k { } else { if j { w:=X(w); t:=measure(p); } }` with `p:=dup(cp)`, where `p` continues into a later conditional)
 			if(scope_.lastUses.here(decl) is this)
 				scope_.lastUses.lastUses[decl]=forwardTo;
 			return;

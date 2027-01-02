@@ -95,10 +95,10 @@ abstract class ErrorHandler{
 			report(m.ty, m.msg, m.loc);
 		}
 	}
-	final void drop(Held h, bool all=false) { // (except for the messages of other top-level definitions, unless `all`, e.g., the errors in a function that a loop calls first)
+	final void drop(Held h) { // (except for the messages of other top-level definitions, e.g., the errors in a function that a loop calls first)
 		import std.algorithm:filter,count;
 		import std.array:array;
-		auto kept=held[h.start..$].filter!(m=>!all&&m.separate>h.separate).array;
+		auto kept=held[h.start..$].filter!(m=>m.separate>h.separate).array;
 		auto errors=cast(int)kept.count!(m=>m.ty<=ErrorType.run_error);
 		held=held[0..h.start]~kept;
 		nerrors=h.nerrors+errors;

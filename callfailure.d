@@ -150,6 +150,11 @@ NumericType integralKind(Expression type){
 
 /// explains why the operands `e1` and `e2` of an arithmetic operation `name` have incompatible types
 void explainIncompatibleOperands(Scope sc,Expression e1,Expression e2,string name){
+	if(isType(e1)&&!isEmpty(e1.type)&&!isType(e2)&&e1.loc.rep.length&&e2.loc.rep.length){ // (e.g., `k as !ℕ+1`, which converts to `!ℕ+1`)
+		auto type=e1.loc.rep;
+		sc.note(format("`%s` is a type; a conversion needs parentheses here, e.g., `(x as %s)%s`",type,type,e1.loc.to(e2.loc).rep[type.length..$]),e1.loc);
+		return;
+	}
 	if(name=="division"&&integralKind(e1.type)&&integralKind(e2.type)&&iDivType(e1.type,e2.type)){ // (e.g., `x/2` for `x:uint[n]`)
 		sc.note(format("`/` is rational division, use `%s div %s` for integer division",operandText(e1),operandText(e2)),e1.loc.to(e2.loc));
 		return;
@@ -800,11 +805,12 @@ string display(Expression e){
 
 /// source code of `e`
 string sourceText(Expression e){
-	return e.loc.rep.length?stripParens(e.loc).rep:display(e);
+	if(!e.loc.rep.length) return display(e);
+	return (cast(VectorExp)e||cast(VectorForExp)e)&&e.loc.rep[0]=='['?e.loc.rep:stripParens(e.loc).rep; // (e.g., `[1,2]`, but `a,b` for `(a,b)`)
 }
 
 /// source code of `e`, parenthesized if needed to serve as an operand in a suggestion
-string operandText(Expression e){
+public string operandText(Expression e){
 	auto r=sourceText(e);
 	int depth=0;
 	foreach(dchar c;r){

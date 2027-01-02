@@ -481,7 +481,6 @@ class FunctionDef: FixedPointDeclaration{
 		static if(language==silq) lowersLoop=fd.lowersLoop;
 		static if(language==silq) loweredSources=fd.loweredSources;
 		static if(language==silq) loweredFor=fd.loweredFor;
-		static if(language==silq) orderedRanges=fd.orderedRanges;
 		elementOf=fd.elementOf;
 		annotationLoc=fd.annotationLoc;
 		weakenedBy=fd.weakenedBy;
@@ -664,8 +663,6 @@ class FunctionDef: FixedPointDeclaration{
 	Expression annotationValue=null;
 	Scope annotationScope=null;
 	bool evaluatingAnnotation=false;
-	static if(language==silq) bool openRanges=false, weakenedByRanges=false; // (it has vectors whose lengths depend on whether a range ends before it starts, see `ast.semantic_.endOfRange`; some type is less precise due to that, see `ast.semantic_.compareOrderedRanges`)
-	static if(language==silq) bool orderedRanges=false; // (it assumes that no range ends before it starts, see `ast.semantic_.assumeOrderedRanges`)
 	static if(language==silq) bool annotationAssumed=false; // (the current analysis of the function relied on annotations that the analysis infers, which can still become weaker, where weaker ones would give other results: calls in types that are `qfree` are not opened into witnesses, see `ast.semantic_.witnessParts`; where it then weakens the annotation of the function, the function is analyzed again, see `ast.semantic_.restartForAnnotation`)
 	bool annotationDependsOnInference=false;
 	bool nestedAnnotations=false; // (a function that this one defines, directly or not, has such an annotation: this one is analyzed again once its type is final, see `ast.semantic_.semantic`)
