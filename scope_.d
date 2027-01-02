@@ -4624,23 +4624,24 @@ abstract class Scope{
 		auto given=(cast(BlockScope)scopes[0]).mergeWitnessNames,givenVars=(cast(BlockScope)scopes[0]).mergeWitnessVars;
 		Id[] declVars; // (the merged variable of each witness: the one that is an array, or `Id.init` for the layers of a union)
 		auto used=new bool[](given.length);
-		Id givenName(Id var){ // (the witness of the same variable in the analysis that this one is a copy of, also where the copy merges other variables, e.g., the copies of a loop body that start from more precise types, see `ast.semantic_.openedAsArray`)
+		Id givenName(ref Id[] vars){ // (`vars`: the merged variables whose types mention the witness, then only the one of the result; the witness of the same variable in the analysis that this one is a copy of, also where the copy merges other variables, e.g., the copies of a loop body that start from more precise types, see `ast.semantic_.openedAsArray`)
 			if(givenVars.length!=given.length) return decls.length<given.length?given[decls.length]:Id.init;
-			foreach(k,v;givenVars) if(!used[k]&&v==var){
+			foreach(k,v;givenVars) if(!used[k]&&(vars.canFind(v)||!vars.length&&v==Id.init)){
 				used[k]=true;
+				vars=[v];
 				return given[k];
 			}
 			return Id.init;
 		}
-		VarDecl declare(Id name,Expression dom,Id var,Expression[] ws){ // (with the values `ws` in the branches)
-			auto g=givenName(var);
+		VarDecl declare(Id name,Expression dom,Id[] vars,Expression[] ws){ // (with the values `ws` in the branches)
+			auto g=givenName(vars);
 			auto vd=mk!VarDecl(loc,temporaryIdentifier(g!=Id.init?g:witnessName(name),loc));
 			vd.setTemporary(true);
 			vd.vtype=dom;
 			vd.isConst_=true;
 			vd.mergeWitness=true;
 			decls~=vd;
-			declVars~=var;
+			declVars~=vars.length?vars[0]:Id.init;
 			foreach(i,w;ws) values[i]~=w;
 			return vd;
 		}
@@ -4653,12 +4654,13 @@ abstract class Scope{
 			auto d=scopes[0].rnsymtab.get(id,null);
 			return d&&d.name?d.name.id:id;
 		}
-		Id layerVar(UnionTy ut){ // (the merged variable whose type mentions the bound variable of the layer)
-			if(names.length==1) return names[0];
+		Id[] layerVars(UnionTy ut){ // (the merged variables whose types mention the bound variable of the layer)
+			if(names.length==1) return [varName(names[0])];
 			Expression t=ut.cod;
 			while(auto u=cast(UnionTy)t) t=u.cod;
-			if(auto tt=t.isTupleTy()) if(tt.length==names.length) foreach(j;0..tt.length) if(ut.name&&tt[j].freeIdentifiers.any!(id=>id.id==ut.name)) return names[j];
-			return Id.init;
+			Id[] r;
+			if(auto tt=t.isTupleTy()) if(tt.length==names.length) foreach(j;0..tt.length) if(ut.name&&tt[j].freeIdentifiers.any!(id=>id.id==ut.name)) r~=varName(names[j]);
+			return r;
 		}
 		Expression type=joined; // (with the witnesses of its layers)
 		for(size_t l=0;cast(UnionTy)type;l++){
@@ -4666,7 +4668,7 @@ abstract class Scope{
 			if(layerValues.any!(ws=>ws.length<=l)) return r;
 			auto ws=layerValues.map!(ws=>ws[l]).array;
 			auto vd=inLet?null:sameWitness(ut.dom,ws);
-			if(!vd) vd=declare(ut.name,ut.dom,varName(layerVar(ut)),ws);
+			if(!vd) vd=declare(ut.name,ut.dom,layerVars(ut),ws);
 			type=ut.name?ut.cod.substitute(ut.name,witnessUse(vd,this)).eval():ut.cod;
 		}
 		if(names.length>1){
@@ -4739,7 +4741,7 @@ abstract class Scope{
 		auto isFirm=new bool[](positions.length);
 		foreach(p;0..positions.length) if(!chosen[p]){ weight[leaders[p]]+=weights[p]; isFirm[leaders[p]]|=firm[p]; }
 		foreach(p;0..positions.length) if(!chosen[p]&&(!inLet&&weight[leaders[p]]>1||isFirm[leaders[p]])) // (a witness of only one length is not more precise than the array)
-			chosen[p]=leaders[p]==p?declare(Id.s!"n",ℕt(true),varName(posVars[p]),positions[p]):chosen[leaders[p]];
+			chosen[p]=leaders[p]==p?declare(Id.s!"n",ℕt(true),iota(p,positions.length).filter!(q=>leaders[q]==p).map!(q=>varName(posVars[q])).array,positions[p]):chosen[leaders[p]];
 		if(!decls.length) return r;
 		rebuild=true;
 		type=original;

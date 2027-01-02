@@ -1027,6 +1027,37 @@ private Expression coercionWitness(Expression from,UnionTy to,out UnionTy relabe
 	}
 	return found&&w&&w.type&&isSubtype(w.type,ℕt(true))?w:null;
 }
+/// the witness of `ut` for which the registers of the members have the lengths of vectors of bits in `from`, or the other way around, e.g., `k` for the conversion of a value of type `𝔹^k` to `⋃[n:!ℕ]. uint[n]`, or `null`
+Expression conversionWitness(Expression from,UnionTy ut,out UnionTy u){
+	static Expression asBits(Expression type){
+		if(auto it=isFixedIntTy(type)) return vectorTy(Bool(type.isClassical()),it.bits);
+		if(auto vt=cast(VectorTy)type){
+			auto next=asBits(vt.next);
+			return next is vt.next?type:vectorTy(next,vt.num);
+		}
+		if(auto at=cast(ArrayTy)type){
+			auto next=asBits(at.next);
+			return next is at.next?type:arrayTy(next);
+		}
+		if(auto tt=type.isTupleTy()){
+			if(tt.length>64) return type;
+			auto components=iota(tt.length).map!(i=>asBits(tt[i])).array;
+			return iota(tt.length).all!(i=>components[i] is tt[i])?type:tupleTy(components);
+		}
+		if(auto ut=cast(UnionTy)type){
+			auto cod=asBits(ut.cod);
+			return cod is ut.cod?type:unionLayer(ut.name,ut.dom,cod);
+		}
+		return type;
+	}
+	auto bits=asBits(from);
+	auto but=cast(UnionTy)asBits(ut);
+	if(!but||bits is from&&but is ut) return null;
+	UnionTy v;
+	auto r=unionWitness(bits,but,v);
+	if(r) u=ut.relabel(v.name);
+	return r;
+}
 private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression from,Expression to,TypeAnnotationType annotationType,Expression stated=null,Expression[] same=null){
 	static if(witness){
 		if(isEmpty(from)) return new ExplosionConversion(from,to);
@@ -1051,6 +1082,11 @@ private Ret!witness typeExplicitConversionImpl(bool witness=false)(Expression fr
 					else return true;
 				}
 			if(annotationType==TypeAnnotationType.coercion) if(auto w=coercionWitness(from,tu,u))
+				if(auto r=typeExplicitConversion!witness(from,u.cod.substitute(u.name,w),annotationType,null,rest)){
+					static if(witness) return new UnionPackConversion(from,to,w,r);
+					else return true;
+				}
+			if(annotationType>=TypeAnnotationType.conversion) if(auto w=conversionWitness(from,tu,u))
 				if(auto r=typeExplicitConversion!witness(from,u.cod.substitute(u.name,w),annotationType,null,rest)){
 					static if(witness) return new UnionPackConversion(from,to,w,r);
 					else return true;

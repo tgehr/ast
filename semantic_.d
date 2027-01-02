@@ -1656,6 +1656,7 @@ Expression expressionSemanticImpl(OpenExp oe,ExpSemContext context){
 		}
 		auto use=declareWitness(oe.witnessNames[0],oe.e.type,oe.loc,sc);
 		if(!use) return oe.e;
+		static if(language==silq) if(readsQuantumVariable(oe.e,true)) defineKnownValue(cast(VarDecl)use.meaning,withoutDeclarations(oe.e));
 		oe.declares=true;
 		oe.witnesses=[cast(VarDecl)use.meaning];
 		oe.opened=[oe.e.type];
@@ -1685,6 +1686,7 @@ Expression expressionSemanticImpl(OpenExp oe,ExpSemContext context){
 			oe.type=vectorTy(at.next,use.eval());
 			oe.opened=[at,oe.type];
 		}
+		static if(language==silq) if(at) if(auto length=componentLength(oe.e)) defineKnownValue(oe.witnesses[0],length);
 		static if(language==silq) relateOpening(oe.e,oe.type,sc,oe.relates); // (e.g., so that `n-1` is a natural number for `m` in `tl(x)` with `def tl[m:!ℕ](x:!ℕ^(m+1))` in the branch of `if x.length>0`, where the opening names the length `n`)
 	}
 	return oe;
@@ -1705,6 +1707,43 @@ static if(language==silq) void restartForAnnotation(FunctionDef fd,Scope sc){ //
 	if(fd.errorsBeforeBody<0||sc.handler.errorsHere!=fd.errorsBeforeBody) return;
 	throw new AnnotationRestart(fd);
 }
+static if(language==silq) bool readsQuantumVariable(Expression e,bool constant=false){ // (a classical value that depends on a quantum variable that code can consume, or, with `constant`, on any, in another way than by the length of an array, e.g., `xs[0].length` with `xs:𝔹[][]`, but not `x.length` with `x:𝔹[]`)
+	bool isQuantumVariable(Identifier id){
+		auto vd=id.meaning?cast(VarDecl)id.meaning.canonicalSource:null;
+		return vd&&(constant||!vd.isConst)&&id.type&&!id.type.isClassical()&&!isTypeTy(id.type);
+	}
+	bool rec(Expression x){
+		if(auto fe=cast(FieldExp)x) if(cast(Identifier)fe.e) return false;
+		if(auto id=cast(Identifier)x) return isQuantumVariable(id);
+		if(cast(LetExp)x||cast(LambdaExp)x||cast(VectorForExp)x) return x.freeIdentifiers.any!isQuantumVariable; // (not their local variables)
+		foreach(c;x.components) if(rec(c)) return true;
+		return false;
+	}
+	return rec(withoutDeclarations(e).eval());
+}
+static if(language==silq) private Expression copiedOperand(Expression e){ // (`e'` if `e` is the copy `dup(e')` of it, or `null`)
+	if(e.implicitDup) return e;
+	auto ce=cast(CallExp)e;
+	auto called=ce?ce.e:null;
+	if(auto sq=cast(CallExp)called) if(sq.isSquare) called=sq.e;
+	return ce&&!ce.isSquare&&isPreludeSymbol(cast(Identifier)called)=="dup"?ce.arg:null;
+}
+static if(language==silq) private Expression componentLength(Expression e){ // (`xs[i].length` for a component `xs[i]` of a quantum variable, or `null`)
+	static bool isPath(Expression e){
+		if(auto idx=cast(IndexExp)e) return idx.a.isDeterministic()&&idx.a.type&&idx.a.type.isClassical()&&!hasBinders(idx.a)&&(cast(Identifier)idx.e||isPath(idx.e));
+		return false;
+	}
+	if(!isPath(e)||!e.type||e.type.isClassical()) return null;
+	Expression.CopyArgs cargs={preserveSemantic: true};
+	auto component=e.copy(cargs);
+	component.implicitDup=false;
+	component.setConstLookup(true);
+	auto r=mk!FieldExp(e.loc,component,mk!Identifier(e.loc,Id.s!"length"));
+	r.type=ℕt(true);
+	r.constLookup=true;
+	r.setSemCompleted();
+	return r;
+}
 Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression whole=null){ // (the parts of a classical argument for a dependent parameter that are not `qfree` or consume variables: each is opened into a witness, a `const` local with its value, which the type of the call mentions instead, so that the value has an identity, e.g., `!ℕ^(1+n₍₁₎)` for `vector(1+measure(H(0)),2)`; the operations around them are `qfree`, so they are kept; not the parts that only some paths evaluate, e.g., the second operand of `&&`; also the parts that read variables that the argument consumes, `whole`, e.g., `k` in `vector(k+(λ(){ return move(k); })(),0:𝔹)`, as the type cannot mention them after the call)
 	if(!e.isSemCompleted()||!e.type||!e.type.isClassical()) return e;
 	if(auto oe=cast(OpenExp)e) if(oe.scalar&&oe.witnesses.length) return e; // (a copy of an analyzed argument, whose witness the copy reuses, see `OpenExp.witnessNames`)
@@ -1719,7 +1758,9 @@ Expression witnessParts(Expression e,ExpSemContext context,Id name,Expression wh
 		foreach(id;e.freeVars) if(id.meaning) foreach(c;whole.freeVars) if(consuming(c)&&c.meaning.canonicalSource is id.meaning.canonicalSource) return true;
 		return false;
 	}
-	if(e.getAnnotation()>=pure_&&!consumes&&!readsConsumed()){ // (`qfree` in Silq, `pure` in PSI)
+	static if(language==silq) auto readsQuantum=readsQuantumVariable(e);
+	else enum readsQuantum=false;
+	if(e.getAnnotation()>=pure_&&!consumes&&!readsConsumed()&&!readsQuantum){ // (`qfree` in Silq, `pure` in PSI)
 		static if(language==silq) markAssumedAnnotations(e,sc);
 		return e;
 	}
@@ -10506,6 +10547,7 @@ Expression defineSemantic(DefineExp be,Scope sc,ref StmFlags flags,bool resetCon
 			if(!be.e2.isSemError()&&(cast(UnionTy)lhsType||cast(ArrayTy)lhsType)&&!(cast(Identifier)be.e1&&(cast(Identifier)be.e1).byRef)){ // (not a variable that stands for a component, which keeps its type, e.g., during the update of the component, see `buildIndexReplacements`)
 				static if(language==silq) if(be.exitWitnesses.length&&!be.witnessNames.length) bindExitWitnesses(be,lhsType);
 				lhsType=openUnions(be.e1,be.e2,be.witnesses,be.opened,be.witnessNames,lhsType,sc,be.carriedWitnesses);
+				static if(language==silq) if(be.witnesses.length==1&&cast(ArrayTy)be.opened[0]) if(auto component=copiedOperand(be.e2)) if(auto length=componentLength(component)) defineKnownValue(be.witnesses[0],length);
 				if(be.witnesses.length) relateOpening(be.e2,lhsType,sc,be.exitOpening);
 				if(be.decay) decayWitnessValue(be);
 				if(lhsType !is be.e2.type) initializer=null;
@@ -17725,6 +17767,7 @@ Expression expressionSemanticImpl(VectorForExp vfe,ExpSemContext context){
 		vfe.fe.bdy.s=[mk!LetExp(element.loc,mk!CompoundExp(var.loc,[cast(Expression)registerDefinition(var,vfe.fe.var,registers)]),element)];
 	}
 	if(!hasSimpleLength(vfe.fe.aggr)) return comprehensionLoops(vfe,context);
+	static if(language==silq) if(!context.inType&&vfe.fe.aggr.isRange()) foreach(bound;only(&vfe.fe.aggr.range.left,&vfe.fe.aggr.range.right)) if(readsQuantumVariable(*bound)) *bound=witnessParts(*bound,context.nestConst,Id.s!"n"); // (as for an argument that the type of a call mentions)
 	vfe.len=vectorForLength(vfe,context);
 	static if(language==silq) if(trial) foreach(b;bounds(vfe.fe.aggr)){
 		auto binds=b.subexpressions.any!(x=>!!cast(LetExp)x);

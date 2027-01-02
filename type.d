@@ -1561,6 +1561,7 @@ class ProductTy: Type{
 	private Expression applyUnchecked(Expression arg,Scope target){
 		MapSX!(Id,Expression) subst;
 		static Expression value(Expression e){ // (e.g., `n` for an implicit duplicate of `n`, and without the brackets of `f[n]`)
+			static if(language==silq) e=withoutDeclarations(e);
 			e=e.eval();
 			if(!cast(Identifier)e&&!cast(LiteralExp)e||!e.implicitDup&&!e.brackets) return e;
 			Expression.CopyArgs cargs={preserveSemantic: true};
@@ -2697,6 +2698,18 @@ bool lengthOnly(Expression cod,Id name){ // (`cod` reads only the length of the 
 		if(auto fe=cast(FieldExp)x) if(auto id=cast(Identifier)fe.e) if(id.id==name&&fe.f.name=="length") lengths++;
 	}
 	return uses==lengths;
+}
+static if(language==silq)
+Expression withoutDeclarations(Expression e){ // (`e` for a type or a known value, where the code declares the witnesses of the variables that it opens, e.g., so that `size(a)` evaluates to `n₍₀₎` for `a:𝔹[]` and `def size[n:!ℕ](const x:𝔹^n)lifted⇒n;`, see `OpenExp.isTotal`)
+	static bool declaresForVariable(Expression x){
+		auto oe=cast(OpenExp)x;
+		return oe&&oe.declares&&!oe.scalar&&cast(Identifier)oe.e;
+	}
+	if(!e.subexpressions.any!declaresForVariable) return e;
+	Expression.CopyArgs cargs={preserveSemantic: true};
+	e=e.copy(cargs);
+	foreach(x;e.subexpressions) if(declaresForVariable(x)) (cast(OpenExp)x).declares=false;
+	return e;
 }
 MapSX!(Id,Expression) lengthsOfArguments(Expression cod,MapSX!(Id,Expression) subst){ // (`subst` with values for the lengths that the types of the arguments give, also for an argument that the evaluation of a type could not repeat, e.g., so that `!𝔹^x.length` becomes `!𝔹^n` for `measure(q)` with `q:𝔹^n`: the call evaluates it, see `FieldExp.evalImpl`; not substituted before the other arguments, whose names the lengths can mention, e.g., `v` in `f(v[0..v.length sub 1])` for a parameter `v`)
 	MapSX!(Id,Expression) r;
